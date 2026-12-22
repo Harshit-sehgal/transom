@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 17:24:54 +0530
+Subject: [PATCH] win32u: Don't let window timers run faster than the Windows
+ clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 0e7e6bca17f832f0cdc0369ecdc2cacc375fb029..7ac6ca2a49d1e002c37539a3f1abc4afd9907999 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -4745,7 +4745,9 @@ UINT_PTR WINAPI NtUserSetTimer( HWND hwnd, UINT_PTR id, UINT timeout, TIMERPROC
+ 
+     if (proc) winproc = alloc_winproc( (WNDPROC)proc, TRUE );
+ 
+-    timeout = min( max( USER_TIMER_MINIMUM, timeout ), USER_TIMER_MAXIMUM );
++    /* Windows takes 10 ms as the minimum, but its timers only expire on a 15.6 ms clock tick. Programs that
++     * keep such a timer running all the time rely on that for their CPU use. */
++    timeout = min( max( 16, timeout ), USER_TIMER_MAXIMUM );
+ 
+     SERVER_START_REQ( set_win_timer )
+     {

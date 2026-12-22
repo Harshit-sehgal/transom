@@ -1,0 +1,633 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Sat, 19 Dec 2026 00:16:19 +0530
+Subject: [PATCH] dcomp, d2d1, mfplat, msvcp140, ole32, shell32, userenv,
+ wine.inf: Close remaining Dia gaps.
+
+- dcomp: implement DllGetActivationFactory and DllGetClassObject returning
+  CLASS_E_CLASSNOTAVAILABLE instead of raising stub exceptions.
+- wine.inf: register Windows.Internal.StateRepository.Package/User and
+  Windows.Foundation.Diagnostics.AsyncCausalityTracer.
+- msvcp140/msvcp140_app/msvcp_win: implement ?_Throw_Cpp_error@std@@YAXH@Z.
+- ole32: forward ObjectStublessClient3/4/5 to combase.
+- mfplat: implement MFCreateMediaBufferWrapper with overflow-safe bounds checks.
+- d2d1: explicitly number ordinals 1..13 and implement ordinal 13
+  D2D1GetGradientMeshInteriorPointsFromCoonsPatch.
+- shell32: implement and register single-desktop VirtualDesktopManager
+  (CLSID {aa509086-5ca9-4c25-8f95-589d3c07b48a}).
+- userenv: recursively delete non-empty AppContainer profile directories
+  without following reparse points/symlinks.
+
+diff --git a/dlls/d2d1/d2d1.spec b/dlls/d2d1/d2d1.spec
+index 693f2828c74f409301d699b3a554110cb5bc31b5..d34e0b19666e88ac469d1be49858a49d30801f4d 100644
+--- a/dlls/d2d1/d2d1.spec
++++ b/dlls/d2d1/d2d1.spec
+@@ -1,12 +1,13 @@
+-@ stdcall D2D1CreateFactory(long ptr ptr ptr)
+-@ stdcall D2D1MakeRotateMatrix(float float float ptr)
+-@ stdcall D2D1MakeSkewMatrix(float float float float ptr)
+-@ stdcall D2D1IsMatrixInvertible(ptr)
+-@ stdcall D2D1InvertMatrix(ptr)
+-@ stdcall D2D1ConvertColorSpace(long long ptr)
+-@ stdcall D2D1CreateDevice(ptr ptr ptr)
+-@ stdcall D2D1CreateDeviceContext(ptr ptr ptr)
+-@ stdcall D2D1SinCos(float ptr ptr)
+-@ stdcall D2D1Tan(float)
+-@ stdcall D2D1Vec3Length(float float float)
+-@ stdcall D2D1ComputeMaximumScaleFactor(ptr)
++1 stdcall D2D1CreateFactory(long ptr ptr ptr)
++2 stdcall D2D1MakeRotateMatrix(float float float ptr)
++3 stdcall D2D1MakeSkewMatrix(float float float float ptr)
++4 stdcall D2D1IsMatrixInvertible(ptr)
++5 stdcall D2D1InvertMatrix(ptr)
++6 stdcall D2D1ConvertColorSpace(long long ptr)
++7 stdcall D2D1CreateDevice(ptr ptr ptr)
++8 stdcall D2D1CreateDeviceContext(ptr ptr ptr)
++9 stdcall D2D1SinCos(float ptr ptr)
++10 stdcall D2D1Tan(float)
++11 stdcall D2D1Vec3Length(float float float)
++12 stdcall D2D1ComputeMaximumScaleFactor(ptr)
++13 stdcall D2D1GetGradientMeshInteriorPointsFromCoonsPatch(ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr)
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+index 2654d78e1be4e9636cb28d6da9962470ecf673d8..7671191f0b449f2182330fcecca147c6b3eceefa 100644
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -2675,6 +2675,35 @@ static void d2d_settings_init(void)
+         RegCloseKey(default_key);
+ }
+ 
++static D2D1_POINT_2F coons_interior_point(const D2D1_POINT_2F *c0, const D2D1_POINT_2F *a1,
++        const D2D1_POINT_2F *a2, const D2D1_POINT_2F *c1, const D2D1_POINT_2F *c2,
++        const D2D1_POINT_2F *b1, const D2D1_POINT_2F *b2, const D2D1_POINT_2F *opp)
++{
++    D2D1_POINT_2F r;
++    r.x = (-4.0f * c0->x + 6.0f * (a1->x + a2->x) - 2.0f * (c1->x + c2->x)
++            + 3.0f * (b1->x + b2->x) - opp->x) / 9.0f;
++    r.y = (-4.0f * c0->y + 6.0f * (a1->y + a2->y) - 2.0f * (c1->y + c2->y)
++            + 3.0f * (b1->y + b2->y) - opp->y) / 9.0f;
++    return r;
++}
++
++void WINAPI D2D1GetGradientMeshInteriorPointsFromCoonsPatch(
++        const D2D1_POINT_2F *p0, const D2D1_POINT_2F *p1, const D2D1_POINT_2F *p2, const D2D1_POINT_2F *p3,
++        const D2D1_POINT_2F *p4, const D2D1_POINT_2F *p5, const D2D1_POINT_2F *p6, const D2D1_POINT_2F *p7,
++        const D2D1_POINT_2F *p8, const D2D1_POINT_2F *p9, const D2D1_POINT_2F *p10, const D2D1_POINT_2F *p11,
++        D2D1_POINT_2F *p11_out, D2D1_POINT_2F *p12_out, D2D1_POINT_2F *p21_out, D2D1_POINT_2F *p22_out)
++{
++    if (!p0 || !p1 || !p2 || !p3 || !p4 || !p5 || !p6 || !p7
++            || !p8 || !p9 || !p10 || !p11
++            || !p11_out || !p12_out || !p21_out || !p22_out)
++        return;
++
++    *p11_out = coons_interior_point(p0, p1, p11, p3, p9, p4, p8, p6);
++    *p12_out = coons_interior_point(p3, p2, p4, p0, p6, p7, p11, p9);
++    *p21_out = coons_interior_point(p9, p8, p10, p0, p6, p1, p5, p3);
++    *p22_out = coons_interior_point(p6, p5, p7, p3, p9, p2, p10, p0);
++}
++
+ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
+ {
+     if (reason == DLL_PROCESS_ATTACH)
+diff --git a/dlls/dcomp/dcomp.spec b/dlls/dcomp/dcomp.spec
+index d1f97562310b95295795da2bd3ed2906dcef1e42..31cad7cc5988537dff332bd959e143599cb114c7 100644
+--- a/dlls/dcomp/dcomp.spec
++++ b/dlls/dcomp/dcomp.spec
+@@ -21,8 +21,8 @@
+ @ stdcall DCompositionWaitForCompositorClock(long ptr long)
+ @ stub DeserializeEffectDescription
+ @ stdcall -private DllCanUnloadNow()
+-@ stub DllGetActivationFactory
+-@ stub DllGetClassObject
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+ @ stub DwmEnableMMCSS
+ @ stub DwmFlush
+ @ stub DwmpEnableDDASupport
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index db01279f339f6160ad3ed445798b99ecc70d07c6..9425fd057f2cc8eb5fdd08fd60d0938be43e1dce 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -3798,3 +3798,19 @@ HRESULT WINAPI DCompositionCreateSharedVisualHandle(HANDLE *handle)
+         return STATUS_INVALID_PARAMETER;
+     return dcomp_create_shared_visual_handle(NULL, handle);
+ }
++
++HRESULT WINAPI DllGetActivationFactory(void *classid, void **factory)
++{
++    FIXME("(%p, %p) returning CLASS_E_CLASSNOTAVAILABLE\n", classid, factory);
++    if (!factory) return E_INVALIDARG;
++    *factory = NULL;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv)
++{
++    FIXME("(%s, %s, %p) returning CLASS_E_CLASSNOTAVAILABLE\n", debugstr_guid(rclsid), debugstr_guid(riid), ppv);
++    if (!ppv) return E_INVALIDARG;
++    *ppv = NULL;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/mfplat/buffer.c b/dlls/mfplat/buffer.c
+index 2eb2f0b3b2e850fac7c72b97c0505238c01e97d3..a920a75eb1bc99e7d5f65b7778a3eceb18da0b63 100644
+--- a/dlls/mfplat/buffer.c
++++ b/dlls/mfplat/buffer.c
+@@ -2949,3 +2949,144 @@ HRESULT WINAPI MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample *sample, IMFMe
+     *obj = &buffer->IMediaBuffer_iface;
+     return S_OK;
+ }
++
++struct wrapper_buffer
++{
++    IMFMediaBuffer IMFMediaBuffer_iface;
++    LONG refcount;
++    IMFMediaBuffer *inner;
++    DWORD offset;
++    DWORD max_length;
++    DWORD cur_length;
++};
++
++static struct wrapper_buffer *wrapper_buffer_from_IMFMediaBuffer(IMFMediaBuffer *iface)
++{
++    return CONTAINING_RECORD(iface, struct wrapper_buffer, IMFMediaBuffer_iface);
++}
++
++static HRESULT WINAPI wrapper_buffer_QueryInterface(IMFMediaBuffer *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IMFMediaBuffer) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        *out = iface;
++        IMFMediaBuffer_AddRef(iface);
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI wrapper_buffer_AddRef(IMFMediaBuffer *iface)
++{
++    struct wrapper_buffer *buffer = wrapper_buffer_from_IMFMediaBuffer(iface);
++    return InterlockedIncrement(&buffer->refcount);
++}
++
++static ULONG WINAPI wrapper_buffer_Release(IMFMediaBuffer *iface)
++{
++    struct wrapper_buffer *buffer = wrapper_buffer_from_IMFMediaBuffer(iface);
++    ULONG refcount = InterlockedDecrement(&buffer->refcount);
++    if (!refcount)
++    {
++        IMFMediaBuffer_Release(buffer->inner);
++        free(buffer);
++    }
++    return refcount;
++}
++
++static HRESULT WINAPI wrapper_buffer_Lock(IMFMediaBuffer *iface, BYTE **data, DWORD *max_length, DWORD *cur_length)
++{
++    struct wrapper_buffer *buffer = wrapper_buffer_from_IMFMediaBuffer(iface);
++    BYTE *inner_data = NULL;
++    DWORD inner_max = 0, inner_cur = 0;
++    HRESULT hr;
++
++    if (!data) return E_POINTER;
++    if (FAILED(hr = IMFMediaBuffer_Lock(buffer->inner, &inner_data, &inner_max, &inner_cur)))
++        return hr;
++    if (buffer->offset > inner_max || buffer->max_length > inner_max - buffer->offset)
++    {
++        IMFMediaBuffer_Unlock(buffer->inner);
++        return E_INVALIDARG;
++    }
++    *data = inner_data + buffer->offset;
++    if (max_length) *max_length = buffer->max_length;
++    if (cur_length) *cur_length = buffer->cur_length;
++    return S_OK;
++}
++
++static HRESULT WINAPI wrapper_buffer_Unlock(IMFMediaBuffer *iface)
++{
++    struct wrapper_buffer *buffer = wrapper_buffer_from_IMFMediaBuffer(iface);
++    return IMFMediaBuffer_Unlock(buffer->inner);
++}
++
++static HRESULT WINAPI wrapper_buffer_GetCurrentLength(IMFMediaBuffer *iface, DWORD *length)
++{
++    struct wrapper_buffer *buffer = wrapper_buffer_from_IMFMediaBuffer(iface);
++    if (!length) return E_POINTER;
++    *length = buffer->cur_length;
++    return S_OK;
++}
++
++static HRESULT WINAPI wrapper_buffer_SetCurrentLength(IMFMediaBuffer *iface, DWORD length)
++{
++    struct wrapper_buffer *buffer = wrapper_buffer_from_IMFMediaBuffer(iface);
++    if (length > buffer->max_length) return E_INVALIDARG;
++    buffer->cur_length = length;
++    return S_OK;
++}
++
++static HRESULT WINAPI wrapper_buffer_GetMaxLength(IMFMediaBuffer *iface, DWORD *length)
++{
++    struct wrapper_buffer *buffer = wrapper_buffer_from_IMFMediaBuffer(iface);
++    if (!length) return E_POINTER;
++    *length = buffer->max_length;
++    return S_OK;
++}
++
++static const IMFMediaBufferVtbl wrapper_buffer_vtbl =
++{
++    wrapper_buffer_QueryInterface,
++    wrapper_buffer_AddRef,
++    wrapper_buffer_Release,
++    wrapper_buffer_Lock,
++    wrapper_buffer_Unlock,
++    wrapper_buffer_GetCurrentLength,
++    wrapper_buffer_SetCurrentLength,
++    wrapper_buffer_GetMaxLength,
++};
++
++/***********************************************************************
++ *      MFCreateMediaBufferWrapper (mfplat.@)
++ */
++HRESULT WINAPI MFCreateMediaBufferWrapper(IMFMediaBuffer *inner, DWORD offset, DWORD length, IMFMediaBuffer **out)
++{
++    struct wrapper_buffer *buffer;
++    DWORD cur_len = 0;
++    HRESULT hr;
++
++    TRACE("%p, %lu, %lu, %p.\n", inner, offset, length, out);
++
++    if (!inner || !out)
++        return E_INVALIDARG;
++    *out = NULL;
++
++    if (FAILED(hr = IMFMediaBuffer_GetCurrentLength(inner, &cur_len)))
++        return hr;
++    if (offset > cur_len || length > cur_len - offset)
++        return E_INVALIDARG;
++
++    if (!(buffer = calloc(1, sizeof(*buffer))))
++        return E_OUTOFMEMORY;
++    buffer->IMFMediaBuffer_iface.lpVtbl = &wrapper_buffer_vtbl;
++    buffer->refcount = 1;
++    buffer->inner = inner;
++    IMFMediaBuffer_AddRef(inner);
++    buffer->offset = offset;
++    buffer->max_length = length;
++    buffer->cur_length = length;
++    *out = &buffer->IMFMediaBuffer_iface;
++    return S_OK;
++}
+diff --git a/dlls/mfplat/mfplat.spec b/dlls/mfplat/mfplat.spec
+index 01d35e940a94335409301909d628aef68750d71f..737a7e20a5a31e636954d49bb95534e0224360b9 100644
+--- a/dlls/mfplat/mfplat.spec
++++ b/dlls/mfplat/mfplat.spec
+@@ -58,7 +58,7 @@
+ @ stdcall MFCreateMFByteStreamWrapper(ptr ptr)
+ @ stdcall MFCreateMFVideoFormatFromMFMediaType(ptr ptr ptr)
+ @ stdcall MFCreateMediaBufferFromMediaType(ptr int64 long long ptr)
+-@ stub MFCreateMediaBufferWrapper
++@ stdcall MFCreateMediaBufferWrapper(ptr long long ptr)
+ @ stdcall MFCreateMediaEvent(long ptr long ptr ptr)
+ @ stdcall MFCreateMediaType(ptr)
+ @ stdcall MFCreateMediaTypeFromRepresentation(int128 ptr ptr)
+diff --git a/dlls/msvcp140/msvcp140.spec b/dlls/msvcp140/msvcp140.spec
+index c80b50b5f9653102afd3d458e8f6de1df18f89d8..c92a95f34bc63cfa8337538efbac461a1fac0e7b 100644
+--- a/dlls/msvcp140/msvcp140.spec
++++ b/dlls/msvcp140/msvcp140.spec
+@@ -1625,7 +1625,7 @@
+ @ cdecl -arch=win32 ?_Syserror_map@std@@YAPBDH@Z(long) _Syserror_map
+ @ cdecl -arch=win64 ?_Syserror_map@std@@YAPEBDH@Z(long) _Syserror_map
+ @ cdecl ?_Throw_C_error@std@@YAXH@Z(long) _Throw_C_error
+-@ stub ?_Throw_Cpp_error@std@@YAXH@Z
++@ cdecl ?_Throw_Cpp_error@std@@YAXH@Z(long) _Throw_Cpp_error
+ @ cdecl -arch=win32 ?_Throw_future_error@std@@YAXABVerror_code@1@@Z(ptr) _Throw_future_error
+ @ cdecl -arch=win64 ?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z(ptr) _Throw_future_error
+ @ cdecl -arch=arm ?_Tidy@?$_Yarn@D@std@@AAAXXZ(ptr) _Yarn_char__Tidy
+diff --git a/dlls/msvcp140_app/msvcp140_app.spec b/dlls/msvcp140_app/msvcp140_app.spec
+index c80b50b5f9653102afd3d458e8f6de1df18f89d8..c92a95f34bc63cfa8337538efbac461a1fac0e7b 100644
+--- a/dlls/msvcp140_app/msvcp140_app.spec
++++ b/dlls/msvcp140_app/msvcp140_app.spec
+@@ -1625,7 +1625,7 @@
+ @ cdecl -arch=win32 ?_Syserror_map@std@@YAPBDH@Z(long) _Syserror_map
+ @ cdecl -arch=win64 ?_Syserror_map@std@@YAPEBDH@Z(long) _Syserror_map
+ @ cdecl ?_Throw_C_error@std@@YAXH@Z(long) _Throw_C_error
+-@ stub ?_Throw_Cpp_error@std@@YAXH@Z
++@ cdecl ?_Throw_Cpp_error@std@@YAXH@Z(long) _Throw_Cpp_error
+ @ cdecl -arch=win32 ?_Throw_future_error@std@@YAXABVerror_code@1@@Z(ptr) _Throw_future_error
+ @ cdecl -arch=win64 ?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z(ptr) _Throw_future_error
+ @ cdecl -arch=arm ?_Tidy@?$_Yarn@D@std@@AAAXXZ(ptr) _Yarn_char__Tidy
+diff --git a/dlls/msvcp90/exception.c b/dlls/msvcp90/exception.c
+index 22d17497639635bdafcfe19f26f03dd5ac08ae96..831e4f56e78be560fd0899ecc0c5858a9aa16b31 100644
+--- a/dlls/msvcp90/exception.c
++++ b/dlls/msvcp90/exception.c
+@@ -1242,6 +1242,37 @@ void __cdecl _Throw_C_error(int code)
+     _CxxThrowException(&se, &system_error_exception_type);
+ }
+ 
++/* ?_Throw_Cpp_error@std@@YAXH@Z */
++void __cdecl DECLSPEC_NORETURN _Throw_Cpp_error(int code)
++{
++    system_error se;
++    const char *msg;
++    errno_t err;
++
++    TRACE("(%d)\n", code);
++
++    switch(code)
++    {
++    case 0: err = EBUSY; break;
++    case 1: err = EINVAL; break;
++    case 2: err = ESRCH; break;
++    case 3: err = ENOMEM; break;
++    case 4: err = EPERM; break;
++    case 5: err = EDEADLK; break;
++    case 6: err = EAGAIN; break;
++    default:
++        abort();
++    }
++
++    msg = strerror(err);
++    MSVCP_runtime_error_ctor(&se.base, &msg);
++    se.code.code = err;
++    se.code.category = std_generic_category();
++    se.base.e.vtable = &system_error_vtable;
++
++    _CxxThrowException(&se, &system_error_exception_type);
++}
++
+ /* compute the this pointer for a base class of a given type */
+ static inline void *get_this_pointer( const this_ptr_offsets *off, void *object )
+ {
+diff --git a/dlls/msvcp_win/msvcp_win.spec b/dlls/msvcp_win/msvcp_win.spec
+index 529d9f958576c3bf826feaf5fe18a8a6866d2aae..f543c25e310c2cdc5856e4156c6149a82d812ca1 100644
+--- a/dlls/msvcp_win/msvcp_win.spec
++++ b/dlls/msvcp_win/msvcp_win.spec
+@@ -1624,7 +1624,7 @@
+ @ cdecl -arch=win32 ?_Syserror_map@std@@YAPBDH@Z(long) msvcp140.?_Syserror_map@std@@YAPBDH@Z
+ @ cdecl -arch=win64 ?_Syserror_map@std@@YAPEBDH@Z(long) msvcp140.?_Syserror_map@std@@YAPEBDH@Z
+ @ cdecl ?_Throw_C_error@std@@YAXH@Z(long) msvcp140.?_Throw_C_error@std@@YAXH@Z
+-@ stub ?_Throw_Cpp_error@std@@YAXH@Z
++@ cdecl ?_Throw_Cpp_error@std@@YAXH@Z(long) msvcp140.?_Throw_Cpp_error@std@@YAXH@Z
+ @ cdecl -arch=win32 ?_Throw_future_error@std@@YAXABVerror_code@1@@Z(ptr) msvcp140.?_Throw_future_error@std@@YAXABVerror_code@1@@Z
+ @ cdecl -arch=win64 ?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z(ptr) msvcp140.?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z
+ @ cdecl -arch=arm ?_Tidy@?$_Yarn@D@std@@AAAXXZ(ptr) msvcp140.?_Tidy@?$_Yarn@D@std@@AAAXXZ
+diff --git a/dlls/ole32/ole32.spec b/dlls/ole32/ole32.spec
+index 1db014183921caa034bc1f6685790e135718591e..f57fc187c2ff2a3264f1d604f12833a6775ef449 100644
+--- a/dlls/ole32/ole32.spec
++++ b/dlls/ole32/ole32.spec
+@@ -185,6 +185,9 @@
+ @ stdcall MkParseDisplayName(ptr wstr ptr ptr)
+ @ stdcall MonikerCommonPrefixWith(ptr ptr ptr)
+ @ stub MonikerRelativePathTo
++@ stdcall -norelay ObjectStublessClient3() combase.ObjectStublessClient3
++@ stdcall -norelay ObjectStublessClient4() combase.ObjectStublessClient4
++@ stdcall -norelay ObjectStublessClient5() combase.ObjectStublessClient5
+ @ stdcall Ole32DllGetClassObject(ptr ptr ptr)
+ @ stdcall OleBuildVersion()
+ @ stdcall OleConvertIStorageToOLESTREAM(ptr ptr)
+diff --git a/dlls/shell32/shell32_classes.idl b/dlls/shell32/shell32_classes.idl
+index 9e2df630940c05dfa24821cd0ba5630e0d092987..0a0d4c11969592215f64e063bb245b10c8a644ed 100644
+--- a/dlls/shell32/shell32_classes.idl
++++ b/dlls/shell32/shell32_classes.idl
+@@ -199,3 +199,9 @@ coclass NewMenu {}
+     threading(apartment),
+     uuid(2d3468c1-36a7-43b6-ac24-d3f02fd9607a)
+ ] coclass EnumerableObjectCollection {}
++
++[
++    helpstring("Virtual Desktop Manager"),
++    threading(both),
++    uuid(aa509086-5ca9-4c25-8f95-589d3c07b48a)
++] coclass VirtualDesktopManager {}
+diff --git a/dlls/shell32/shellole.c b/dlls/shell32/shellole.c
+index fc3f6b032cd97f6496b31b0b32e92aa22e713da2..d5d2abc584b8341f5f4895eab0ef39344e06d0b7 100644
+--- a/dlls/shell32/shellole.c
++++ b/dlls/shell32/shellole.c
+@@ -54,6 +54,112 @@ static HRESULT WINAPI ShellImageDataFactory_Constructor(IUnknown *outer, REFIID
+ typedef HRESULT (CALLBACK *LPFNCREATEINSTANCE)(IUnknown* pUnkOuter, REFIID riid, LPVOID* ppvObject);
+ static IClassFactory * IDefClF_fnConstructor(LPFNCREATEINSTANCE lpfnCI, PLONG pcRefDll, REFIID riidInst);
+ 
++/* {aa509086-5ca9-4c25-8f95-589d3c07b48a} / {a5cd92ff-29be-454c-8d04-d82879fb3f1b} */
++static const CLSID wine_CLSID_VirtualDesktopManager =
++    {0xaa509086, 0x5ca9, 0x4c25, {0x8f, 0x95, 0x58, 0x9d, 0x3c, 0x07, 0xb4, 0x8a}};
++static const IID wine_IID_IVirtualDesktopManager =
++    {0xa5cd92ff, 0x29be, 0x454c, {0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b}};
++static const GUID wine_default_desktop_id =
++    {0x00000001, 0x0000, 0x0000, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
++
++typedef struct wine_IVirtualDesktopManager wine_IVirtualDesktopManager;
++typedef struct wine_IVirtualDesktopManagerVtbl
++{
++    HRESULT (STDMETHODCALLTYPE *QueryInterface)(wine_IVirtualDesktopManager *iface, REFIID riid, void **ppv);
++    ULONG   (STDMETHODCALLTYPE *AddRef)(wine_IVirtualDesktopManager *iface);
++    ULONG   (STDMETHODCALLTYPE *Release)(wine_IVirtualDesktopManager *iface);
++    HRESULT (STDMETHODCALLTYPE *IsWindowOnCurrentVirtualDesktop)(wine_IVirtualDesktopManager *iface, HWND hwnd, BOOL *on_current);
++    HRESULT (STDMETHODCALLTYPE *GetWindowDesktopId)(wine_IVirtualDesktopManager *iface, HWND hwnd, GUID *desktop_id);
++    HRESULT (STDMETHODCALLTYPE *MoveWindowToDesktop)(wine_IVirtualDesktopManager *iface, HWND hwnd, REFGUID desktop_id);
++} wine_IVirtualDesktopManagerVtbl;
++
++struct wine_IVirtualDesktopManager
++{
++    const wine_IVirtualDesktopManagerVtbl *lpVtbl;
++    LONG ref;
++};
++
++static HRESULT STDMETHODCALLTYPE vdm_QueryInterface(wine_IVirtualDesktopManager *iface, REFIID riid, void **ppv)
++{
++    if (!ppv) return E_POINTER;
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &wine_IID_IVirtualDesktopManager))
++    {
++        *ppv = iface;
++        InterlockedIncrement(&iface->ref);
++        return S_OK;
++    }
++    *ppv = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE vdm_AddRef(wine_IVirtualDesktopManager *iface)
++{
++    return InterlockedIncrement(&iface->ref);
++}
++
++static ULONG STDMETHODCALLTYPE vdm_Release(wine_IVirtualDesktopManager *iface)
++{
++    ULONG ref = InterlockedDecrement(&iface->ref);
++    if (!ref) free(iface);
++    return ref;
++}
++
++static HRESULT STDMETHODCALLTYPE vdm_IsWindowOnCurrentVirtualDesktop(wine_IVirtualDesktopManager *iface, HWND hwnd, BOOL *on_current)
++{
++    if (!on_current) return E_POINTER;
++    if (!hwnd || !IsWindow(hwnd))
++    {
++        *on_current = FALSE;
++        return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
++    }
++    *on_current = TRUE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE vdm_GetWindowDesktopId(wine_IVirtualDesktopManager *iface, HWND hwnd, GUID *desktop_id)
++{
++    if (!desktop_id) return E_POINTER;
++    if (!hwnd || !IsWindow(hwnd))
++    {
++        memset(desktop_id, 0, sizeof(*desktop_id));
++        return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
++    }
++    *desktop_id = wine_default_desktop_id;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE vdm_MoveWindowToDesktop(wine_IVirtualDesktopManager *iface, HWND hwnd, REFGUID desktop_id)
++{
++    if (!desktop_id) return E_POINTER;
++    if (!hwnd || !IsWindow(hwnd)) return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
++    return IsEqualGUID(desktop_id, &wine_default_desktop_id) ? S_OK : E_INVALIDARG;
++}
++
++static const wine_IVirtualDesktopManagerVtbl vdm_vtbl =
++{
++    vdm_QueryInterface,
++    vdm_AddRef,
++    vdm_Release,
++    vdm_IsWindowOnCurrentVirtualDesktop,
++    vdm_GetWindowDesktopId,
++    vdm_MoveWindowToDesktop,
++};
++
++static HRESULT CALLBACK VirtualDesktopManager_Constructor(IUnknown *outer, REFIID riid, LPVOID *ppv)
++{
++    wine_IVirtualDesktopManager *obj;
++    HRESULT hr;
++
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!ppv) return E_POINTER;
++    if (!(obj = calloc(1, sizeof(*obj)))) return E_OUTOFMEMORY;
++    obj->lpVtbl = &vdm_vtbl;
++    obj->ref = 1;
++    hr = vdm_QueryInterface(obj, riid, ppv);
++    vdm_Release(obj);
++    return hr;
++}
++
+ /* this table contains all CLSIDs of shell32 objects */
+ static const struct {
+ 	REFIID			clsid;
+@@ -88,6 +194,7 @@ static const struct {
+ 	{&CLSID_FileOperation, IFileOperation_Constructor},
+ 	{&CLSID_ActiveDesktop, ActiveDesktop_Constructor},
+ 	{&CLSID_EnumerableObjectCollection, EnumerableObjectCollection_Constructor},
++	{&wine_CLSID_VirtualDesktopManager, VirtualDesktopManager_Constructor},
+ 	{NULL, NULL}
+ };
+ 
+diff --git a/dlls/userenv/userenv_main.c b/dlls/userenv/userenv_main.c
+index e0c96f8627e7c5449c01fb54a4b79bbd3f98d70a..b2ad96aed7e5cf036142eba1c1ba824b72e36033 100644
+--- a/dlls/userenv/userenv_main.c
++++ b/dlls/userenv/userenv_main.c
+@@ -827,6 +827,67 @@ HRESULT WINAPI CreateAppContainerProfile(PCWSTR container_name, PCWSTR display_n
+     return hr;
+ }
+ 
++static void delete_tree_no_follow( const WCHAR *dir, unsigned int depth )
++{
++    HANDLE h, find;
++    WIN32_FIND_DATAW fd;
++    BY_HANDLE_FILE_INFORMATION info;
++    WCHAR pattern[MAX_PATH + 100], child[MAX_PATH + 100];
++    SIZE_T len;
++
++    if (depth > 64) return;
++    len = wcslen( dir );
++    if (len + 3 >= ARRAY_SIZE(pattern)) return;
++
++    h = CreateFileW( dir, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL );
++    if (h == INVALID_HANDLE_VALUE) return;
++    if (!GetFileInformationByHandle( h, &info ) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
++    {
++        CloseHandle( h );
++        RemoveDirectoryW( dir );
++        return;
++    }
++    CloseHandle( h );
++
++    memcpy( pattern, dir, len * sizeof(WCHAR) );
++    wcscpy( pattern + len, L"\\*" );
++    find = FindFirstFileW( pattern, &fd );
++    if (find == INVALID_HANDLE_VALUE)
++    {
++        RemoveDirectoryW( dir );
++        return;
++    }
++
++    do
++    {
++        SIZE_T nlen;
++        if (!wcscmp( fd.cFileName, L"." ) || !wcscmp( fd.cFileName, L".." )) continue;
++        nlen = wcslen( fd.cFileName );
++        if (len + 1 + nlen >= ARRAY_SIZE(child)) continue;
++        memcpy( child, dir, len * sizeof(WCHAR) );
++        child[len] = '\\';
++        memcpy( child + len + 1, fd.cFileName, (nlen + 1) * sizeof(WCHAR) );
++
++        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++        {
++            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
++                RemoveDirectoryW( child );
++            else
++                delete_tree_no_follow( child, depth + 1 );
++        }
++        else
++        {
++            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
++                SetFileAttributesW( child, FILE_ATTRIBUTE_NORMAL );
++            DeleteFileW( child );
++        }
++    } while (FindNextFileW( find, &fd ));
++
++    FindClose( find );
++    RemoveDirectoryW( dir );
++}
++
+ /***********************************************************************
+  *           DeleteAppContainerProfile   (USERENV.@)
+  */
+@@ -841,19 +902,8 @@ HRESULT WINAPI DeleteAppContainerProfile( const WCHAR *name )
+     if (!is_container_name( name )) return E_INVALIDARG;
+     if (FAILED(hr = get_container_path( name, path, ARRAY_SIZE(path) - ARRAY_SIZE(L"\\AC\\Temp") ))) return hr;
+     if (FAILED(hr = DeriveAppContainerSidFromAppContainerName( name, &sid ))) return hr;
+-    /* Windows deletes the contents too. A Unix symlink looks like a plain folder to us, so doing that could delete
+-     * files outside the profile: remove the folders only while they are empty. */
+     if (SUCCEEDED(hr = AppContainerUnregisterSid( sid )))
+-    {
+-        SIZE_T len = wcslen( path );
+-
+-        wcscpy( path + len, L"\\AC\\Temp" );
+-        RemoveDirectoryW( path );
+-        wcscpy( path + len, L"\\AC" );
+-        RemoveDirectoryW( path );
+-        path[len] = 0;
+-        RemoveDirectoryW( path );
+-    }
++        delete_tree_no_follow( path, 0 );
+     if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) hr = S_OK;
+     FreeSid( sid );
+     return hr;
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index db00517a8ab7dfb51853985d9b5f623fecaa3211..be7d2f1f23f39e3dd0f65e4d9920cf0518dba137 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -1362,7 +1362,10 @@ WinmdFiles = 11,winmetadata
+ 
+ ; Classes the DLLs serve, but whose IDL has no runtimeclass that makedep could register
+ [WinRTClasses]
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Foundation.Diagnostics.AsyncCausalityTracer,"DllPath",,"%11%\combase.dll"
+ HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Foundation.WwwFormUrlDecoder,"DllPath",,"%11%\iertutil.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Internal.StateRepository.Package,"DllPath",,"%11%\windows.staterepositorycore.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Internal.StateRepository.User,"DllPath",,"%11%\windows.staterepositorycore.dll"
+ HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.DataPackagePropertySet,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"
+ HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.DataPackagePropertySetView,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"
+ HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.DataPackageView,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"

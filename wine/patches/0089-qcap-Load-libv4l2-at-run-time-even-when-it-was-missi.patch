@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 16:16:25 +0530
+Subject: [PATCH] qcap: Load libv4l2 at run time even when it was missing at
+ build time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/qcap/v4l.c b/dlls/qcap/v4l.c
+index a963372b7bf3df26dbdb85e81e5b7380a0644020..b94f491e558cbbafcba78783fcb8e2490a00d863 100644
+--- a/dlls/qcap/v4l.c
++++ b/dlls/qcap/v4l.c
+@@ -56,6 +56,11 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(quartz);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+ 
++/* only four well-known functions are used, so the development files are not needed to build this */
++#if !defined(SONAME_LIBV4L2) && defined(__linux__)
++#define SONAME_LIBV4L2 "libv4l2.so.0"
++#endif
++
+ static typeof(open) *video_open = open;
+ static typeof(close) *video_close = close;
+ static typeof(ioctl) *video_ioctl = ioctl;

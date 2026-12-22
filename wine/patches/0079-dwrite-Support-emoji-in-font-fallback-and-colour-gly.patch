@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 10:55:58 +0530
+Subject: [PATCH] dwrite: Support emoji in font fallback and colour glyph runs.
+
+Map emoji and whole emoji sequences to a colour font, return COLR layers when the caller also accepts formats the font lacks, and keep default ignorable characters invisible in fonts without a glyph for them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dwrite/analyzer.c b/dlls/dwrite/analyzer.c
+index 1ab302871fffbec2933ed2523488328f27c5a57d..3a0ffa61b2d89318a204d9e0aa3c0bc8b7adffed 100644
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -237,6 +237,16 @@ static const struct fallback_description
+ }
+ system_fallback_config[] =
+ {
++    /* Characters that are displayed as emoji by default, these take precedence over symbol blocks containing them. */
++    { "20E3, 231A-231B, 23E9-23EC, 23F0, 23F3, 25FD-25FE, 2614-2615, 2648-2653, 267F, 2693, 26A1, 26AA-26AB, "
++      "26BD-26BE, 26C4-26C5, 26CE, 26D4, 26EA, 26F2-26F3, 26F5, 26FA, 26FD",
++                                L"Segoe UI Emoji, Noto Color Emoji" },
++    { "2705, 270A-270B, 2728, 274C, 274E, 2753-2755, 2757, 2795-2797, 27B0, 27BF, 2B1B-2B1C, 2B50, 2B55",
++                                L"Segoe UI Emoji, Noto Color Emoji" },
++    { "1F004, 1F0CF, 1F18E, 1F191-1F19A, 1F1E6-1F1FF, 1F201-1F202, 1F21A, 1F22F, 1F232-1F23A, "
++      "1F250-1F251, 1F300-1F64F, 1F680-1F6FF, 1F7E0-1F7F0, 1F900-1F9FF, 1FA70-1FAFF",
++                                L"Segoe UI Emoji, Noto Color Emoji, Noto Sans Symbols2, Noto Sans Symbols 2" },
++
+     /* Latin, Combining Diacritical Marks */
+     { "0000-007F, 0080-00FF, 0100-017F, 0180-024F, "
+       "0250-02AF, 02B0-02FF, 0300-036F", L"Tahoma" },
+@@ -2658,6 +2668,19 @@ static UINT32 fallback_font_get_supported_length(IDWriteFont3 *font, IDWriteText
+     return mapped;
+ }
+ 
++/* Looks up a mapping for current character. Any character is an emoji when followed by the emoji variation selector. */
++static const struct fallback_mapping * fallback_get_current_mapping(const struct fallback_data *data,
++        struct fallback_locale *locale, const struct text_source_context *context)
++{
++    unsigned int ch = context->ch;
++
++    if (ch <= 0xffff && context->consumed < context->length && context->cursor < context->chunk_length
++            && context->text[context->cursor] == 0xfe0f)
++        ch = 0x1f600;
++
++    return find_fallback_mapping(data, locale, ch);
++}
++
+ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallback, IDWriteTextAnalysisSource *source,
+         UINT32 position, UINT32 text_length, DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style,
+         DWRITE_FONT_STRETCH stretch, IDWriteFont **ret_font, UINT32 *ret_length, float *scale)
+@@ -2669,6 +2692,7 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
+     struct fallback_locale *locale;
+     UINT32 i, length = 0, mapped;
+     IDWriteFont3 *font;
++    bool joined = false;
+     HRESULT hr;
+ 
+     /* ~0u is a marker for system fallback data */
+@@ -2689,11 +2713,18 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
+ 
+     /* Find a mapping for given locale. */
+     text_source_get_next_u32_char(&context);
+-    mapping = find_fallback_mapping(data, locale, context.ch);
++    mapping = fallback_get_current_mapping(data, locale, &context);
+     mapped = text_source_get_char_length(&context);
+     while (!text_source_get_next_u32_char(&context))
+     {
+-        if (find_fallback_mapping(data, locale, context.ch) != mapping) break;
++        /* Joiners and variation selectors belong to preceding character, a joined character has to use the same font. */
++        if (context.ch == 0x200d)
++            joined = true;
++        else if (!fallback_is_uvs(&context))
++        {
++            if (!joined && fallback_get_current_mapping(data, locale, &context) != mapping) break;
++            joined = false;
++        }
+         mapped += text_source_get_char_length(&context);
+     }
+ 
+@@ -3324,7 +3355,7 @@ static BOOL WINAPI dwrite_system_fallback_initonce(INIT_ONCE *once, void *param,
+     IDWriteFontFallbackBuilder *builder_iface;
+     unsigned int range_count, families_count;
+     IDWriteFactory7 *factory = param;
+-    DWRITE_UNICODE_RANGE ranges[16];
++    DWRITE_UNICODE_RANGE ranges[24];
+     WCHAR *families[4], *str;
+     HRESULT hr;
+     size_t i;
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+index 3119c38f865960520014d9ae9b3a7a8218f269ce..d84b928faecc506acebb6dcd921060c35e8c5f4c 100644
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -6467,12 +6467,15 @@ static BOOL colorglyphenum_build_color_run(struct dwrite_colorglyphenum *glyphen
+         colorrun->baselineOriginY = glyphenum->origin.y;
+         colorrun->glyphRun.glyphCount = glyphenum->run.glyphCount;
+         colorrun->paletteIndex = 0xffff;
++        colorrun->glyphImageFormat = IDWriteFontFace5_GetGlyphImageFormats(glyphenum->fontface)
++                & (DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF);
+         memset(&colorrun->runColor, 0, sizeof(colorrun->runColor));
+         glyphenum->has_regular_glyphs = FALSE;
+         return TRUE;
+     }
+     else {
+         colorrun->glyphRun.glyphCount = 0;
++        colorrun->glyphImageFormat = DWRITE_GLYPH_IMAGE_FORMATS_COLR;
+         got_palette_index = FALSE;
+     }
+ 
+@@ -6622,9 +6625,10 @@ HRESULT create_colorglyphenum(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run,
+         return DWRITE_E_NOCOLOR;
+     }
+ 
+-    if (formats & ~(DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF | DWRITE_GLYPH_IMAGE_FORMATS_COLR))
++    /* This is a set of formats that the caller is able to handle, returning only some of them is fine. */
++    if (!(formats & fontface->glyph_image_formats & DWRITE_GLYPH_IMAGE_FORMATS_COLR))
+     {
+-        FIXME("Unimplemented formats requested %#x.\n", formats);
++        FIXME("Unimplemented formats requested %#x, font has %#x.\n", formats, fontface->glyph_image_formats);
+         return E_NOTIMPL;
+     }
+ 
+@@ -6684,7 +6688,6 @@ HRESULT create_colorglyphenum(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run,
+     colorglyphenum->colorrun.glyphRun.glyphOffsets = colorglyphenum->color_offsets;
+     colorglyphenum->colorrun.glyphRunDescription = NULL; /* FIXME */
+     colorglyphenum->colorrun.measuringMode = measuring_mode;
+-    colorglyphenum->colorrun.glyphImageFormat = DWRITE_GLYPH_IMAGE_FORMATS_NONE; /* FIXME */
+ 
+     if (run->glyphAdvances)
+         memcpy(colorglyphenum->advances, run->glyphAdvances, run->glyphCount * sizeof(FLOAT));
+diff --git a/dlls/dwrite/opentype.c b/dlls/dwrite/opentype.c
+index 6bf07d2ea88e5f38aada043ea238edd04671c441..c86aed1f47fb3372c865faff86fbd672947cf501 100644
+--- a/dlls/dwrite/opentype.c
++++ b/dlls/dwrite/opentype.c
+@@ -6321,6 +6321,12 @@ static void opentype_get_nominal_glyphs(struct scriptshaping_context *context, c
+         if (opentype_is_default_ignorable(codepoint))
+         {
+             context->glyph_infos[g].props |= GLYPH_PROP_IGNORABLE;
++            /* Such characters stay invisible when the font has no glyph for them. */
++            if (!context->u.buffer.glyphs[g])
++            {
++                context->u.buffer.glyphs[g] = font->get_glyph(context->cache->context, ' ');
++                context->u.buffer.glyph_props[g].isZeroWidthSpace = 1;
++            }
+             if (codepoint == 0x200d)
+                 context->glyph_infos[g].props |= GLYPH_PROP_ZWJ;
+             else if (codepoint == 0x200c)

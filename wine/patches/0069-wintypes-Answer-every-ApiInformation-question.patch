@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 05:19:26 +0530
+Subject: [PATCH] wintypes: Answer every ApiInformation question.
+
+Programs treat a failure as an exception: .NET apps using the Windows Community Toolkit ended at start. Types are present when their class is registered or they are a known contract; members are reported absent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+index 016bd77747dbb2b1faec69fd6450293758332f44..477997561271d8c76cda702c28b6a73c26d5951f 100644
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -30,6 +30,7 @@ static const struct
+ present_contracts[] =
+ {
+     { L"Windows.Foundation.UniversalApiContract", 15, },  /* Windows 11 22H2: WinUI 3 (WinAppSDK 2.x) routes its FrameworkUdk platform shims by this; the pre-11 tables lack input sites */
++    { L"Windows.Foundation.FoundationContract", 4, },
+ };
+ 
+ static BOOLEAN is_api_contract_present( const HSTRING hname, unsigned int version )
+@@ -146,12 +147,24 @@ DEFINE_IINSPECTABLE(api_information_statics, IApiInformationStatics, struct api_
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsTypePresent(
+         IApiInformationStatics *iface, HSTRING type_name, BOOLEAN *value)
+ {
+-    FIXME("iface %p, type_name %s, value %p stub!\n", iface, debugstr_hstring(type_name), value);
++    WCHAR key[MAX_PATH];
++    HKEY hkey;
++    int len;
++
++    FIXME("iface %p, type_name %s, value %p semi-stub: only classes and contracts are known.\n", iface, debugstr_hstring(type_name), value);
+ 
+     if (!type_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = is_api_contract_present( type_name, 1 );
++    len = swprintf( key, ARRAY_SIZE(key), L"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\%s",
++                    WindowsGetStringRawBuffer( type_name, NULL ) );
++    if (!*value && len > 0 && !RegOpenKeyExW( HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &hkey ))
++    {
++        *value = TRUE;
++        RegCloseKey( hkey );
++    }
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsMethodPresent(
+@@ -178,7 +191,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsMethodPresentWithArit
+     if (!type_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsEventPresent(
+@@ -190,7 +204,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsEventPresent(
+     if (!type_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsPropertyPresent(
+@@ -202,7 +217,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsPropertyPresent(
+     if (!type_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsReadOnlyPropertyPresent(
+@@ -215,7 +231,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsReadOnlyPropertyPrese
+     if (!type_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsWriteablePropertyPresent(
+@@ -227,7 +244,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsWriteablePropertyPres
+     if (!type_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsEnumNamedValuePresent(
+@@ -239,7 +257,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsEnumNamedValuePresent
+     if (!enum_type_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE api_information_statics_IsApiContractPresentByMajor(
+@@ -259,13 +278,14 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsApiContractPresentByM
+         IApiInformationStatics *iface, HSTRING contract_name, UINT16 major_version,
+         UINT16 minor_version, BOOLEAN *value)
+ {
+-    FIXME("iface %p, contract_name %s, major_version %u, minor_version %u, value %p stub!\n", iface,
++    FIXME("iface %p, contract_name %s, major_version %u, minor_version %u, value %p semi-stub.\n", iface,
+             debugstr_hstring(contract_name), major_version, minor_version, value);
+ 
+     if (!contract_name)
+         return E_INVALIDARG;
+ 
+-    return E_NOTIMPL;
++    *value = is_api_contract_present( contract_name, major_version );
++    return S_OK;
+ }
+ 
+ static const struct IApiInformationStaticsVtbl api_information_statics_vtbl =

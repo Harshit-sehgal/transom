@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 05:19:26 +0530
+Subject: [PATCH] d2d1: Implement GetWidenedBounds(), ellipse and rounded
+ rectangle bounds; draw rounded rectangle outlines the right way up.
+
+The UI compositor asks for the bounds of every stroked shape and makes a new Direct3D device on each failure, at every frame, until memory runs out. The outline of a rounded rectangle had its corner arcs outside the rectangle.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
+index 28a72b4528fdc5d27df3ce880d8afe7875f466d1..0b6e72cc9864c9337b5ee1eff8cba554cf1a12b4 100644
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -4021,13 +4021,295 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_GetBounds(ID2D1PathGeometry1
+     return S_OK;
+ }
+ 
++/* Collects the bounds of a stroked outline, which comes in as lines through ID2D1Geometry::Simplify(). */
++struct d2d_stroke_bounds
++{
++    ID2D1SimplifiedGeometrySink ID2D1SimplifiedGeometrySink_iface;
++    D2D1_MATRIX_3X2_F transform;
++    D2D1_STROKE_STYLE_PROPERTIES1 desc;
++    float half_width;
++    D2D1_RECT_F bounds;
++
++    D2D1_POINT_2F *points;
++    size_t points_size;
++    size_t count;
++    HRESULT hr;
++};
++
++static inline struct d2d_stroke_bounds *stroke_bounds_from_sink(ID2D1SimplifiedGeometrySink *iface)
++{
++    return CONTAINING_RECORD(iface, struct d2d_stroke_bounds, ID2D1SimplifiedGeometrySink_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_stroke_bounds_QueryInterface(ID2D1SimplifiedGeometrySink *iface, REFIID iid, void **out)
++{
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_stroke_bounds_AddRef(ID2D1SimplifiedGeometrySink *iface)
++{
++    return 2;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_stroke_bounds_Release(ID2D1SimplifiedGeometrySink *iface)
++{
++    return 1;
++}
++
++static void STDMETHODCALLTYPE d2d_stroke_bounds_SetFillMode(ID2D1SimplifiedGeometrySink *iface, D2D1_FILL_MODE mode)
++{
++}
++
++static void STDMETHODCALLTYPE d2d_stroke_bounds_SetSegmentFlags(ID2D1SimplifiedGeometrySink *iface, D2D1_PATH_SEGMENT flags)
++{
++}
++
++static void STDMETHODCALLTYPE d2d_stroke_bounds_AddLines(ID2D1SimplifiedGeometrySink *iface,
++        const D2D1_POINT_2F *points, UINT32 count)
++{
++    struct d2d_stroke_bounds *sink = stroke_bounds_from_sink(iface);
++    size_t i;
++
++    if (!d2d_array_reserve((void **)&sink->points, &sink->points_size, sink->count + count, sizeof(*points)))
++    {
++        sink->hr = E_OUTOFMEMORY;
++        return;
++    }
++    for (i = 0; i < count; ++i)
++    {
++        const D2D1_POINT_2F *prev = sink->count ? &sink->points[sink->count - 1] : NULL;
++
++        if (!prev || prev->x != points[i].x || prev->y != points[i].y)
++            sink->points[sink->count++] = points[i];
++    }
++}
++
++static void STDMETHODCALLTYPE d2d_stroke_bounds_BeginFigure(ID2D1SimplifiedGeometrySink *iface,
++        D2D1_POINT_2F start, D2D1_FIGURE_BEGIN begin)
++{
++    stroke_bounds_from_sink(iface)->count = 0;
++    d2d_stroke_bounds_AddLines(iface, &start, 1);
++}
++
++static void STDMETHODCALLTYPE d2d_stroke_bounds_AddBeziers(ID2D1SimplifiedGeometrySink *iface,
++        const D2D1_BEZIER_SEGMENT *beziers, UINT32 count)
++{
++    ERR("Unexpected curves.\n");
++}
++
++/* The point at "along" times "direction" and "across" times its normal from "origin", in half stroke widths. */
++static void d2d_stroke_bounds_add(struct d2d_stroke_bounds *sink, const D2D1_POINT_2F *origin,
++        const D2D1_POINT_2F *direction, float along, float across)
++{
++    D2D1_POINT_2F p;
++
++    p.x = origin->x + sink->half_width * (along * direction->x - across * direction->y);
++    p.y = origin->y + sink->half_width * (along * direction->y + across * direction->x);
++    d2d_point_transform(&p, &sink->transform, p.x, p.y);
++    d2d_rect_expand(&sink->bounds, &p);
++}
++
++static void d2d_stroke_bounds_add_circle(struct d2d_stroke_bounds *sink, const D2D1_POINT_2F *centre)
++{
++    const D2D1_MATRIX_3X2_F *m = &sink->transform;
++    float x = sink->half_width * hypotf(m->_11, m->_21), y = sink->half_width * hypotf(m->_12, m->_22);
++    D2D1_POINT_2F c, p;
++
++    d2d_point_transform(&c, m, centre->x, centre->y);
++    d2d_point_set(&p, c.x - x, c.y - y);
++    d2d_rect_expand(&sink->bounds, &p);
++    d2d_point_set(&p, c.x + x, c.y + y);
++    d2d_rect_expand(&sink->bounds, &p);
++}
++
++static void d2d_stroke_bounds_add_cap(struct d2d_stroke_bounds *sink, const D2D1_POINT_2F *p,
++        const D2D1_POINT_2F *direction, D2D1_CAP_STYLE cap)
++{
++    if (cap == D2D1_CAP_STYLE_ROUND)
++    {
++        d2d_stroke_bounds_add_circle(sink, p);
++    }
++    else if (cap == D2D1_CAP_STYLE_SQUARE)
++    {
++        d2d_stroke_bounds_add(sink, p, direction, 1.0f, 1.0f);
++        d2d_stroke_bounds_add(sink, p, direction, 1.0f, -1.0f);
++    }
++    else if (cap == D2D1_CAP_STYLE_TRIANGLE)
++    {
++        d2d_stroke_bounds_add(sink, p, direction, 1.0f, 0.0f);
++    }
++}
++
++static void d2d_stroke_bounds_add_join(struct d2d_stroke_bounds *sink, const D2D1_POINT_2F *p,
++        const D2D1_POINT_2F *in, const D2D1_POINT_2F *out)
++{
++    float dot = in->x * out->x + in->y * out->y, limit = max(sink->desc.miterLimit, 1.0f), ratio, across = 0.0f;
++    D2D1_POINT_2F tip;
++
++    if (sink->desc.lineJoin == D2D1_LINE_JOIN_ROUND)
++    {
++        d2d_stroke_bounds_add_circle(sink, p);
++        return;
++    }
++    if (sink->desc.lineJoin == D2D1_LINE_JOIN_BEVEL || dot > 0.99999f)
++        return;
++
++    /* The miter's length compared to the stroke width. */
++    ratio = dot > -0.999999f ? sqrtf(2.0f / (1.0f + dot)) : INFINITY;
++    if (ratio > limit)
++    {
++        if (sink->desc.lineJoin == D2D1_LINE_JOIN_MITER_OR_BEVEL)
++            return;
++        /* Cut off at the limit. */
++        across = isinf(ratio) ? 1.0f : (ratio - limit) / sqrtf(ratio * ratio - 1.0f);
++        ratio = limit;
++    }
++    d2d_point_set(&tip, in->x - out->x, in->y - out->y);
++    d2d_point_normalise(&tip);
++    d2d_stroke_bounds_add(sink, p, &tip, ratio, across);
++    d2d_stroke_bounds_add(sink, p, &tip, ratio, -across);
++}
++
++static void STDMETHODCALLTYPE d2d_stroke_bounds_EndFigure(ID2D1SimplifiedGeometrySink *iface, D2D1_FIGURE_END end)
++{
++    struct d2d_stroke_bounds *sink = stroke_bounds_from_sink(iface);
++    D2D1_POINT_2F first = {1.0f, 0.0f}, prev = {1.0f, 0.0f}, dir;
++    const D2D1_POINT_2F *p = sink->points;
++    size_t i, segment_count;
++    BOOL closed;
++
++    if (FAILED(sink->hr) || !sink->count)
++        return;
++
++    if ((closed = end == D2D1_FIGURE_END_CLOSED) && sink->count > 1
++            && p[0].x == p[sink->count - 1].x && p[0].y == p[sink->count - 1].y)
++        --sink->count;
++    if (sink->count == 1)
++        closed = FALSE;
++
++    segment_count = closed ? sink->count : sink->count - 1;
++    for (i = 0; i < segment_count; ++i)
++    {
++        const D2D1_POINT_2F *a = &p[i], *b = &p[(i + 1) % sink->count];
++
++        d2d_point_subtract(&dir, b, a);
++        d2d_point_normalise(&dir);
++        d2d_stroke_bounds_add(sink, a, &dir, 0.0f, 1.0f);
++        d2d_stroke_bounds_add(sink, a, &dir, 0.0f, -1.0f);
++        d2d_stroke_bounds_add(sink, b, &dir, 0.0f, 1.0f);
++        d2d_stroke_bounds_add(sink, b, &dir, 0.0f, -1.0f);
++        if (i)
++            d2d_stroke_bounds_add_join(sink, a, &prev, &dir);
++        else
++            first = dir;
++        prev = dir;
++    }
++
++    if (closed)
++    {
++        d2d_stroke_bounds_add_join(sink, &p[0], &prev, &first);
++    }
++    else
++    {
++        d2d_point_set(&dir, -first.x, -first.y);
++        d2d_stroke_bounds_add_cap(sink, &p[0], &dir, sink->desc.startCap);
++        d2d_stroke_bounds_add_cap(sink, &p[sink->count - 1], &prev, sink->desc.endCap);
++    }
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_stroke_bounds_Close(ID2D1SimplifiedGeometrySink *iface)
++{
++    return S_OK;
++}
++
++static const struct ID2D1SimplifiedGeometrySinkVtbl d2d_stroke_bounds_vtbl =
++{
++    d2d_stroke_bounds_QueryInterface,
++    d2d_stroke_bounds_AddRef,
++    d2d_stroke_bounds_Release,
++    d2d_stroke_bounds_SetFillMode,
++    d2d_stroke_bounds_SetSegmentFlags,
++    d2d_stroke_bounds_BeginFigure,
++    d2d_stroke_bounds_AddLines,
++    d2d_stroke_bounds_AddBeziers,
++    d2d_stroke_bounds_EndFigure,
++    d2d_stroke_bounds_Close,
++};
++
++/* Dashes are taken as a solid line, so their bounds can be a little too large. */
++static HRESULT d2d_geometry_get_widened_bounds(ID2D1Geometry *geometry, float stroke_width,
++        ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform, float tolerance, D2D1_RECT_F *bounds)
++{
++    struct d2d_stroke_bounds sink =
++    {
++        .ID2D1SimplifiedGeometrySink_iface.lpVtbl = &d2d_stroke_bounds_vtbl,
++        .transform = transform ? *transform : identity,
++        .desc = {.lineJoin = D2D1_LINE_JOIN_MITER, .miterLimit = 10.0f},
++        .half_width = fabsf(stroke_width) * 0.5f,
++        .bounds = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX},
++    };
++    const D2D1_MATRIX_3X2_F *geometry_transform = NULL;
++    HRESULT hr;
++
++    if (stroke_style)
++        sink.desc = unsafe_impl_from_ID2D1StrokeStyle(stroke_style)->desc;
++    if (sink.desc.transformType != D2D1_STROKE_TRANSFORM_TYPE_NORMAL)
++    {
++        /* The transform does not apply to the stroke. */
++        geometry_transform = transform;
++        sink.transform = identity;
++        if (sink.desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE)
++            sink.half_width = 0.5f;
++    }
++    if (!(tolerance > 0.0f))
++        tolerance = D2D1_DEFAULT_FLATTENING_TOLERANCE;
++
++    hr = ID2D1Geometry_Simplify(geometry, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, geometry_transform,
++            tolerance, &sink.ID2D1SimplifiedGeometrySink_iface);
++    free(sink.points);
++    if (SUCCEEDED(hr))
++        hr = sink.hr;
++    if (FAILED(hr))
++        return hr;
++
++    if (sink.bounds.left > sink.bounds.right)
++    {
++        sink.bounds.left = sink.bounds.top = INFINITY;
++        sink.bounds.right = sink.bounds.bottom = FLT_MAX;
++    }
++    *bounds = sink.bounds;
++    return S_OK;
++}
++
++/* The bounds of an ellipse: its extents are the lengths of the transformed axes' components. */
++static void d2d_rect_add_ellipse(D2D1_RECT_F *bounds, const D2D1_MATRIX_3X2_F *transform, float x, float y,
++        float radius_x, float radius_y)
++{
++    const D2D1_MATRIX_3X2_F *m = transform ? transform : &identity;
++    float w = hypotf(radius_x * m->_11, radius_y * m->_21), h = hypotf(radius_x * m->_12, radius_y * m->_22);
++    D2D1_POINT_2F c, p;
++
++    d2d_point_transform(&c, m, x, y);
++    d2d_point_set(&p, c.x - w, c.y - h);
++    d2d_rect_expand(bounds, &p);
++    d2d_point_set(&p, c.x + w, c.y + h);
++    d2d_rect_expand(bounds, &p);
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_GetWidenedBounds(ID2D1PathGeometry1 *iface, float stroke_width,
+         ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform, float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    struct d2d_geometry *geometry = impl_from_ID2D1PathGeometry1(iface);
++
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    if (geometry->u.path.state != D2D_GEOMETRY_STATE_CLOSED)
++        return D2DERR_WRONG_STATE;
++
++    return d2d_geometry_get_widened_bounds(&geometry->ID2D1Geometry_iface, stroke_width, stroke_style,
++            transform, tolerance, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_StrokeContainsPoint(ID2D1PathGeometry1 *iface,
+@@ -4976,19 +5258,28 @@ static void STDMETHODCALLTYPE d2d_ellipse_geometry_GetFactory(ID2D1EllipseGeomet
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_GetBounds(ID2D1EllipseGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, transform %p, bounds %p stub!\n", iface, transform, bounds);
++    struct d2d_geometry *geometry = impl_from_ID2D1EllipseGeometry(iface);
++    const D2D1_ELLIPSE *e = &geometry->u.ellipse.ellipse;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, bounds %p.\n", iface, transform, bounds);
++
++    *bounds = (D2D1_RECT_F){FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
++    d2d_rect_add_ellipse(bounds, transform, e->point.x, e->point.y, e->radiusX, e->radiusY);
++
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_GetWidenedBounds(ID2D1EllipseGeometry *iface,
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    struct d2d_geometry *geometry = impl_from_ID2D1EllipseGeometry(iface);
++
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds(&geometry->ID2D1Geometry_iface, stroke_width, stroke_style,
++            transform, tolerance, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_StrokeContainsPoint(ID2D1EllipseGeometry *iface,
+@@ -5396,10 +5687,13 @@ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_GetWidenedBounds(ID2D1Re
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    struct d2d_geometry *geometry = impl_from_ID2D1RectangleGeometry(iface);
++
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds(&geometry->ID2D1Geometry_iface, stroke_width, stroke_style,
++            transform, tolerance, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_StrokeContainsPoint(ID2D1RectangleGeometry *iface,
+@@ -5843,19 +6137,35 @@ static void STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_GetFactory(ID2D1Rou
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_GetBounds(ID2D1RoundedRectangleGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, transform %p, bounds %p stub!\n", iface, transform, bounds);
++    struct d2d_geometry *geometry = impl_from_ID2D1RoundedRectangleGeometry(iface);
++    const D2D1_ROUNDED_RECT *r = &geometry->u.rounded_rectangle.rounded_rect;
++    float left = min(r->rect.left, r->rect.right), right = max(r->rect.left, r->rect.right);
++    float top = min(r->rect.top, r->rect.bottom), bottom = max(r->rect.top, r->rect.bottom);
++    float rx = min(r->radiusX, (right - left) * 0.5f);
++    float ry = min(r->radiusY, (bottom - top) * 0.5f);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, transform %p, bounds %p.\n", iface, transform, bounds);
++
++    *bounds = (D2D1_RECT_F){FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
++    d2d_rect_add_ellipse(bounds, transform, left + rx, top + ry, rx, ry);
++    d2d_rect_add_ellipse(bounds, transform, right - rx, top + ry, rx, ry);
++    d2d_rect_add_ellipse(bounds, transform, left + rx, bottom - ry, rx, ry);
++    d2d_rect_add_ellipse(bounds, transform, right - rx, bottom - ry, rx, ry);
++
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_GetWidenedBounds(ID2D1RoundedRectangleGeometry *iface,
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    struct d2d_geometry *geometry = impl_from_ID2D1RoundedRectangleGeometry(iface);
++
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds(&geometry->ID2D1Geometry_iface, stroke_width, stroke_style,
++            transform, tolerance, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_StrokeContainsPoint(
+@@ -5909,37 +6219,43 @@ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_Simplify(ID2D1Ro
+     struct d2d_figure figure = { 0 };
+     D2D1_BEZIER_SEGMENT segments[4];
+     D2D1_POINT_2F start_point, p;
++    float l, t, right, bottom;
+     D2D1_ELLIPSE ellipse;
+     bool ret;
+ 
+     TRACE("iface %p, option %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, option, transform, tolerance, sink);
+ 
++    l = min(r->rect.left, r->rect.right);
++    t = min(r->rect.top, r->rect.bottom);
++    right = max(r->rect.left, r->rect.right);
++    bottom = max(r->rect.top, r->rect.bottom);
+     d2d_point_set(&ellipse.point, 0.0f, 0.0f);
+-    ellipse.radiusX = r->radiusX;
+-    ellipse.radiusY = r->radiusY;
++    ellipse.radiusX = min(r->radiusX, (right - l) * 0.5f);
++    ellipse.radiusY = min(r->radiusY, (bottom - t) * 0.5f);
+ 
++    /* From the leftmost point, over the top. */
+     d2d_ellipse_to_segments(&ellipse, &start_point, segments);
+ 
+-    d2d_point_set(&p, r->rect.left + r->radiusX, r->rect.bottom + r->radiusY);
++    d2d_point_set(&p, l + ellipse.radiusX, t + ellipse.radiusY);
+     d2d_point_translate(&start_point, p.x, p.y);
+     d2d_bezier_segment_translate(&segments[0], p.x, p.y);
+-    d2d_point_set(&p, r->rect.right - r->radiusX, r->rect.bottom + r->radiusY);
++    d2d_point_set(&p, right - ellipse.radiusX, t + ellipse.radiusY);
+     d2d_bezier_segment_translate(&segments[1], p.x, p.y);
+-    d2d_point_set(&p, r->rect.right - r->radiusX, r->rect.top - r->radiusY);
++    d2d_point_set(&p, right - ellipse.radiusX, bottom - ellipse.radiusY);
+     d2d_bezier_segment_translate(&segments[2], p.x, p.y);
+-    d2d_point_set(&p, r->rect.left + r->radiusX, r->rect.top - r->radiusY);
++    d2d_point_set(&p, l + ellipse.radiusX, bottom - ellipse.radiusY);
+     d2d_bezier_segment_translate(&segments[3], p.x, p.y);
+ 
+     ret = d2d_figure_begin(&figure, start_point, D2D1_FIGURE_BEGIN_FILLED);
+     ret = ret && d2d_figure_add_beziers(&figure, &segments[0], 1);
+-    d2d_point_set(&p, r->rect.right - r->radiusX, r->rect.bottom);
++    d2d_point_set(&p, right - ellipse.radiusX, t);
+     ret = ret && d2d_figure_add_lines(&figure, &p, 1);
+     ret = ret && d2d_figure_add_beziers(&figure, &segments[1], 1);
+-    d2d_point_set(&p, r->rect.right, r->rect.top - r->radiusY);
++    d2d_point_set(&p, right, bottom - ellipse.radiusY);
+     ret = ret && d2d_figure_add_lines(&figure, &p, 1);
+     ret = ret && d2d_figure_add_beziers(&figure, &segments[2], 1);
+-    d2d_point_set(&p, r->rect.left + r->radiusX, r->rect.top);
++    d2d_point_set(&p, l + ellipse.radiusX, bottom);
+     ret = ret && d2d_figure_add_lines(&figure, &p, 1);
+     ret = ret && d2d_figure_add_beziers(&figure, &segments[3], 1);
+     if (!ret)
+@@ -6288,10 +6604,13 @@ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_GetWidenedBounds(ID2D1
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    struct d2d_geometry *geometry = impl_from_ID2D1TransformedGeometry(iface);
++
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds(&geometry->ID2D1Geometry_iface, stroke_width, stroke_style,
++            transform, tolerance, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_StrokeContainsPoint(ID2D1TransformedGeometry *iface,

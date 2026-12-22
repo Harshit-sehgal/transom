@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 01:19:42 +0530
+Subject: [PATCH] userenv: Never delete files with an AppContainer profile,
+ symlinks can lead outside it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/userenv/userenv_main.c b/dlls/userenv/userenv_main.c
+index cad5b880759a81469db773717fe86c32401c6eea..e0c96f8627e7c5449c01fb54a4b79bbd3f98d70a 100644
+--- a/dlls/userenv/userenv_main.c
++++ b/dlls/userenv/userenv_main.c
+@@ -794,35 +794,6 @@ static BOOL create_directories( WCHAR *path )
+     return CreateDirectoryW( path, NULL ) || GetLastError() == ERROR_ALREADY_EXISTS;
+ }
+ 
+-/* links are removed, not followed */
+-static BOOL delete_tree( const WCHAR *path )
+-{
+-    WIN32_FIND_DATAW data;
+-    WCHAR *child;
+-    SIZE_T len = wcslen( path ) + ARRAY_SIZE(data.cFileName) + 2;
+-    HANDLE find;
+-    BOOL ret = TRUE;
+-
+-    if (!(child = HeapAlloc( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return FALSE;
+-    swprintf( child, len, L"%s\\*", path );
+-    if ((find = FindFirstFileW( child, &data )) != INVALID_HANDLE_VALUE)
+-    {
+-        do
+-        {
+-            if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
+-            swprintf( child, len, L"%s\\%s", path, data.cFileName );
+-            if (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+-                SetFileAttributesW( child, data.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY );
+-            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ret = DeleteFileW( child ) && ret;
+-            else if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ret = RemoveDirectoryW( child ) && ret;
+-            else ret = delete_tree( child ) && ret;
+-        } while (FindNextFileW( find, &data ));
+-        FindClose( find );
+-    }
+-    HeapFree( GetProcessHeap(), 0, child );
+-    return (RemoveDirectoryW( path ) || GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) && ret;
+-}
+-
+ /***********************************************************************
+  *           CreateAppContainerProfile   (USERENV.@)
+  */
+@@ -868,11 +839,21 @@ HRESULT WINAPI DeleteAppContainerProfile( const WCHAR *name )
+     TRACE( "%s\n", debugstr_w(name) );
+ 
+     if (!is_container_name( name )) return E_INVALIDARG;
+-    if (FAILED(hr = get_container_path( name, path, ARRAY_SIZE(path) ))) return hr;
++    if (FAILED(hr = get_container_path( name, path, ARRAY_SIZE(path) - ARRAY_SIZE(L"\\AC\\Temp") ))) return hr;
+     if (FAILED(hr = DeriveAppContainerSidFromAppContainerName( name, &sid ))) return hr;
+-    /* an installed package has a folder of the same form: delete only what CreateAppContainerProfile() made */
+-    if (SUCCEEDED(hr = AppContainerUnregisterSid( sid )) && !delete_tree( path ))
+-        hr = HRESULT_FROM_WIN32( GetLastError() );
++    /* Windows deletes the contents too. A Unix symlink looks like a plain folder to us, so doing that could delete
++     * files outside the profile: remove the folders only while they are empty. */
++    if (SUCCEEDED(hr = AppContainerUnregisterSid( sid )))
++    {
++        SIZE_T len = wcslen( path );
++
++        wcscpy( path + len, L"\\AC\\Temp" );
++        RemoveDirectoryW( path );
++        wcscpy( path + len, L"\\AC" );
++        RemoveDirectoryW( path );
++        path[len] = 0;
++        RemoveDirectoryW( path );
++    }
+     if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) hr = S_OK;
+     FreeSid( sid );
+     return hr;

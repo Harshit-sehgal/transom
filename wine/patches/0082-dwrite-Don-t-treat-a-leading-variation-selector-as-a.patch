@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 12:09:19 +0530
+Subject: [PATCH] dwrite: Don't treat a leading variation selector as an emoji.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dwrite/analyzer.c b/dlls/dwrite/analyzer.c
+index 3a0ffa61b2d89318a204d9e0aa3c0bc8b7adffed..ca1488836f84b1f915df03f117e87dd4c143c4c8 100644
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -2668,13 +2668,14 @@ static UINT32 fallback_font_get_supported_length(IDWriteFont3 *font, IDWriteText
+     return mapped;
+ }
+ 
+-/* Looks up a mapping for current character. Any character is an emoji when followed by the emoji variation selector. */
++/* Looks up a mapping for current character. Any character but a selector is an emoji when followed by the emoji
++   variation selector. */
+ static const struct fallback_mapping * fallback_get_current_mapping(const struct fallback_data *data,
+         struct fallback_locale *locale, const struct text_source_context *context)
+ {
+     unsigned int ch = context->ch;
+ 
+-    if (ch <= 0xffff && context->consumed < context->length && context->cursor < context->chunk_length
++    if (ch <= 0xffff && !fallback_is_uvs(context) && context->consumed < context->length && context->cursor < context->chunk_length
+             && context->text[context->cursor] == 0xfe0f)
+         ch = 0x1f600;
+ 

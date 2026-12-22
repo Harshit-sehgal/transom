@@ -1,0 +1,816 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 16 Dec 2026 05:12:20 +0530
+Subject: [PATCH] wintypes: Add Windows.Foundation.MemoryBuffer and
+ IBufferStatics.
+
+Dia aborts when the class is missing, which happened when a sign-in window opened. Buffers now also report their class name and trust level.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/wintypes/Makefile.in b/dlls/wintypes/Makefile.in
+index f768bc4dc3df8dae453b20a9ee49d837fdcdacc9..806d7ab35269a319303f75d6f5eaea8a90999510 100644
+--- a/dlls/wintypes/Makefile.in
++++ b/dlls/wintypes/Makefile.in
+@@ -7,6 +7,7 @@ SOURCES = \
+ 	classes.idl \
+ 	main.c \
+ 	map.c \
++	memorybuffer.c \
+ 	propertyset.c \
+ 	storage.c \
+ 	wintypes_private.idl
+diff --git a/dlls/wintypes/buffer.c b/dlls/wintypes/buffer.c
+index 620cb39709e5a131be292b853e7d4933743178b9..535f885bf58eaea3eea77d2856d29a4fa4ebdc1a 100644
+--- a/dlls/wintypes/buffer.c
++++ b/dlls/wintypes/buffer.c
+@@ -27,6 +27,7 @@ struct buffer_factory_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+     IBufferFactory IBufferFactory_iface;
++    IBufferStatics IBufferStatics_iface;
+     LONG ref;
+ };
+ 
+@@ -58,6 +59,13 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID( iid, &IID_IBufferStatics ))
++    {
++        *out = &impl->IBufferStatics_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
+     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -189,14 +197,14 @@ static HRESULT WINAPI buffer_GetIids( IBuffer *iface, ULONG *iid_count, IID **ii
+ 
+ static HRESULT WINAPI buffer_GetRuntimeClassName( IBuffer *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    return WindowsCreateString( RuntimeClass_Windows_Storage_Streams_Buffer,
++                                ARRAY_SIZE(RuntimeClass_Windows_Storage_Streams_Buffer) - 1, class_name );
+ }
+ 
+ static HRESULT WINAPI buffer_GetTrustLevel( IBuffer *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI buffer_get_Capacity( IBuffer *iface, UINT32 *value )
+@@ -324,10 +332,47 @@ static const struct IBufferFactoryVtbl buffer_factory_statics_vtbl =
+     buffer_factory_statics_Create,
+ };
+ 
++DEFINE_IINSPECTABLE( buffer_statics, IBufferStatics, struct buffer_factory_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI buffer_statics_CreateCopyFromMemoryBuffer( IBufferStatics *iface, IMemoryBuffer *input, IBuffer **value )
++{
++    TRACE( "iface %p, input %p, value %p.\n", iface, input, value );
++
++    if (!input) return E_INVALIDARG;
++    return memory_buffer_copy_to_buffer( input, value );
++}
++
++static HRESULT WINAPI buffer_statics_CreateMemoryBufferOverIBuffer( IBufferStatics *iface, IBuffer *input, IMemoryBuffer **value )
++{
++    UINT32 capacity;
++    HRESULT hr;
++
++    TRACE( "iface %p, input %p, value %p.\n", iface, input, value );
++
++    if (!input) return E_INVALIDARG;
++    if (FAILED(hr = IBuffer_get_Capacity( input, &capacity ))) return hr;
++    return memory_buffer_create_over( input, capacity, value );
++}
++
++static const struct IBufferStaticsVtbl buffer_statics_vtbl =
++{
++    buffer_statics_QueryInterface,
++    buffer_statics_AddRef,
++    buffer_statics_Release,
++    /* IInspectable methods */
++    buffer_statics_GetIids,
++    buffer_statics_GetRuntimeClassName,
++    buffer_statics_GetTrustLevel,
++    /* IBufferStatics methods */
++    buffer_statics_CreateCopyFromMemoryBuffer,
++    buffer_statics_CreateMemoryBufferOverIBuffer,
++};
++
+ static struct buffer_factory_statics buffer_factory_statics =
+ {
+     {&factory_vtbl},
+     {&buffer_factory_statics_vtbl},
++    {&buffer_statics_vtbl},
+     1,
+ };
+ 
+diff --git a/dlls/wintypes/classes.idl b/dlls/wintypes/classes.idl
+index 139b25b2f856a72c2c5bfbc243baa5b4080ec45a..847c87cd40f216ed9c7ec6aeac7224c6039a69ec 100644
+--- a/dlls/wintypes/classes.idl
++++ b/dlls/wintypes/classes.idl
+@@ -26,6 +26,7 @@ import "windows.foundation.metadata.idl";
+ import "windows.storage.streams.idl";
+ 
+ namespace Windows.Foundation {
++    runtimeclass MemoryBuffer;
+     runtimeclass PropertyValue;
+ }
+ namespace Windows.Foundation.Collections {
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+index 477997561271d8c76cda702c28b6a73c26d5951f..8086ba7a0fabd1fa89a66ba3beaa440037b02c5d 100644
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -1912,6 +1912,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+ 
+     if (!wcscmp(buffer, L"Windows.Foundation.Metadata.ApiInformation"))
+         IActivationFactory_AddRef((*factory = &api_information_statics.IActivationFactory_iface));
++    if (!wcscmp(buffer, L"Windows.Foundation.MemoryBuffer"))
++        IActivationFactory_AddRef((*factory = memory_buffer_activation_factory));
+     if (!wcscmp(buffer, L"Windows.Foundation.PropertyValue"))
+         IActivationFactory_AddRef((*factory = &property_value_statics.IActivationFactory_iface));
+     if (!wcscmp(buffer, L"Windows.Foundation.Collections.PropertySet"))
+diff --git a/dlls/wintypes/memorybuffer.c b/dlls/wintypes/memorybuffer.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e1878a0c68629dbffb6a3fa09a099b35c7caa53
+--- /dev/null
++++ b/dlls/wintypes/memorybuffer.c
+@@ -0,0 +1,653 @@
++/* WinRT Windows.Foundation.MemoryBuffer Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "robuffer.h"
++#include "initguid.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wintypes);
++
++/* memorybuffer.h has this one for C++ only */
++DEFINE_GUID( IID_IMemoryBufferByteAccess, 0x5b0d3235, 0x4dba, 0x4d44, 0x86, 0x5e, 0x8f, 0x1d, 0x0e, 0x4f, 0xd0, 0x4d );
++
++typedef struct IMemoryBufferByteAccess IMemoryBufferByteAccess;
++struct IMemoryBufferByteAccessVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IMemoryBufferByteAccess *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IMemoryBufferByteAccess *iface );
++    ULONG (WINAPI *Release)( IMemoryBufferByteAccess *iface );
++    HRESULT (WINAPI *GetBuffer)( IMemoryBufferByteAccess *iface, BYTE **value, UINT32 *capacity );
++};
++struct IMemoryBufferByteAccess
++{
++    const struct IMemoryBufferByteAccessVtbl *lpVtbl;
++};
++
++/* The memory itself is an IBuffer, so that CreateMemoryBufferOverIBuffer() needs nothing special. */
++static HRESULT buffer_get_data( IBuffer *buffer, BYTE **data )
++{
++    IBufferByteAccess *access;
++    HRESULT hr;
++
++    if (FAILED(hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access ))) return hr;
++    hr = IBufferByteAccess_Buffer( access, data );
++    IBufferByteAccess_Release( access );
++    return hr;
++}
++
++struct closed_handler
++{
++    struct closed_handler *next;
++    ITypedEventHandler_IMemoryBufferReference_IInspectable *handler;
++    EventRegistrationToken token;
++};
++
++static void free_handlers( struct closed_handler *entry )
++{
++    struct closed_handler *next;
++
++    for (; entry; entry = next)
++    {
++        next = entry->next;
++        ITypedEventHandler_IMemoryBufferReference_IInspectable_Release( entry->handler );
++        free( entry );
++    }
++}
++
++struct reference
++{
++    IMemoryBufferReference IMemoryBufferReference_iface;
++    IClosable IClosable_iface;
++    IMemoryBufferByteAccess IMemoryBufferByteAccess_iface;
++    LONG ref;
++
++    SRWLOCK lock;
++    IBuffer *buffer; /* NULL once closed */
++    BYTE *data;
++    UINT32 capacity;
++    struct closed_handler *handlers;
++};
++
++static inline struct reference *impl_from_IMemoryBufferReference( IMemoryBufferReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct reference, IMemoryBufferReference_iface );
++}
++
++static HRESULT WINAPI reference_QueryInterface( IMemoryBufferReference *iface, REFIID iid, void **out )
++{
++    struct reference *impl = impl_from_IMemoryBufferReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMemoryBufferReference ))
++        *out = &impl->IMemoryBufferReference_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_IMemoryBufferByteAccess ))
++        *out = &impl->IMemoryBufferByteAccess_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI reference_AddRef( IMemoryBufferReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IMemoryBufferReference( iface )->ref );
++}
++
++static ULONG WINAPI reference_Release( IMemoryBufferReference *iface )
++{
++    struct reference *impl = impl_from_IMemoryBufferReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        free_handlers( impl->handlers );
++        if (impl->buffer) IBuffer_Release( impl->buffer );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI reference_GetIids( IMemoryBufferReference *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI reference_GetRuntimeClassName( IMemoryBufferReference *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.Foundation.IMemoryBufferReference";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
++}
++
++static HRESULT WINAPI reference_GetTrustLevel( IMemoryBufferReference *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_get_Capacity( IMemoryBufferReference *iface, UINT32 *value )
++{
++    struct reference *impl = impl_from_IMemoryBufferReference( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    AcquireSRWLockShared( &impl->lock );
++    *value = impl->capacity;
++    ReleaseSRWLockShared( &impl->lock );
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_add_Closed( IMemoryBufferReference *iface,
++                                            ITypedEventHandler_IMemoryBufferReference_IInspectable *handler,
++                                            EventRegistrationToken *token )
++{
++    static LONG64 next_token;
++    struct reference *impl = impl_from_IMemoryBufferReference( iface );
++    struct closed_handler *entry;
++
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++
++    if (!handler) return E_INVALIDARG;
++    if (!(entry = malloc( sizeof(*entry) ))) return E_OUTOFMEMORY;
++    ITypedEventHandler_IMemoryBufferReference_IInspectable_AddRef( (entry->handler = handler) );
++    *token = entry->token = (EventRegistrationToken){ .value = InterlockedIncrement64( &next_token ) };
++
++    AcquireSRWLockExclusive( &impl->lock );
++    entry->next = impl->handlers;
++    impl->handlers = entry;
++    ReleaseSRWLockExclusive( &impl->lock );
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_remove_Closed( IMemoryBufferReference *iface, EventRegistrationToken token )
++{
++    struct reference *impl = impl_from_IMemoryBufferReference( iface );
++    struct closed_handler **ptr, *entry;
++
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    for (ptr = &impl->handlers; (entry = *ptr); ptr = &entry->next)
++    {
++        if (entry->token.value != token.value) continue;
++        *ptr = entry->next;
++        entry->next = NULL;
++        break;
++    }
++    ReleaseSRWLockExclusive( &impl->lock );
++    free_handlers( entry );
++    return S_OK;
++}
++
++static const struct IMemoryBufferReferenceVtbl reference_vtbl =
++{
++    reference_QueryInterface,
++    reference_AddRef,
++    reference_Release,
++    /* IInspectable methods */
++    reference_GetIids,
++    reference_GetRuntimeClassName,
++    reference_GetTrustLevel,
++    /* IMemoryBufferReference methods */
++    reference_get_Capacity,
++    reference_add_Closed,
++    reference_remove_Closed,
++};
++
++DEFINE_IINSPECTABLE_( reference_closable, IClosable, struct reference, reference_from_IClosable, IClosable_iface,
++                      &impl->IMemoryBufferReference_iface )
++
++static HRESULT WINAPI reference_closable_Close( IClosable *iface )
++{
++    struct reference *impl = reference_from_IClosable( iface );
++    struct closed_handler *handlers, *entry;
++    IBuffer *buffer;
++
++    TRACE( "iface %p.\n", iface );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    buffer = impl->buffer;
++    handlers = impl->handlers;
++    impl->buffer = NULL;
++    impl->data = NULL;
++    impl->capacity = 0;
++    impl->handlers = NULL;
++    ReleaseSRWLockExclusive( &impl->lock );
++
++    if (buffer)
++    {
++        for (entry = handlers; entry; entry = entry->next)
++            ITypedEventHandler_IMemoryBufferReference_IInspectable_Invoke( entry->handler, &impl->IMemoryBufferReference_iface, NULL );
++        IBuffer_Release( buffer );
++    }
++    free_handlers( handlers );
++    return S_OK;
++}
++
++static const struct IClosableVtbl reference_closable_vtbl =
++{
++    reference_closable_QueryInterface,
++    reference_closable_AddRef,
++    reference_closable_Release,
++    /* IInspectable methods */
++    reference_closable_GetIids,
++    reference_closable_GetRuntimeClassName,
++    reference_closable_GetTrustLevel,
++    /* IClosable methods */
++    reference_closable_Close,
++};
++
++static inline struct reference *impl_from_IMemoryBufferByteAccess( IMemoryBufferByteAccess *iface )
++{
++    return CONTAINING_RECORD( iface, struct reference, IMemoryBufferByteAccess_iface );
++}
++
++static HRESULT WINAPI byte_access_QueryInterface( IMemoryBufferByteAccess *iface, REFIID iid, void **out )
++{
++    return reference_QueryInterface( &impl_from_IMemoryBufferByteAccess( iface )->IMemoryBufferReference_iface, iid, out );
++}
++
++static ULONG WINAPI byte_access_AddRef( IMemoryBufferByteAccess *iface )
++{
++    return reference_AddRef( &impl_from_IMemoryBufferByteAccess( iface )->IMemoryBufferReference_iface );
++}
++
++static ULONG WINAPI byte_access_Release( IMemoryBufferByteAccess *iface )
++{
++    return reference_Release( &impl_from_IMemoryBufferByteAccess( iface )->IMemoryBufferReference_iface );
++}
++
++static HRESULT WINAPI byte_access_GetBuffer( IMemoryBufferByteAccess *iface, BYTE **value, UINT32 *capacity )
++{
++    struct reference *impl = impl_from_IMemoryBufferByteAccess( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p, capacity %p.\n", iface, value, capacity );
++
++    if (!value || !capacity) return E_POINTER;
++    AcquireSRWLockShared( &impl->lock );
++    *value = impl->data;
++    *capacity = impl->capacity;
++    hr = impl->buffer ? S_OK : RO_E_CLOSED;
++    ReleaseSRWLockShared( &impl->lock );
++    return hr;
++}
++
++static const struct IMemoryBufferByteAccessVtbl byte_access_vtbl =
++{
++    byte_access_QueryInterface,
++    byte_access_AddRef,
++    byte_access_Release,
++    byte_access_GetBuffer,
++};
++
++struct memory_buffer
++{
++    IMemoryBuffer IMemoryBuffer_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++
++    SRWLOCK lock;
++    IBuffer *buffer; /* NULL once closed */
++    BYTE *data;
++    UINT32 capacity;
++};
++
++static inline struct memory_buffer *impl_from_IMemoryBuffer( IMemoryBuffer *iface )
++{
++    return CONTAINING_RECORD( iface, struct memory_buffer, IMemoryBuffer_iface );
++}
++
++static HRESULT WINAPI memory_buffer_QueryInterface( IMemoryBuffer *iface, REFIID iid, void **out )
++{
++    struct memory_buffer *impl = impl_from_IMemoryBuffer( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMemoryBuffer ))
++        *out = &impl->IMemoryBuffer_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI memory_buffer_AddRef( IMemoryBuffer *iface )
++{
++    return InterlockedIncrement( &impl_from_IMemoryBuffer( iface )->ref );
++}
++
++static ULONG WINAPI memory_buffer_Release( IMemoryBuffer *iface )
++{
++    struct memory_buffer *impl = impl_from_IMemoryBuffer( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        if (impl->buffer) IBuffer_Release( impl->buffer );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI memory_buffer_GetIids( IMemoryBuffer *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI memory_buffer_GetRuntimeClassName( IMemoryBuffer *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_Foundation_MemoryBuffer,
++                                ARRAY_SIZE(RuntimeClass_Windows_Foundation_MemoryBuffer) - 1, class_name );
++}
++
++static HRESULT WINAPI memory_buffer_GetTrustLevel( IMemoryBuffer *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI memory_buffer_CreateReference( IMemoryBuffer *iface, IMemoryBufferReference **value )
++{
++    struct memory_buffer *impl = impl_from_IMemoryBuffer( iface );
++    struct reference *reference;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    *value = NULL;
++    if (!(reference = calloc( 1, sizeof(*reference) ))) return E_OUTOFMEMORY;
++
++    AcquireSRWLockShared( &impl->lock );
++    if ((reference->buffer = impl->buffer)) IBuffer_AddRef( reference->buffer );
++    reference->data = impl->data;
++    reference->capacity = impl->capacity;
++    ReleaseSRWLockShared( &impl->lock );
++
++    if (!reference->buffer)
++    {
++        free( reference );
++        return RO_E_CLOSED;
++    }
++    reference->IMemoryBufferReference_iface.lpVtbl = &reference_vtbl;
++    reference->IClosable_iface.lpVtbl = &reference_closable_vtbl;
++    reference->IMemoryBufferByteAccess_iface.lpVtbl = &byte_access_vtbl;
++    reference->ref = 1;
++    *value = &reference->IMemoryBufferReference_iface;
++    return S_OK;
++}
++
++static const struct IMemoryBufferVtbl memory_buffer_vtbl =
++{
++    memory_buffer_QueryInterface,
++    memory_buffer_AddRef,
++    memory_buffer_Release,
++    /* IInspectable methods */
++    memory_buffer_GetIids,
++    memory_buffer_GetRuntimeClassName,
++    memory_buffer_GetTrustLevel,
++    /* IMemoryBuffer methods */
++    memory_buffer_CreateReference,
++};
++
++DEFINE_IINSPECTABLE_( memory_buffer_closable, IClosable, struct memory_buffer, memory_buffer_from_IClosable, IClosable_iface,
++                      &impl->IMemoryBuffer_iface )
++
++/* references that are still open keep the memory */
++static HRESULT WINAPI memory_buffer_closable_Close( IClosable *iface )
++{
++    struct memory_buffer *impl = memory_buffer_from_IClosable( iface );
++    IBuffer *buffer;
++
++    TRACE( "iface %p.\n", iface );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    buffer = impl->buffer;
++    impl->buffer = NULL;
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (buffer) IBuffer_Release( buffer );
++    return S_OK;
++}
++
++static const struct IClosableVtbl memory_buffer_closable_vtbl =
++{
++    memory_buffer_closable_QueryInterface,
++    memory_buffer_closable_AddRef,
++    memory_buffer_closable_Release,
++    /* IInspectable methods */
++    memory_buffer_closable_GetIids,
++    memory_buffer_closable_GetRuntimeClassName,
++    memory_buffer_closable_GetTrustLevel,
++    /* IClosable methods */
++    memory_buffer_closable_Close,
++};
++
++HRESULT memory_buffer_create_over( IBuffer *buffer, UINT32 capacity, IMemoryBuffer **value )
++{
++    struct memory_buffer *impl;
++    HRESULT hr;
++
++    *value = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = buffer_get_data( buffer, &impl->data )))
++    {
++        free( impl );
++        return hr;
++    }
++    impl->IMemoryBuffer_iface.lpVtbl = &memory_buffer_vtbl;
++    impl->IClosable_iface.lpVtbl = &memory_buffer_closable_vtbl;
++    impl->ref = 1;
++    impl->capacity = capacity;
++    IBuffer_AddRef( (impl->buffer = buffer) );
++    *value = &impl->IMemoryBuffer_iface;
++    TRACE( "created IMemoryBuffer %p.\n", *value );
++    return S_OK;
++}
++
++static HRESULT create_buffer( UINT32 capacity, IBuffer **buffer, BYTE **data )
++{
++    IBufferFactory *factory;
++    HRESULT hr;
++
++    if (FAILED(hr = IActivationFactory_QueryInterface( buffer_activation_factory, &IID_IBufferFactory, (void **)&factory ))) return hr;
++    hr = IBufferFactory_Create( factory, capacity, buffer );
++    IBufferFactory_Release( factory );
++    if (SUCCEEDED(hr) && FAILED(hr = buffer_get_data( *buffer, data )))
++    {
++        IBuffer_Release( *buffer );
++        *buffer = NULL;
++    }
++    return hr;
++}
++
++HRESULT memory_buffer_copy_to_buffer( IMemoryBuffer *input, IBuffer **value )
++{
++    IMemoryBufferByteAccess *access;
++    IMemoryBufferReference *reference;
++    BYTE *src, *dst;
++    IClosable *closable;
++    UINT32 size;
++    HRESULT hr;
++
++    *value = NULL;
++    if (FAILED(hr = IMemoryBuffer_CreateReference( input, &reference ))) return hr;
++    if (SUCCEEDED(hr = IMemoryBufferReference_QueryInterface( reference, &IID_IMemoryBufferByteAccess, (void **)&access )))
++    {
++        if (SUCCEEDED(hr = access->lpVtbl->GetBuffer( access, &src, &size )) &&
++            SUCCEEDED(hr = create_buffer( size, value, &dst )))
++        {
++            memcpy( dst, src, size );
++            IBuffer_put_Length( *value, size );
++        }
++        access->lpVtbl->Release( access );
++    }
++    if (SUCCEEDED(IMemoryBufferReference_QueryInterface( reference, &IID_IClosable, (void **)&closable )))
++    {
++        IClosable_Close( closable );
++        IClosable_Release( closable );
++    }
++    IMemoryBufferReference_Release( reference );
++    return hr;
++}
++
++struct memory_buffer_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IMemoryBufferFactory IMemoryBufferFactory_iface;
++    LONG ref;
++};
++
++static inline struct memory_buffer_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct memory_buffer_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct memory_buffer_factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IMemoryBufferFactory ))
++        *out = &impl->IMemoryBufferFactory_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return InterlockedIncrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return InterlockedDecrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    return memory_buffer_GetRuntimeClassName( NULL, class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL; /* the class has no default constructor */
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( memory_buffer_factory, IMemoryBufferFactory, struct memory_buffer_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI memory_buffer_factory_Create( IMemoryBufferFactory *iface, UINT32 capacity, IMemoryBuffer **value )
++{
++    IBuffer *buffer;
++    BYTE *data;
++    HRESULT hr;
++
++    TRACE( "iface %p, capacity %u, value %p.\n", iface, capacity, value );
++
++    *value = NULL;
++    if (capacity > INT_MAX) return E_INVALIDARG;
++    if (FAILED(hr = create_buffer( capacity, &buffer, &data ))) return hr;
++    memset( data, 0, capacity );
++    hr = memory_buffer_create_over( buffer, capacity, value );
++    IBuffer_Release( buffer );
++    return hr;
++}
++
++static const struct IMemoryBufferFactoryVtbl memory_buffer_factory_vtbl =
++{
++    memory_buffer_factory_QueryInterface,
++    memory_buffer_factory_AddRef,
++    memory_buffer_factory_Release,
++    /* IInspectable methods */
++    memory_buffer_factory_GetIids,
++    memory_buffer_factory_GetRuntimeClassName,
++    memory_buffer_factory_GetTrustLevel,
++    /* IMemoryBufferFactory methods */
++    memory_buffer_factory_Create,
++};
++
++static struct memory_buffer_factory memory_buffer_factory =
++{
++    {&factory_vtbl},
++    {&memory_buffer_factory_vtbl},
++    1,
++};
++
++IActivationFactory *memory_buffer_activation_factory = &memory_buffer_factory.IActivationFactory_iface;
+diff --git a/dlls/wintypes/private.h b/dlls/wintypes/private.h
+index 901b651208b8318b394184e5224c77ebcf70c1b0..98ec29f60fdd51f43e38386bcfa40a13eb992fec 100644
+--- a/dlls/wintypes/private.h
++++ b/dlls/wintypes/private.h
+@@ -52,8 +52,12 @@ extern HRESULT multi_threaded_map_create( const struct map_iids *iids, IInspecta
+ 
+ extern IActivationFactory *data_writer_activation_factory;
+ extern IActivationFactory *buffer_activation_factory;
++extern IActivationFactory *memory_buffer_activation_factory;
+ extern IActivationFactory *property_set_factory;
+ 
++extern HRESULT memory_buffer_create_over( IBuffer *buffer, UINT32 capacity, IMemoryBuffer **value );
++extern HRESULT memory_buffer_copy_to_buffer( IMemoryBuffer *input, IBuffer **value );
++
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+     {                                                                                              \

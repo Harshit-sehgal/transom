@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 03:40:40 +0530
+Subject: [PATCH] twinapi.appcore: ICoreApplication and IStaticLifetime;
+ userenv: profile directory sizes and GetAllUsersProfileDirectory
+
+
+diff --git a/dlls/twinapi.appcore/core_application.c b/dlls/twinapi.appcore/core_application.c
+index c3325581bf227360dcb2837965eb1474eed3bee6..daee76ea0a63e334b4c378ca36b1b1a89e10a2f2 100644
+--- a/dlls/twinapi.appcore/core_application.c
++++ b/dlls/twinapi.appcore/core_application.c
+@@ -18,12 +18,37 @@
+  */
+ 
+ #include "private.h"
++#include "roapi.h"
++#include "appmodel.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
+ 
++/* C++/WinRT keeps "static lifetime" factories in a map it gets here (strings/base_abi.h in microsoft/cppwinrt). */
++static const IID IID_IStaticLifetime = {0x17b0e613, 0x942a, 0x422d, {0x90, 0x4c, 0xf9, 0x0d, 0xc7, 0x1a, 0x7d, 0xae}};
++
++typedef struct IStaticLifetime IStaticLifetime;
++typedef struct IStaticLifetimeVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IStaticLifetime *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IStaticLifetime *iface );
++    ULONG (WINAPI *Release)( IStaticLifetime *iface );
++    HRESULT (WINAPI *GetIids)( IStaticLifetime *iface, ULONG *iid_count, IID **iids );
++    HRESULT (WINAPI *GetRuntimeClassName)( IStaticLifetime *iface, HSTRING *class_name );
++    HRESULT (WINAPI *GetTrustLevel)( IStaticLifetime *iface, TrustLevel *trust_level );
++    HRESULT (WINAPI *unused)( IStaticLifetime *iface );
++    HRESULT (WINAPI *GetCollection)( IStaticLifetime *iface, IUnknown **value );
++} IStaticLifetimeVtbl;
++struct IStaticLifetime
++{
++    const IStaticLifetimeVtbl *lpVtbl;
++};
++
+ struct factory
+ {
+     IActivationFactory IActivationFactory_iface;
++    ICoreApplication ICoreApplication_iface;
++    IStaticLifetime IStaticLifetime_iface;
++    IPropertySet *properties;
+     LONG ref;
+ };
+ 
+@@ -48,6 +73,20 @@ static HRESULT WINAPI activation_factory_QueryInterface( IActivationFactory *ifa
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID( iid, &IID_ICoreApplication ))
++    {
++        IActivationFactory_AddRef( &impl->IActivationFactory_iface );
++        *out = &impl->ICoreApplication_iface;
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IStaticLifetime ))
++    {
++        IActivationFactory_AddRef( &impl->IActivationFactory_iface );
++        *out = &impl->IStaticLifetime_iface;
++        return S_OK;
++    }
++
+     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -106,9 +145,162 @@ static const struct IActivationFactoryVtbl activation_factory_vtbl =
+     activation_factory_ActivateInstance,
+ };
+ 
++DEFINE_IINSPECTABLE( core_application, ICoreApplication, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI core_application_get_Id( ICoreApplication *iface, HSTRING *value )
++{
++    WCHAR aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH], *id;
++    UINT32 len = ARRAY_SIZE(aumid);
++    LONG ret;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if ((ret = GetCurrentApplicationUserModelId( &len, aumid ))) return HRESULT_FROM_WIN32( ret );
++    id = (id = wcschr( aumid, '!' )) ? id + 1 : aumid;
++    return WindowsCreateString( id, wcslen( id ), value );
++}
++
++/* Wine never suspends or resumes a process, so these events are accepted and never raised. */
++static HRESULT WINAPI core_application_add_Suspending( ICoreApplication *iface, IEventHandler_SuspendingEventArgs *handler,
++                                                       EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    if (!handler || !token) return E_POINTER;
++    token->value = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI core_application_remove_Suspending( ICoreApplication *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return S_OK;
++}
++
++static HRESULT WINAPI core_application_add_Resuming( ICoreApplication *iface, IEventHandler_IInspectable *handler,
++                                                     EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    if (!handler || !token) return E_POINTER;
++    token->value = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI core_application_remove_Resuming( ICoreApplication *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return S_OK;
++}
++
++/* One property set for the process: the Windows App SDK keeps its own state in it. */
++static HRESULT WINAPI core_application_get_Properties( ICoreApplication *iface, IPropertySet **value )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.PropertySet";
++    struct factory *impl = impl_from_ICoreApplication( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!impl->properties)
++    {
++        IInspectable *inspectable;
++        IPropertySet *properties;
++        HSTRING str;
++
++        if (FAILED(hr = WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, &str ))) return hr;
++        hr = RoActivateInstance( str, &inspectable );
++        WindowsDeleteString( str );
++        if (FAILED(hr)) return hr;
++        hr = IInspectable_QueryInterface( inspectable, &IID_IPropertySet, (void **)&properties );
++        IInspectable_Release( inspectable );
++        if (FAILED(hr)) return hr;
++        if (InterlockedCompareExchangePointer( (void **)&impl->properties, properties, NULL ))
++            IPropertySet_Release( properties );
++    }
++    IPropertySet_AddRef( (*value = impl->properties) );
++    return S_OK;
++}
++
++static HRESULT WINAPI core_application_GetCurrentView( ICoreApplication *iface, ICoreApplicationView **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI core_application_Run( ICoreApplication *iface, IFrameworkViewSource *view_source )
++{
++    FIXME( "iface %p, view_source %p stub!\n", iface, view_source );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI core_application_RunWithActivationFactories( ICoreApplication *iface, IGetActivationFactory *activation_factory )
++{
++    FIXME( "iface %p, activation_factory %p stub!\n", iface, activation_factory );
++    return E_NOTIMPL;
++}
++
++static const struct ICoreApplicationVtbl core_application_vtbl =
++{
++    core_application_QueryInterface,
++    core_application_AddRef,
++    core_application_Release,
++    /* IInspectable methods */
++    core_application_GetIids,
++    core_application_GetRuntimeClassName,
++    core_application_GetTrustLevel,
++    /* ICoreApplication methods */
++    core_application_get_Id,
++    core_application_add_Suspending,
++    core_application_remove_Suspending,
++    core_application_add_Resuming,
++    core_application_remove_Resuming,
++    core_application_get_Properties,
++    core_application_GetCurrentView,
++    core_application_Run,
++    core_application_RunWithActivationFactories,
++};
++
++DEFINE_IINSPECTABLE( static_lifetime, IStaticLifetime, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI static_lifetime_unused( IStaticLifetime *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_GetCollection( IStaticLifetime *iface, IUnknown **value )
++{
++    struct factory *impl = impl_from_IStaticLifetime( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return core_application_get_Properties( &impl->ICoreApplication_iface, (IPropertySet **)value );
++}
++
++static const IStaticLifetimeVtbl static_lifetime_vtbl =
++{
++    static_lifetime_QueryInterface,
++    static_lifetime_AddRef,
++    static_lifetime_Release,
++    /* IInspectable methods */
++    static_lifetime_GetIids,
++    static_lifetime_GetRuntimeClassName,
++    static_lifetime_GetTrustLevel,
++    /* IStaticLifetime methods */
++    static_lifetime_unused,
++    static_lifetime_GetCollection,
++};
++
+ static struct factory factory =
+ {
+     {&activation_factory_vtbl},
++    {&core_application_vtbl},
++    {&static_lifetime_vtbl},
++    NULL,
+     1,
+ };
+ 
+diff --git a/dlls/userenv/userenv_main.c b/dlls/userenv/userenv_main.c
+index c44677b3ff6b579258d19963cd9b851d0d415820..bbe39f3747d75ee5a47c6ef1f4611bb7dd7a5bd8 100644
+--- a/dlls/userenv/userenv_main.c
++++ b/dlls/userenv/userenv_main.c
+@@ -531,7 +531,7 @@ BOOL WINAPI GetProfilesDirectoryA( LPSTR lpProfilesDir, LPDWORD lpcchSize )
+         goto end;
+     }
+     expanded_len = ExpandEnvironmentStringsA(unexpanded_profiles_dir, NULL, 0);
+-    /* The returned length doesn't include the NULL terminator. */
++    /* ExpandEnvironmentStringsA() counts one character more than it needs. */
+     if (*lpcchSize < expanded_len - 1)
+     {
+         *lpcchSize = expanded_len - 1;
+@@ -591,17 +591,14 @@ BOOL WINAPI GetProfilesDirectoryW( LPWSTR lpProfilesDir, LPDWORD lpcchSize )
+         goto end;
+     }
+     expanded_len = ExpandEnvironmentStringsW(unexpanded_profiles_dir, NULL, 0);
+-    /* The returned length doesn't include the NULL terminator. */
+-    if (*lpcchSize < expanded_len - 1 || !lpProfilesDir)
++    if (*lpcchSize < expanded_len || !lpProfilesDir)
+     {
+-        *lpcchSize = expanded_len - 1;
++        *lpcchSize = expanded_len;
+         SetLastError(ERROR_INSUFFICIENT_BUFFER);
+         goto end;
+     }
+-    *lpcchSize = expanded_len - 1;
+-    /* The return value is also the expected length. */
+-    ret = ExpandEnvironmentStringsW(unexpanded_profiles_dir, lpProfilesDir,
+-                                    expanded_len) - 1;
++    *lpcchSize = expanded_len;
++    ret = ExpandEnvironmentStringsW(unexpanded_profiles_dir, lpProfilesDir, expanded_len);
+ end:
+     HeapFree(GetProcessHeap(), 0, unexpanded_profiles_dir);
+     RegCloseKey(key);
+@@ -610,14 +607,46 @@ end:
+ 
+ BOOL WINAPI GetAllUsersProfileDirectoryA( LPSTR lpProfileDir, LPDWORD lpcchSize )
+ {
+-    FIXME("%p %p\n", lpProfileDir, lpcchSize);
+-    return FALSE;
++    DWORD len;
++
++    TRACE("%p %p\n", lpProfileDir, lpcchSize);
++
++    if (!lpcchSize)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!(len = GetEnvironmentVariableA("ALLUSERSPROFILE", NULL, 0))) return FALSE;
++    if (!lpProfileDir || *lpcchSize < len)
++    {
++        *lpcchSize = len;
++        SetLastError(ERROR_INSUFFICIENT_BUFFER);
++        return FALSE;
++    }
++    *lpcchSize = len;
++    return GetEnvironmentVariableA("ALLUSERSPROFILE", lpProfileDir, len) != 0;
+ }
+ 
+ BOOL WINAPI GetAllUsersProfileDirectoryW( LPWSTR lpProfileDir, LPDWORD lpcchSize )
+ {
+-    FIXME("%p %p\n", lpProfileDir, lpcchSize);
+-    return FALSE;
++    DWORD len;
++
++    TRACE("%p %p\n", lpProfileDir, lpcchSize);
++
++    if (!lpcchSize)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!(len = GetEnvironmentVariableW(L"ALLUSERSPROFILE", NULL, 0))) return FALSE;
++    if (!lpProfileDir || *lpcchSize < len)
++    {
++        *lpcchSize = len;
++        SetLastError(ERROR_INSUFFICIENT_BUFFER);
++        return FALSE;
++    }
++    *lpcchSize = len;
++    return GetEnvironmentVariableW(L"ALLUSERSPROFILE", lpProfileDir, len) != 0;
+ }
+ 
+ BOOL WINAPI GetProfileType( DWORD *pdwFlags )
+diff --git a/include/appmodel.h b/include/appmodel.h
+index 14678ec7370e96351a515439b4f7ad250d201189..549eeda951d8eb2d3410b2fcef0cee529afab430 100644
+--- a/include/appmodel.h
++++ b/include/appmodel.h
+@@ -129,6 +129,7 @@ LONG WINAPI AppPolicyGetProcessTerminationMethod(HANDLE token, AppPolicyProcessT
+ LONG WINAPI AppPolicyGetShowDeveloperDiagnostic(HANDLE token, AppPolicyShowDeveloperDiagnostic *policy);
+ LONG WINAPI AppPolicyGetThreadInitializationType(HANDLE token, AppPolicyThreadInitializationType *policy);
+ LONG WINAPI AppPolicyGetWindowingModel(HANDLE processToken, AppPolicyWindowingModel *policy);
++LONG WINAPI GetCurrentApplicationUserModelId(UINT32 *length, WCHAR *id);
+ LONG WINAPI GetCurrentPackageFullName(UINT32 *length, WCHAR *name);
+ LONG WINAPI PackageFullNameFromId(const PACKAGE_ID *id, UINT32 *name_length, WCHAR *name);
+ LONG WINAPI PackageIdFromFullName(const WCHAR *full_name, UINT32 flags, UINT32 *buffer_length, BYTE *buffer);

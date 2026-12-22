@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 08:37:09 +0530
+Subject: [PATCH] ntdll: Stop reading a preferred UI language list at the first
+ entry that is not a language.
+
+The Windows App SDK passes a single NUL-terminated name. Reading on until a double NUL ran through whatever memory
+followed and crashed XAML apps when it reached the end of a page.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ntdll/locale.c b/dlls/ntdll/locale.c
+index 04d307eba2d9d8051f7b79dae25560a23c0edad5..d2776311c7b346a9db3f34cc79b02ad8516165b9 100644
+--- a/dlls/ntdll/locale.c
++++ b/dlls/ntdll/locale.c
+@@ -111,16 +111,18 @@ static void append_ui_language( USHORT *langs, ULONG *len, USHORT idx )
+     langs[(*len)++] = idx;
+ }
+ 
+-static void append_ui_lang_lcid( USHORT *langs, ULONG *len, LCID lcid )
++static BOOL append_ui_lang_lcid( USHORT *langs, ULONG *len, LCID lcid )
+ {
+     const NLS_LOCALE_LCID_INDEX *entry = find_lcid_entry( locale_table, lcid );
+     if (entry) append_ui_language( langs, len, entry->idx );
++    return !!entry;
+ }
+ 
+-static void append_ui_lang_lcname( USHORT *langs, ULONG *len, const WCHAR *name )
++static BOOL append_ui_lang_lcname( USHORT *langs, ULONG *len, const WCHAR *name )
+ {
+     const NLS_LOCALE_LCNAME_INDEX *entry = find_lcname_entry( locale_table, name );
+     if (entry) append_ui_language( langs, len, entry->idx );
++    return !!entry;
+ }
+ 
+ static void append_ui_lang_with_neutral( USHORT *dst, ULONG *len, USHORT idx )
+@@ -168,20 +170,19 @@ static NTSTATUS parse_ui_languages( USHORT *langs, DWORD flags, PCZZWSTR buffer,
+     *len = 0;
+     if (!buffer || !*buffer) return STATUS_SUCCESS;
+ 
+-    if (flags & MUI_LANGUAGE_ID)
++    /* Callers such as the Windows App SDK pass a single NUL-terminated name, so what follows it may be
++     * anything: stop at the first entry that is not a language, and never read further than a name can be. */
++    for (const WCHAR *p = buffer; *p && *len < MAX_UI_LANGS; p += wcslen(p) + 1)
+     {
+-        for (const WCHAR *p = buffer; *p && *len < MAX_UI_LANGS; p += wcslen(p) + 1)
++        if (wcsnlen( p, LOCALE_NAME_MAX_LENGTH ) == LOCALE_NAME_MAX_LENGTH) break;
++        if (flags & MUI_LANGUAGE_ID)
+         {
+             WCHAR *end;
+             LCID lcid = wcstoul( p, &end, 16 );
+ 
+-            if (!*end) append_ui_lang_lcid( langs, len, lcid );
++            if (*end || !append_ui_lang_lcid( langs, len, lcid )) break;
+         }
+-    }
+-    else
+-    {
+-        for (const WCHAR *p = buffer; *p && *len < MAX_UI_LANGS; p += wcslen(p) + 1)
+-            append_ui_lang_lcname( langs, len, p );
++        else if (!append_ui_lang_lcname( langs, len, p )) break;
+     }
+     return *len ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+ }

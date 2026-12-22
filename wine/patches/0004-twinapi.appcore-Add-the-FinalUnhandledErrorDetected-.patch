@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 04:15:16 +0530
+Subject: [PATCH] twinapi.appcore: Add the FinalUnhandledErrorDetected event
+ slots.
+
+
+diff --git a/dlls/twinapi.appcore/core_application.c b/dlls/twinapi.appcore/core_application.c
+index daee76ea0a63e334b4c378ca36b1b1a89e10a2f2..34d0bddaca6600a7b4e140947baeccd54d5c6e4e 100644
+--- a/dlls/twinapi.appcore/core_application.c
++++ b/dlls/twinapi.appcore/core_application.c
+@@ -23,7 +23,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
+ 
+-/* C++/WinRT keeps "static lifetime" factories in a map it gets here (strings/base_abi.h in microsoft/cppwinrt). */
++/* C++/WinRT keeps "static lifetime" factories in a map it gets here (strings/base_abi.h in microsoft/cppwinrt).
++ * The same private interface goes on after the methods declared there: XAML registers its last chance error
++ * handler through it (FinalUnhandledErrorDetectedRegistration in microsoft/microsoft-ui-xaml). */
+ static const IID IID_IStaticLifetime = {0x17b0e613, 0x942a, 0x422d, {0x90, 0x4c, 0xf9, 0x0d, 0xc7, 0x1a, 0x7d, 0xae}};
+ 
+ typedef struct IStaticLifetime IStaticLifetime;
+@@ -37,6 +39,11 @@ typedef struct IStaticLifetimeVtbl
+     HRESULT (WINAPI *GetTrustLevel)( IStaticLifetime *iface, TrustLevel *trust_level );
+     HRESULT (WINAPI *unused)( IStaticLifetime *iface );
+     HRESULT (WINAPI *GetCollection)( IStaticLifetime *iface, IUnknown **value );
++    HRESULT (WINAPI *unknown8)( IStaticLifetime *iface );
++    HRESULT (WINAPI *unknown9)( IStaticLifetime *iface );
++    HRESULT (WINAPI *unknown10)( IStaticLifetime *iface );
++    HRESULT (WINAPI *add_FinalUnhandledErrorDetected)( IStaticLifetime *iface, IUnknown *handler, EventRegistrationToken *token );
++    HRESULT (WINAPI *remove_FinalUnhandledErrorDetected)( IStaticLifetime *iface, EventRegistrationToken token );
+ } IStaticLifetimeVtbl;
+ struct IStaticLifetime
+ {
+@@ -281,6 +288,39 @@ static HRESULT WINAPI static_lifetime_GetCollection( IStaticLifetime *iface, IUn
+     return core_application_get_Properties( &impl->ICoreApplication_iface, (IPropertySet **)value );
+ }
+ 
++static HRESULT WINAPI static_lifetime_unknown8( IStaticLifetime *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_unknown9( IStaticLifetime *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_unknown10( IStaticLifetime *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_add_FinalUnhandledErrorDetected( IStaticLifetime *iface, IUnknown *handler,
++                                                                       EventRegistrationToken *token )
++{
++    FIXME( "iface %p, handler %p, token %p: the event is never raised.\n", iface, handler, token );
++    if (!handler || !token) return E_POINTER;
++    token->value = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI static_lifetime_remove_FinalUnhandledErrorDetected( IStaticLifetime *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return S_OK;
++}
++
+ static const IStaticLifetimeVtbl static_lifetime_vtbl =
+ {
+     static_lifetime_QueryInterface,
+@@ -293,6 +333,11 @@ static const IStaticLifetimeVtbl static_lifetime_vtbl =
+     /* IStaticLifetime methods */
+     static_lifetime_unused,
+     static_lifetime_GetCollection,
++    static_lifetime_unknown8,
++    static_lifetime_unknown9,
++    static_lifetime_unknown10,
++    static_lifetime_add_FinalUnhandledErrorDetected,
++    static_lifetime_remove_FinalUnhandledErrorDetected,
+ };
+ 
+ static struct factory factory =

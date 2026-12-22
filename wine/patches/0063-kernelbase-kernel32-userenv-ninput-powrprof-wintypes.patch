@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 00:41:09 +0530
+Subject: [PATCH] kernelbase, kernel32, userenv, ninput, powrprof, wintypes:
+ Add functions packaged apps import; keep the package identity in children
+ with their own environment.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/kernel32/kernel32.spec b/dlls/kernel32/kernel32.spec
+index 88c55be30a01460dbd10b84456e2ed40e3d057dd..2da635d64c95b3ff6ef57ee6d0df7de5f3dd1aec 100644
+--- a/dlls/kernel32/kernel32.spec
++++ b/dlls/kernel32/kernel32.spec
+@@ -781,6 +781,8 @@
+ @ stdcall -import GetOEMCP()
+ @ stdcall -import GetOverlappedResult(long ptr ptr long)
+ @ stdcall -import GetOverlappedResultEx(long ptr ptr long long)
++@ stdcall -import GetStagedPackagePathByFullName(wstr ptr ptr)
++@ stdcall -import GetThreadInformation(long long ptr long)
+ @ stdcall -import GetUserDefaultGeoName(ptr long)
+ @ stdcall -import GetUserPreferredUILanguages(long ptr ptr ptr)
+ @ stdcall GetPackageFamilyName(long ptr ptr) kernelbase.GetPackageFamilyName
+@@ -923,6 +925,8 @@
+ @ stdcall -import GetWindowsDirectoryW(ptr long)
+ @ stdcall -import GetWriteWatch(long ptr long ptr ptr ptr)
+ @ stdcall -import -arch=i386,x86_64 GetXStateFeaturesMask(ptr ptr)
++@ stdcall -import OfferVirtualMemory(ptr long long)
++@ stdcall -import ReclaimVirtualMemory(ptr long)
+ @ stdcall -import -arch=i386,x86_64 SetXStateFeaturesMask(ptr int64)
+ @ stdcall GlobalAddAtomA(str)
+ @ stdcall GlobalAddAtomW(wstr)
+@@ -1202,6 +1206,9 @@
+ @ stdcall -import PssCaptureSnapshot(ptr long long ptr)
+ @ stdcall -import PssFreeSnapshot(ptr ptr)
+ @ stdcall -import PssQuerySnapshot(ptr long ptr long)
++@ stdcall -import PssWalkMarkerCreate(ptr ptr)
++@ stdcall -import PssWalkMarkerFree(ptr)
++@ stdcall -import PssWalkSnapshot(ptr long ptr ptr long)
+ @ stdcall -import PulseEvent(long)
+ @ stdcall -import PurgeComm(long long)
+ @ stdcall -i386 -private -norelay QT_Thunk() krnl386.exe16.QT_Thunk
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index 88574ad8412a53792402e7f8017fecd4468d04be..396b0b5d8287a043b74a3bcb8df7a58c69962115 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -767,7 +767,7 @@
+ @ stdcall GetThreadIOPendingFlag(long ptr)
+ @ stdcall GetThreadId(ptr)
+ @ stdcall GetThreadIdealProcessorEx(long ptr)
+-# @ stub GetThreadInformation
++@ stdcall GetThreadInformation(long long ptr long)
+ @ stdcall GetThreadLocale()
+ @ stdcall GetThreadPreferredUILanguages(long ptr ptr ptr)
+ @ stdcall GetThreadPriority(long)
+@@ -1033,7 +1033,7 @@
+ @ stdcall ObjectDeleteAuditAlarmW(wstr ptr long)
+ @ stdcall ObjectOpenAuditAlarmW(wstr ptr wstr wstr ptr long long long ptr long long ptr)
+ @ stdcall ObjectPrivilegeAuditAlarmW(wstr ptr long long ptr long)
+-# @ stub OfferVirtualMemory
++@ stdcall OfferVirtualMemory(ptr long long)
+ @ stdcall OpenEventA(long long str)
+ @ stdcall OpenEventW(long long wstr)
+ @ stdcall OpenFileById(long ptr long long ptr long)
+@@ -1236,12 +1236,12 @@
+ # @ stub PssDuplicateSnapshot
+ @ stdcall PssFreeSnapshot(ptr ptr)
+ @ stdcall PssQuerySnapshot(ptr long ptr long)
+-# @ stub PssWalkMarkerCreate
+-# @ stub PssWalkMarkerFree
++@ stdcall PssWalkMarkerCreate(ptr ptr)
++@ stdcall PssWalkMarkerFree(ptr)
+ # @ stub PssWalkMarkerGetPosition
+ # @ stub PssWalkMarkerSeekToBeginning
+ # @ stub PssWalkMarkerSetPosition
+-# @ stub PssWalkSnapshot
++@ stdcall PssWalkSnapshot(ptr long ptr ptr long)
+ # @ stub PublishStateChangeNotification
+ @ stdcall PulseEvent(long)
+ @ stdcall PurgeComm(long long)
+@@ -1312,7 +1312,7 @@
+ @ stdcall ReadProcessMemory(long ptr ptr long ptr)
+ # @ stub ReadStateAtomValue
+ # @ stub ReadStateContainerValue
+-# @ stub ReclaimVirtualMemory
++@ stdcall ReclaimVirtualMemory(ptr long)
+ # @ stub RefreshPolicyExInternal
+ # @ stub RefreshPolicyInternal
+ @ stdcall RegCloseKey(long)
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 2ce2dcad30edda1d2e13ff6453642d7ecbb1ab2d..900fe352309a014b6278772189059ce046274856 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -118,6 +118,33 @@ DWORD WINAPI DECLSPEC_HOTPATCH DiscardVirtualMemory( void *addr, SIZE_T size )
+ }
+ 
+ 
++/***********************************************************************
++ *             OfferVirtualMemory   (kernelbase.@)
++ *
++ * Offered memory may be discarded, but does not have to be: keep it.
++ */
++DWORD WINAPI DECLSPEC_HOTPATCH OfferVirtualMemory( void *addr, SIZE_T size, OFFER_PRIORITY priority )
++{
++    TRACE( "%p %Ix %u\n", addr, size, priority );
++
++    if (!addr || !size || ((UINT_PTR)addr & page_mask) || (size & page_mask)) return ERROR_INVALID_PARAMETER;
++    if (priority < VmOfferPriorityVeryLow || priority > VmOfferPriorityNormal) return ERROR_INVALID_PARAMETER;
++    return ERROR_SUCCESS;
++}
++
++
++/***********************************************************************
++ *             ReclaimVirtualMemory   (kernelbase.@)
++ */
++DWORD WINAPI DECLSPEC_HOTPATCH ReclaimVirtualMemory( const void *addr, SIZE_T size )
++{
++    TRACE( "%p %Ix\n", addr, size );
++
++    if (!addr || !size || ((UINT_PTR)addr & page_mask) || (size & page_mask)) return ERROR_INVALID_PARAMETER;
++    return ERROR_SUCCESS;  /* the contents are still there */
++}
++
++
+ /***********************************************************************
+  *             FlushViewOfFile   (kernelbase.@)
+  */
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index b9b6937324fb0d323790e1d997a9a994944be460..7a39973aafaa4b48e3737f4f68fd199b2cfe71be 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -135,6 +135,46 @@ static WCHAR *get_file_name( WCHAR *cmdline, WCHAR *buffer, DWORD buflen )
+ }
+ 
+ 
++/***********************************************************************
++ *           add_package_environment
++ *
++ * Windows keeps the package identity in the process token, so a child inherits it whatever environment it is given.
++ * Ours is in the WINE_UWP_* variables: return a copy of env with the missing ones added, or NULL if none is missing.
++ */
++static WCHAR *add_package_environment( const WCHAR *env )
++{
++    static const WCHAR prefix[] = L"WINE_UWP_";
++    const WCHAR *cur = NtCurrentTeb()->Peb->ProcessParameters->Environment, *p, *e;
++    SIZE_T len = 0, extra = 0, name;
++    WCHAR *ret = NULL, *dst = NULL;
++
++    for (;;)  /* first pass measures, second pass copies */
++    {
++        for (p = cur; *p; p += wcslen( p ) + 1)
++        {
++            if (wcsnicmp( p, prefix, ARRAY_SIZE(prefix) - 1 ) || !(e = wcschr( p, '=' ))) continue;
++            name = e + 1 - p;
++            for (e = env; *e && wcsnicmp( e, p, name ); e += wcslen( e ) + 1) /* nothing */;
++            if (*e) continue;
++            if (!ret) extra += wcslen( p ) + 1;
++            else
++            {
++                wcscpy( dst, p );
++                dst += wcslen( p ) + 1;
++            }
++        }
++        if (ret || !extra) break;
++        for (e = env; *e; e += wcslen( e ) + 1) /* nothing */;
++        len = e - env;
++        if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, (len + extra + 1) * sizeof(WCHAR) ))) return NULL;
++        memcpy( ret, env, len * sizeof(WCHAR) );
++        dst = ret + len;
++    }
++    if (ret) *dst = 0;
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           create_process_params
+  */
+@@ -161,6 +201,16 @@ static RTL_USER_PROCESS_PARAMETERS *create_process_params( const WCHAR *filename
+         if ((envW = RtlAllocateHeap( GetProcessHeap(), 0, lenW * sizeof(WCHAR) )))
+             MultiByteToWideChar( CP_ACP, 0, env, e - (char *)env, envW, lenW );
+     }
++    if (envW)
++    {
++        WCHAR *new_env = add_package_environment( envW );
++
++        if (new_env)
++        {
++            if (envW != env) RtlFreeHeap( GetProcessHeap(), 0, envW );
++            envW = new_env;
++        }
++    }
+ 
+     newdirW.Buffer = NULL;
+     if (cur_dir)
+@@ -1955,3 +2005,34 @@ DWORD WINAPI PssCaptureSnapshot( HANDLE hprocess, PSS_CAPTURE_FLAGS flags, DWORD
+     FIXME( "(%p %u %lu %p)\n", hprocess , flags, ctx_flags, handle );
+     return ERROR_NOT_FOUND;
+ }
++
++/***********************************************************************
++ *           PssWalkMarkerCreate   (kernelbase.@)
++ */
++DWORD WINAPI PssWalkMarkerCreate( const PSS_ALLOCATOR *allocator, HPSSWALK *handle )
++{
++    TRACE( "(%p %p)\n", allocator, handle );
++    if (!handle) return ERROR_INVALID_PARAMETER;
++    *handle = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(void *) );
++    return *handle ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
++}
++
++/***********************************************************************
++ *           PssWalkMarkerFree   (kernelbase.@)
++ */
++DWORD WINAPI PssWalkMarkerFree( HPSSWALK handle )
++{
++    TRACE( "(%p)\n", handle );
++    if (!handle) return ERROR_INVALID_HANDLE;
++    HeapFree( GetProcessHeap(), 0, handle );
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *           PssWalkSnapshot   (kernelbase.@)
++ */
++DWORD WINAPI PssWalkSnapshot( HPSS handle, PSS_WALK_INFORMATION_CLASS class, HPSSWALK walk, void *buffer, DWORD len )
++{
++    FIXME( "(%p %u %p %p %lu)\n", handle, class, walk, buffer, len );
++    return ERROR_INVALID_HANDLE;  /* PssCaptureSnapshot() never makes one */
++}
+diff --git a/dlls/kernelbase/thread.c b/dlls/kernelbase/thread.c
+index 58a47ed3bec208a5b962a7019cebc7c60af16f7e..e94029379c4ae10ccaf60d49c994a338af8eff72 100644
+--- a/dlls/kernelbase/thread.c
++++ b/dlls/kernelbase/thread.c
+@@ -658,6 +658,39 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetThreadInformation( HANDLE thread, THREAD_INFORM
+ }
+ 
+ 
++/**********************************************************************
++ *            GetThreadInformation   (kernelbase.@)
++ *
++ * The server keeps none of these settings: report what every thread starts with.
++ */
++BOOL WINAPI DECLSPEC_HOTPATCH GetThreadInformation( HANDLE thread, THREAD_INFORMATION_CLASS info_class,
++        VOID *info, DWORD size )
++{
++    static const DWORD sizes[] = { sizeof(MEMORY_PRIORITY_INFORMATION), sizeof(ULONG), sizeof(DWORD),
++                                   sizeof(THREAD_POWER_THROTTLING_STATE) };
++
++    TRACE( "%p %u %p %lu\n", thread, info_class, info, size );
++
++    if (!GetThreadId( thread )) return FALSE;
++    if (info_class >= ARRAY_SIZE(sizes) || !info)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (size != sizes[info_class])
++    {
++        SetLastError( ERROR_BAD_LENGTH );
++        return FALSE;
++    }
++    memset( info, 0, size );
++    if (info_class == ThreadMemoryPriority)
++        ((MEMORY_PRIORITY_INFORMATION *)info)->MemoryPriority = MEMORY_PRIORITY_NORMAL;
++    else if (info_class == ThreadPowerThrottling)
++        ((THREAD_POWER_THROTTLING_STATE *)info)->Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
++    return TRUE;
++}
++
++
+ /**********************************************************************
+  *           SuspendThread   (kernelbase.@)
+  */
+diff --git a/dlls/ninput/main.c b/dlls/ninput/main.c
+index 9ad9b1dc4712ecc8fd8fd39c2fa1e2840d419930..a04cf0747167ce90299af2307e03ac37dd8b658b 100644
+--- a/dlls/ninput/main.c
++++ b/dlls/ninput/main.c
+@@ -57,6 +57,10 @@ struct interaction_context
+     POINT manip_last;
+     float manip_cum_x, manip_cum_y;
+     INTERACTION_CONFIGURATION_FLAGS config_flags[INTERACTION_ID_CROSS_SLIDE];
++    /* kept for the getters only, see the comment on top */
++    float inertia[INERTIA_PARAMETER_EXPANSION_EXPANSION];
++    float mouse_wheel[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y];
++    float cross_slide[CROSS_SLIDE_THRESHOLD_COUNT];
+     INTERACTION_CONTEXT_OUTPUT_CALLBACK callback;
+     void *callback_data;
+     struct tracked_pointer pointers[8];
+@@ -615,3 +619,111 @@ HRESULT WINAPI NINPUT_2502(HINTERACTIONCONTEXT *context, void *p1, void *p2)
+ 
+     return S_OK;
+ }
++
++HRESULT WINAPI GetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle, INERTIA_PARAMETER parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, parameter %#x, value %p.\n", context, parameter, value);
++
++    if (!context)
++        return E_HANDLE;
++    if (!value)
++        return E_POINTER;
++    if ((UINT32)parameter - 1 >= ARRAY_SIZE(context->inertia))
++        return E_INVALIDARG;
++    *value = context->inertia[(UINT32)parameter - 1];
++    return S_OK;
++}
++
++HRESULT WINAPI SetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle, INERTIA_PARAMETER parameter, float value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, parameter %#x, value %.8e.\n", context, parameter, value);
++
++    if (!context)
++        return E_HANDLE;
++    if ((UINT32)parameter - 1 >= ARRAY_SIZE(context->inertia))
++        return E_INVALIDARG;
++    context->inertia[(UINT32)parameter - 1] = value;
++    return S_OK;
++}
++
++HRESULT WINAPI GetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT handle, MOUSE_WHEEL_PARAMETER parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, parameter %#x, value %p.\n", context, parameter, value);
++
++    if (!context)
++        return E_HANDLE;
++    if (!value)
++        return E_POINTER;
++    if ((UINT32)parameter - 1 >= ARRAY_SIZE(context->mouse_wheel))
++        return E_INVALIDARG;
++    *value = context->mouse_wheel[(UINT32)parameter - 1];
++    return S_OK;
++}
++
++HRESULT WINAPI SetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT handle, MOUSE_WHEEL_PARAMETER parameter, float value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, parameter %#x, value %.8e.\n", context, parameter, value);
++
++    if (!context)
++        return E_HANDLE;
++    if ((UINT32)parameter - 1 >= ARRAY_SIZE(context->mouse_wheel))
++        return E_INVALIDARG;
++    context->mouse_wheel[(UINT32)parameter - 1] = value;
++    return S_OK;
++}
++
++HRESULT WINAPI GetCrossSlideParameterInteractionContext(HINTERACTIONCONTEXT handle, CROSS_SLIDE_THRESHOLD parameter, float *value)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, parameter %#x, value %p.\n", context, parameter, value);
++
++    if (!context)
++        return E_HANDLE;
++    if (!value)
++        return E_POINTER;
++    if ((UINT32)parameter - 0 >= ARRAY_SIZE(context->cross_slide))
++        return E_INVALIDARG;
++    *value = context->cross_slide[(UINT32)parameter - 0];
++    return S_OK;
++}
++
++HRESULT WINAPI SetCrossSlideParametersInteractionContext(HINTERACTIONCONTEXT handle, UINT32 count,
++        CROSS_SLIDE_PARAMETER *parameters)
++{
++    struct interaction_context *context = context_from_handle(handle);
++    UINT32 i;
++
++    TRACE("context %p, count %u, parameters %p.\n", context, count, parameters);
++
++    if (!context)
++        return E_HANDLE;
++    if (!count)
++        return E_INVALIDARG;
++    if (!parameters)
++        return E_POINTER;
++    for (i = 0; i < count; i++)
++        if ((UINT32)parameters[i].threshold >= ARRAY_SIZE(context->cross_slide))
++            return E_INVALIDARG;
++    for (i = 0; i < count; i++)
++        context->cross_slide[parameters[i].threshold] = parameters[i].distance;
++    return S_OK;
++}
++
++HRESULT WINAPI SetPivotInteractionContext(HINTERACTIONCONTEXT handle, float x, float y, float radius)
++{
++    struct interaction_context *context = context_from_handle(handle);
++
++    TRACE("context %p, x %.8e, y %.8e, radius %.8e.\n", context, x, y, radius);
++
++    /* only for one-finger rotation, which is not recognised */
++    return context ? S_OK : E_HANDLE;
++}
+diff --git a/dlls/ninput/ninput.spec b/dlls/ninput/ninput.spec
+index 2843240caa330a783d57943a185b5f3a6ccd5332..06b4a9e012ea385dab3eb66ed195cd246b82d323 100644
+--- a/dlls/ninput/ninput.spec
++++ b/dlls/ninput/ninput.spec
+@@ -3,10 +3,10 @@
+ @ stdcall BufferPointerPacketsInteractionContext(ptr long ptr)
+ @ stdcall CreateInteractionContext(ptr)
+ @ stdcall DestroyInteractionContext(ptr)
+-@ stub GetCrossSlideParameterInteractionContext
+-@ stub GetInertiaParameterInteractionContext
++@ stdcall GetCrossSlideParameterInteractionContext(ptr long ptr)
++@ stdcall GetInertiaParameterInteractionContext(ptr long ptr)
+ @ stdcall GetInteractionConfigurationInteractionContext(ptr long ptr)
+-@ stub GetMouseWheelParameterInteractionContext
++@ stdcall GetMouseWheelParameterInteractionContext(ptr long ptr)
+ @ stdcall GetPropertyInteractionContext(ptr long ptr)
+ @ stdcall GetStateInteractionContext(ptr ptr ptr)
+ @ stdcall ProcessBufferedPacketsInteractionContext(ptr)
+@@ -15,11 +15,11 @@
+ @ stdcall RegisterOutputCallbackInteractionContext(ptr ptr ptr)
+ @ stdcall RemovePointerInteractionContext(ptr long)
+ @ stdcall ResetInteractionContext(ptr)
+-@ stub SetCrossSlideParametersInteractionContext
+-@ stub SetInertiaParameterInteractionContext
++@ stdcall SetCrossSlideParametersInteractionContext(ptr long ptr)
++@ stdcall SetInertiaParameterInteractionContext(ptr long float)
+ @ stdcall SetInteractionConfigurationInteractionContext(ptr long ptr)
+-@ stub SetMouseWheelParameterInteractionContext
+-@ stub SetPivotInteractionContext
++@ stdcall SetMouseWheelParameterInteractionContext(ptr long float)
++@ stdcall SetPivotInteractionContext(ptr float float float)
+ @ stdcall SetPropertyInteractionContext(ptr long long)
+ @ stdcall StopInteractionContext(ptr)
+ 
+diff --git a/dlls/powrprof/powrprof.c b/dlls/powrprof/powrprof.c
+index 0260b75cf200a533cbc351e98caf416786a78859..d4c7577d9b1a889c1aaf9bbf3ba57e2037311a70 100644
+--- a/dlls/powrprof/powrprof.c
++++ b/dlls/powrprof/powrprof.c
+@@ -302,6 +302,12 @@ DWORD WINAPI PowerReadDCValue(HKEY RootPowerKey, const GUID *Scheme, const GUID
+    return ERROR_CALL_NOT_IMPLEMENTED;
+ }
+ 
++DWORD WINAPI PowerReadACValue(HKEY RootPowerKey, const GUID *Scheme, const GUID *SubGroup, const GUID *PowerSettings, PULONG Type, PUCHAR Buffer, DWORD *BufferSize)
++{
++   FIXME("(%p,%s,%s,%s,%p,%p,%p) stub!\n", RootPowerKey, debugstr_guid(Scheme), debugstr_guid(SubGroup), debugstr_guid(PowerSettings), Type, Buffer, BufferSize);
++   return ERROR_FILE_NOT_FOUND;
++}
++
+ DWORD WINAPI PowerReadFriendlyName(HKEY RootPowerKey, const GUID *Scheme,
+ 	const GUID *SubGroup, const GUID *PowerSettings, UCHAR *Buffer,
+ 	DWORD *BufferSize)
+diff --git a/dlls/powrprof/powrprof.spec b/dlls/powrprof/powrprof.spec
+index 5ba7c46de2ec482fd10172551fc25787100e6036..2e6d5834bdaa6abcbc5725634a83175ebfeb9d6e 100644
+--- a/dlls/powrprof/powrprof.spec
++++ b/dlls/powrprof/powrprof.spec
+@@ -23,6 +23,7 @@
+ @ stdcall PowerUnregisterSuspendResumeNotification(ptr)
+ @ stdcall PowerSettingRegisterNotification(ptr long ptr ptr)
+ @ stdcall PowerSettingUnregisterNotification(ptr)
++@ stdcall PowerReadACValue(ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall PowerReadACValueIndex(ptr ptr ptr ptr ptr)
+ @ stdcall PowerWriteACValueIndex(ptr ptr ptr ptr long)
+ @ stdcall ReadGlobalPwrPolicy (ptr)
+diff --git a/dlls/userenv/Makefile.in b/dlls/userenv/Makefile.in
+index aa94f7bc96c80a9d76a995d233023a22a66e4636..064a924066d510efb0262cc53249bb4671067897 100644
+--- a/dlls/userenv/Makefile.in
++++ b/dlls/userenv/Makefile.in
+@@ -1,6 +1,7 @@
+ EXTRADEFS = -D_USERENV_
+ MODULE    = userenv.dll
+-IMPORTS   = advapi32
++IMPORTS   = advapi32 kernelbase
++DELAYIMPORTS = ole32
+ IMPORTLIB = userenv
+ 
+ SOURCES = \
+diff --git a/dlls/userenv/userenv.spec b/dlls/userenv/userenv.spec
+index 782cad3b046b7e81ee39e6d883be24cf7e8fe5e8..e3089ec9bb16a2d3b908fe308dce3ac01a09383d 100644
+--- a/dlls/userenv/userenv.spec
++++ b/dlls/userenv/userenv.spec
+@@ -1,6 +1,8 @@
+ 138 stdcall @(long str str str str long str long long str str long) USERENV_138
+ 
+ @ stdcall CreateAppContainerProfile(wstr wstr wstr ptr long ptr)
++@ stdcall DeleteAppContainerProfile(wstr)
++@ stdcall GetAppContainerFolderPath(wstr ptr)
+ @ stdcall CreateEnvironmentBlock(ptr ptr long)
+ @ stdcall DestroyEnvironmentBlock(ptr)
+ @ stdcall EnterCriticalPolicySection(long)
+diff --git a/dlls/userenv/userenv_main.c b/dlls/userenv/userenv_main.c
+index bbe39f3747d75ee5a47c6ef1f4611bb7dd7a5bd8..cad5b880759a81469db773717fe86c32401c6eea 100644
+--- a/dlls/userenv/userenv_main.c
++++ b/dlls/userenv/userenv_main.c
+@@ -35,6 +35,13 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL( userenv );
+ 
++/* kernelbase, in no public header */
++HRESULT WINAPI AppContainerRegisterSid( PSID sid, const WCHAR *moniker, const WCHAR *display_name );
++HRESULT WINAPI AppContainerUnregisterSid( PSID sid );
++HRESULT WINAPI AppContainerLookupMoniker( PSID sid, WCHAR **moniker );
++void WINAPI AppContainerFreeMemory( void *ptr );
++HRESULT WINAPI DeriveAppContainerSidFromAppContainerName( const WCHAR *name, PSID *sid );
++
+ static BOOL get_reg_value(WCHAR *env, HKEY hkey, const WCHAR *name, WCHAR *val, DWORD size)
+ {
+     DWORD type, res_size=0;
+@@ -745,14 +752,156 @@ BOOL WINAPI USERENV_138( int csidl, LPCSTR lnk_dir, LPCSTR lnk_filename,
+     return FALSE;
+ }
+ 
++/* name becomes a folder name, so accept only what Windows documents: up to 64 of [-_. A-Za-z0-9] */
++static BOOL is_container_name( const WCHAR *name )
++{
++    const WCHAR *p;
++
++    if (!name || !*name || wcslen( name ) > 64 || !wcscmp( name, L"." ) || !wcscmp( name, L".." )) return FALSE;
++    for (p = name; *p; p++)
++        if (!(*p >= 'a' && *p <= 'z') && !(*p >= 'A' && *p <= 'Z') && !(*p >= '0' && *p <= '9') && !wcschr( L"-_. ", *p ))
++            return FALSE;
++    return TRUE;
++}
++
++/* %LOCALAPPDATA%\Packages\<name>, also when the caller's environment has no LOCALAPPDATA */
++static HRESULT get_container_path( const WCHAR *name, WCHAR *path, DWORD size )
++{
++    WCHAR profile[MAX_PATH];
++    DWORD len = ARRAY_SIZE(profile);
++    HANDLE token;
++    BOOL ret;
++
++    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return HRESULT_FROM_WIN32( GetLastError() );
++    ret = GetUserProfileDirectoryW( token, profile, &len );
++    CloseHandle( token );
++    if (!ret) return HRESULT_FROM_WIN32( GetLastError() );
++    if (swprintf( path, size, L"%s\\AppData\\Local\\Packages\\%s", profile, name ) < 0)
++        return HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
++    return S_OK;
++}
++
++static BOOL create_directories( WCHAR *path )
++{
++    WCHAR *p = wcschr( path, '\\' );
++
++    while (p && (p = wcschr( p + 1, '\\' )))
++    {
++        *p = 0;
++        CreateDirectoryW( path, NULL );
++        *p = '\\';
++    }
++    return CreateDirectoryW( path, NULL ) || GetLastError() == ERROR_ALREADY_EXISTS;
++}
++
++/* links are removed, not followed */
++static BOOL delete_tree( const WCHAR *path )
++{
++    WIN32_FIND_DATAW data;
++    WCHAR *child;
++    SIZE_T len = wcslen( path ) + ARRAY_SIZE(data.cFileName) + 2;
++    HANDLE find;
++    BOOL ret = TRUE;
++
++    if (!(child = HeapAlloc( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return FALSE;
++    swprintf( child, len, L"%s\\*", path );
++    if ((find = FindFirstFileW( child, &data )) != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
++            swprintf( child, len, L"%s\\%s", path, data.cFileName );
++            if (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
++                SetFileAttributesW( child, data.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY );
++            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ret = DeleteFileW( child ) && ret;
++            else if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ret = RemoveDirectoryW( child ) && ret;
++            else ret = delete_tree( child ) && ret;
++        } while (FindNextFileW( find, &data ));
++        FindClose( find );
++    }
++    HeapFree( GetProcessHeap(), 0, child );
++    return (RemoveDirectoryW( path ) || GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) && ret;
++}
++
++/***********************************************************************
++ *           CreateAppContainerProfile   (USERENV.@)
++ */
+ HRESULT WINAPI CreateAppContainerProfile(PCWSTR container_name, PCWSTR display_name, PCWSTR description,
+                                          SID_AND_ATTRIBUTES *capabilities, DWORD capability_count,
+                                          SID **container_sid)
+ {
+-    FIXME("(%s, %s, %s, %p, %ld, %p): stub\n", debugstr_w(container_name), debugstr_w(display_name),
++    WCHAR path[MAX_PATH + 100];
++    HRESULT hr;
++    PSID sid;
++
++    TRACE("(%s, %s, %s, %p, %ld, %p)\n", debugstr_w(container_name), debugstr_w(display_name),
+           debugstr_w(description), capabilities, capability_count, container_sid);
+ 
+-    return E_NOTIMPL;
++    if (!is_container_name( container_name ) || !display_name || !description || !container_sid) return E_INVALIDARG;
++    *container_sid = NULL;
++    if (FAILED(hr = get_container_path( container_name, path, ARRAY_SIZE(path) - ARRAY_SIZE(L"\\AC\\Temp") ))) return hr;
++    if (FAILED(hr = DeriveAppContainerSidFromAppContainerName( container_name, &sid ))) return hr;
++    if (SUCCEEDED(hr = AppContainerRegisterSid( sid, container_name, display_name )))
++    {
++        wcscat( path, L"\\AC\\Temp" );
++        if (create_directories( path ))
++        {
++            *container_sid = sid;
++            return S_OK;
++        }
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        AppContainerUnregisterSid( sid );
++    }
++    FreeSid( sid );
++    return hr;
++}
++
++/***********************************************************************
++ *           DeleteAppContainerProfile   (USERENV.@)
++ */
++HRESULT WINAPI DeleteAppContainerProfile( const WCHAR *name )
++{
++    WCHAR path[MAX_PATH + 100];
++    HRESULT hr;
++    PSID sid;
++
++    TRACE( "%s\n", debugstr_w(name) );
++
++    if (!is_container_name( name )) return E_INVALIDARG;
++    if (FAILED(hr = get_container_path( name, path, ARRAY_SIZE(path) ))) return hr;
++    if (FAILED(hr = DeriveAppContainerSidFromAppContainerName( name, &sid ))) return hr;
++    /* an installed package has a folder of the same form: delete only what CreateAppContainerProfile() made */
++    if (SUCCEEDED(hr = AppContainerUnregisterSid( sid )) && !delete_tree( path ))
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++    if (hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND )) hr = S_OK;
++    FreeSid( sid );
++    return hr;
++}
++
++/***********************************************************************
++ *           GetAppContainerFolderPath   (USERENV.@)
++ */
++HRESULT WINAPI GetAppContainerFolderPath( const WCHAR *str, WCHAR **ret )
++{
++    WCHAR path[MAX_PATH + 100], *name;
++    HRESULT hr;
++    PSID sid;
++
++    TRACE( "%s %p\n", debugstr_w(str), ret );
++
++    if (!str || !ret) return E_INVALIDARG;
++    *ret = NULL;
++    if (!ConvertStringSidToSidW( str, &sid )) return HRESULT_FROM_WIN32( GetLastError() );
++    hr = AppContainerLookupMoniker( sid, &name );
++    LocalFree( sid );
++    if (FAILED(hr)) return hr;
++    hr = get_container_path( name, path, ARRAY_SIZE(path) - ARRAY_SIZE(L"\\AC") );
++    AppContainerFreeMemory( name );
++    if (FAILED(hr)) return hr;
++    wcscat( path, L"\\AC" );
++    if (!(*ret = CoTaskMemAlloc( (wcslen( path ) + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    wcscpy( *ret, path );
++    return S_OK;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+index 492307499b68d7c09c4002b2d8fff997ea8a9d95..016bd77747dbb2b1faec69fd6450293758332f44 100644
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -2283,3 +2283,19 @@ HRESULT WINAPI RoGetBufferMarshaler( IMarshal **marshaler )
+     if (marshaler) *marshaler = NULL;
+     return E_NOTIMPL;
+ }
++
++/***********************************************************************
++ *      RoGetMetaDataFile (wintypes.@)
++ *
++ * Windows looks the type up in System32\WinMetadata and the package's own .winmd files.
++ */
++HRESULT WINAPI RoGetMetaDataFile(const HSTRING name, void *dispenser, HSTRING *path, void **import, UINT32 *token)
++{
++    FIXME("name %s, dispenser %p, path %p, import %p, token %p stub!\n", debugstr_hstring(name), dispenser, path, import, token);
++
++    if (!name) return E_INVALIDARG;
++    if (path) *path = NULL;
++    if (import) *import = NULL;
++    if (token) *token = 0;
++    return RO_E_METADATA_NAME_NOT_FOUND;
++}
+diff --git a/dlls/wintypes/wintypes.spec b/dlls/wintypes/wintypes.spec
+index de3a3e88dabf702769bc9ba5affd6b17a5872a8a..da27c670e015c2e0df8660fc98c2ce4a579e126a 100644
+--- a/dlls/wintypes/wintypes.spec
++++ b/dlls/wintypes/wintypes.spec
+@@ -4,7 +4,7 @@
+ @ stdcall RoCreateNonAgilePropertySet(ptr)
+ @ stdcall RoCreatePropertySetSerializer(ptr)
+ @ stdcall RoGetBufferMarshaler(ptr)
+-@ stub RoGetMetaDataFile
++@ stdcall RoGetMetaDataFile(ptr ptr ptr ptr ptr)
+ @ stdcall RoIsApiContractMajorVersionPresent(wstr long ptr)
+ @ stub RoIsApiContractPresent
+ @ stdcall RoParseTypeName(ptr ptr ptr)
+diff --git a/include/memoryapi.h b/include/memoryapi.h
+index c241fef27b96e982efade038307e6561d0583ee3..eedc7619c92c538f4bf98a1c811e7ad8ba409ab7 100644
+--- a/include/memoryapi.h
++++ b/include/memoryapi.h
+@@ -48,8 +48,18 @@ typedef struct DECLSPEC_ALIGN(8) WIN32_MEMORY_REGION_INFORMATION
+     SIZE_T CommitSize;
+ } WIN32_MEMORY_REGION_INFORMATION;
+ 
++typedef enum _OFFER_PRIORITY
++{
++    VmOfferPriorityVeryLow = 1,
++    VmOfferPriorityLow,
++    VmOfferPriorityBelowNormal,
++    VmOfferPriorityNormal
++} OFFER_PRIORITY;
++
+ WINBASEAPI HANDLE WINAPI CreateFileMapping2(HANDLE,LPSECURITY_ATTRIBUTES,ULONG,ULONG,ULONG,ULONG64,const WCHAR*,MEM_EXTENDED_PARAMETER*,ULONG);
+ WINBASEAPI DWORD  WINAPI DiscardVirtualMemory(void *addr, SIZE_T size);
++WINBASEAPI DWORD  WINAPI OfferVirtualMemory(void *addr, SIZE_T size, OFFER_PRIORITY priority);
++WINBASEAPI DWORD  WINAPI ReclaimVirtualMemory(void const *addr, SIZE_T size);
+ WINBASEAPI SIZE_T WINAPI GetLargePageMinimum(void);
+ WINBASEAPI BOOL   WINAPI QueryVirtualMemoryInformation(HANDLE process,const void *addr, WIN32_MEMORY_INFORMATION_CLASS info_class, void *info, SIZE_T size, SIZE_T *ret_size);
+ 
+diff --git a/include/processsnapshot.h b/include/processsnapshot.h
+index 91338dea1533cc5aa9773f3609853432f4c87d4f..7a2deff33041f5f7c981e6bd58df6d65733c3b79 100644
+--- a/include/processsnapshot.h
++++ b/include/processsnapshot.h
+@@ -61,11 +61,30 @@ typedef enum PSS_QUERY_INFORMATION_CLASS
+     PSS_QUERY_PERFORMANCE_COUNTERS        = 7
+ } PSS_QUERY_INFORMATION_CLASS;
+ 
++typedef enum PSS_WALK_INFORMATION_CLASS
++{
++    PSS_WALK_AUXILIARY_PAGES = 0,
++    PSS_WALK_VA_SPACE        = 1,
++    PSS_WALK_HANDLES         = 2,
++    PSS_WALK_THREADS         = 3
++} PSS_WALK_INFORMATION_CLASS;
++
++typedef struct PSS_ALLOCATOR
++{
++    void *Context;
++    void *(WINAPI *AllocRoutine)(void *context, DWORD size);
++    void (WINAPI *FreeRoutine)(void *context, void *address);
++} PSS_ALLOCATOR;
++
+ DECLARE_HANDLE(HPSS);
++DECLARE_HANDLE(HPSSWALK);
+ 
+ DWORD WINAPI PssCaptureSnapshot(HANDLE,PSS_CAPTURE_FLAGS,DWORD,HPSS*);
+ DWORD WINAPI PssFreeSnapshot(HANDLE,HPSS);
+ DWORD WINAPI PssQuerySnapshot(HPSS,PSS_QUERY_INFORMATION_CLASS,void*,DWORD);
++DWORD WINAPI PssWalkMarkerCreate(const PSS_ALLOCATOR*,HPSSWALK*);
++DWORD WINAPI PssWalkMarkerFree(HPSSWALK);
++DWORD WINAPI PssWalkSnapshot(HPSS,PSS_WALK_INFORMATION_CLASS,HPSSWALK,void*,DWORD);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/include/processthreadsapi.h b/include/processthreadsapi.h
+index cefd7023be58fa9756ca044f32cfa02d644fa01b..bd9f229a1444a7af535d6b45504f72586ee6ac61 100644
+--- a/include/processthreadsapi.h
++++ b/include/processthreadsapi.h
+@@ -134,6 +134,8 @@ typedef struct _THREAD_POWER_THROTTLING_STATE
+     ULONG StateMask;
+ } THREAD_POWER_THROTTLING_STATE;
+ 
++#define THREAD_POWER_THROTTLING_CURRENT_VERSION 1
++
+ typedef void (CALLBACK *PAPCFUNC)(ULONG_PTR);
+ 
+ typedef enum _QUEUE_USER_APC_FLAGS

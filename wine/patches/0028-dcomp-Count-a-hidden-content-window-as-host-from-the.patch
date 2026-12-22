@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 10:16:16 +0530
+Subject: [PATCH] dcomp: Count a hidden content window as host from the start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index 840a7e760abdbbcc92a67246d8bd766e449cc71b..cd43c9c89579575c9b7bb6adec5d4d55ef76a787 100644
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -67,11 +67,14 @@ struct composition_target *dcomp_window_target(HWND hwnd, BOOL topmost)
+ 
+ static struct composition_target *window_frame_target(HWND hwnd)
+ {
+-    struct composition_target *target;
++    struct composition_target *target = dcomp_window_target(hwnd, FALSE);
+ 
+-    if ((target = dcomp_window_target(hwnd, FALSE)) && target->root) return target;
+-    if ((target = dcomp_window_target(hwnd, TRUE)) && target->root) return target;
+-    return NULL;
++    if (!target || !target->root)
++    {
++        struct composition_target *topmost = dcomp_window_target(hwnd, TRUE);
++        if (topmost) target = topmost;
++    }
++    return target;
+ }
+ 
+ /* The target whose frame draws this one, or NULL if it has a frame of its own. DWM blends a child
+@@ -81,7 +84,7 @@ static struct composition_target *window_frame_target(HWND hwnd)
+  * dcomp_composite_embedded(). Call with dcomp_lock() held. */
+ struct composition_target *dcomp_target_get_host(const struct composition_target *target)
+ {
+-    struct composition_target *host = NULL, *other;
++    struct composition_target *host = NULL, *hidden_host = NULL, *other;
+     HWND hwnd = target->hwnd, parent;
+     RECT rect, other_rect;
+     POINT center;
+@@ -98,12 +101,15 @@ struct composition_target *dcomp_target_get_host(const struct composition_target
+     center.y = (rect.top + rect.bottom) / 2;
+     while ((hwnd = GetWindow(hwnd, GW_HWNDNEXT)))
+     {
+-        if (IsWindowVisible(hwnd) && (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)
+-                && GetWindowRect(hwnd, &other_rect) && PtInRect(&other_rect, center)
+-                && (other = window_frame_target(hwnd)))
+-            host = other;
++        if (!(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) || !GetWindowRect(hwnd, &other_rect)
++                || !PtInRect(&other_rect, center) || !(other = window_frame_target(hwnd)))
++            continue;
++        if (IsWindowVisible(hwnd)) host = other;
++        /* The content window may be shown or filled after this one. Count it from the start: a
++         * frame of our own for a moment means a swapchain that is created and torn down again. */
++        else if (!hidden_host) hidden_host = other;
+     }
+-    return host;
++    return host ? host : hidden_host;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE target_QueryInterface(IDCompositionTarget *iface, REFIID iid, void **out)

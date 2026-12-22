@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 10:58:35 +0530
+Subject: [PATCH] dcomp: Make a new back buffer when a popup's size changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index aa1726ff29514e8c5103416823a83ce7fd655921..6a68a16ac71f0b6ac99d95e3c84630d700490dde 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1312,7 +1312,11 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                 if (dcomp_gpu_enabled())
+                 {
+                     if (target->back_size.cx != size.cx || target->back_size.cy != size.cy)
++                    {
++                        /* dcomp_target_present_alpha() makes a new one of the right size */
++                        dcomp_target_release_back_buffer(target);
+                         changed = TRUE;
++                    }
+                     target->back_size = size;
+                     if (!changed)
+                     {

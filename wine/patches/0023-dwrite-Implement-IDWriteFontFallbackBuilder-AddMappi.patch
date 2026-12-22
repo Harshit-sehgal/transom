@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 08:07:06 +0530
+Subject: [PATCH] dwrite: Implement IDWriteFontFallbackBuilder::AddMappings().
+
+
+diff --git a/dlls/dwrite/analyzer.c b/dlls/dwrite/analyzer.c
+index d9e1cec2e34459b01abccf907db2d7d2f231d162..1ab302871fffbec2933ed2523488328f27c5a57d 100644
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -639,6 +639,8 @@ static const struct fallback_mapping * find_fallback_mapping(const struct fallba
+     const struct fallback_mapping *mapping;
+     size_t i, j;
+ 
++    if (!locale) return NULL;
++
+     for (i = 0; i < locale->ranges.count; i += 2)
+     {
+         size_t start = locale->ranges.data[i], end = locale->ranges.data[i + 1];
+@@ -3082,9 +3084,43 @@ failed:
+ 
+ static HRESULT WINAPI fontfallbackbuilder_AddMappings(IDWriteFontFallbackBuilder *iface, IDWriteFontFallback *fallback)
+ {
+-    FIXME("%p, %p stub.\n", iface, fallback);
++    const struct dwrite_fontfallback *src;
++    const struct fallback_data *data;
++    struct fallback_locale *locale;
++    size_t i, m;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p, %p.\n", iface, fallback);
++
++    if (!fallback)
++        return E_INVALIDARG;
++
++    if ((const void *)fallback->lpVtbl != &fontfallbackvtbl && (const void *)fallback->lpVtbl != &customfontfallbackvtbl)
++    {
++        FIXME("Unsupported fallback object %p.\n", fallback);
++        return E_NOTIMPL;
++    }
++
++    src = impl_from_IDWriteFontFallback1((IDWriteFontFallback1 *)fallback);
++    data = src->data.count == ~0u ? &system_fallback : &src->data;
++
++    LIST_FOR_EACH_ENTRY(locale, &data->locales, struct fallback_locale, entry)
++    {
++        for (i = 0; i < locale->ranges.count; i += 2)
++        {
++            for (m = locale->ranges.data[i]; m <= locale->ranges.data[i + 1]; ++m)
++            {
++                const struct fallback_mapping *mapping = &data->mappings[m];
++
++                if (FAILED(hr = fontfallbackbuilder_AddMapping(iface, mapping->ranges, mapping->ranges_count,
++                        (const WCHAR **)mapping->families, mapping->families_count, mapping->collection,
++                        locale->name, NULL, mapping->scale)))
++                    return hr;
++            }
++        }
++    }
++
++    return S_OK;
+ }
+ 
+ static HRESULT fallbackbuilder_init_fallback_data(const struct dwrite_fontfallback_builder *builder,

@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Fri, 18 Dec 2026 23:49:14 +0530
+Subject: [PATCH] dcomp, d2d1, wined3d: Fix visual_SetContent lock stall, cache
+ D2D shape shaders, guard null DC.
+
+In dcomp visual_SetContent(), remove unused ID2D1Device / ID2D1DeviceContext /
+ID2D1GdiInteropRenderTarget creation (which held dcomp_cs across D2D1CreateDevice()
+and shader compilation and pinned extra dxgi_device references), and release the
+previous content outside dcomp_lock().
+
+In d2d1, cache the precompiled shape vertex and pixel shader blobs process-wide
+instead of calling D3DCompile() for every new ID2D1Device.
+
+In wined3d_context_gl_set_pixel_format(), return FALSE early when dc is NULL
+instead of calling wglGetPixelFormat/wglSetPixelFormatWINE on a null DC.
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 041d986319f344bd9a18694439c0015b6c77dff8..dfc672618458a7bb5629145b6ea107cdfbd70d0e 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -853,6 +853,7 @@ HRESULT d2d_effect_property_get_uint32_value(const struct d2d_effect_properties
+         const struct d2d_effect_property *prop, UINT32 *value);
+ HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGIDevice *dxgi_device,
+         bool allow_get_dxgi_device);
++void d2d_shape_shaders_cleanup(void);
+ 
+ struct d2d_transform
+ {
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 38acbea837334e838752709bafead88d7ad68b3c..270c301d854c20e6268e729516908640b153dac1 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -7090,43 +7090,106 @@ struct d2d_device *unsafe_impl_from_ID2D1Device(ID2D1Device1 *iface)
+     return CONTAINING_RECORD(iface, struct d2d_device, ID2D1Device6_iface);
+ }
+ 
+-HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGIDevice *dxgi_device,
+-    bool allow_get_dxgi_device)
++static CRITICAL_SECTION shape_shaders_cs;
++static CRITICAL_SECTION_DEBUG shape_shaders_cs_debug =
+ {
+-    HRESULT hr;
+-    ID3D10Blob *compiled;
++    0, 0, &shape_shaders_cs,
++    { &shape_shaders_cs_debug.ProcessLocksList, &shape_shaders_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": shape_shaders_cs") }
++};
++static CRITICAL_SECTION shape_shaders_cs = { &shape_shaders_cs_debug, -1, 0, 0, 0, 0 };
++static ID3D10Blob *cached_shape_vs[D2D_SHAPE_TYPE_COUNT];
++static ID3D10Blob *cached_shape_ps;
++static BOOL shape_shaders_cached;
+ 
+-    device->ID2D1Device6_iface.lpVtbl = &d2d_device_vtbl;
+-    device->ID2D1DeviceUnknown_iface.lpVtbl = &d2d_device_unknown_vtbl;
+-    device->refcount = 1;
+-    device->factory = factory;
+-    ID2D1Factory1_AddRef(device->factory);
+-    device->dxgi_device = dxgi_device;
+-    IDXGIDevice_AddRef(device->dxgi_device);
+-    device->allow_get_dxgi_device = allow_get_dxgi_device;
++void d2d_shape_shaders_cleanup(void)
++{
++    unsigned int i;
+ 
+-    for (unsigned int i = 0; i < ARRAY_SIZE(shape_info); ++i)
++    EnterCriticalSection(&shape_shaders_cs);
++    for (i = 0; i < ARRAY_SIZE(cached_shape_vs); ++i)
+     {
+-        const struct shape_info *si = &shape_info[i];
+-
+-        if (FAILED(hr = D3DCompile(si->vs_code, si->vs_code_size, si->name, NULL, NULL,
+-                "main", "vs_4_0", 0, 0, &compiled, NULL)))
++        if (cached_shape_vs[i])
+         {
+-            WARN("Failed to compile shader for shape type %#x, hr %#lx.\n", si->shape_type, hr);
+-            return hr;
++            ID3D10Blob_Release(cached_shape_vs[i]);
++            cached_shape_vs[i] = NULL;
+         }
+-        device->precompiled_shape_vs[i] = compiled;
+     }
++    if (cached_shape_ps)
++    {
++        ID3D10Blob_Release(cached_shape_ps);
++        cached_shape_ps = NULL;
++    }
++    shape_shaders_cached = FALSE;
++    LeaveCriticalSection(&shape_shaders_cs);
++}
+ 
+-    if (FAILED(hr = D3DCompile(shape_ps_code, sizeof(shape_ps_code) - 1, "ps", NULL, NULL,
+-            "main", "ps_4_0", 0, 0, &compiled, NULL)))
++static HRESULT d2d_get_precompiled_shape_shaders(ID3D10Blob *vs[D2D_SHAPE_TYPE_COUNT], ID3D10Blob **ps)
++{
++    ID3D10Blob *tmp_vs[D2D_SHAPE_TYPE_COUNT] = {0};
++    ID3D10Blob *tmp_ps = NULL;
++    unsigned int i;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection(&shape_shaders_cs);
++    if (!shape_shaders_cached)
+     {
+-        WARN("Failed to compile the pixel shader, hr %#lx.\n", hr);
+-        return hr;
++        for (i = 0; i < ARRAY_SIZE(shape_info); ++i)
++        {
++            const struct shape_info *si = &shape_info[i];
++
++            if (FAILED(hr = D3DCompile(si->vs_code, si->vs_code_size, si->name, NULL, NULL,
++                    "main", "vs_4_0", 0, 0, &tmp_vs[i], NULL)))
++            {
++                WARN("Failed to compile shader for shape type %#x, hr %#lx.\n", si->shape_type, hr);
++                goto fail;
++            }
++        }
++
++        if (FAILED(hr = D3DCompile(shape_ps_code, sizeof(shape_ps_code) - 1, "ps", NULL, NULL,
++                "main", "ps_4_0", 0, 0, &tmp_ps, NULL)))
++        {
++            WARN("Failed to compile the pixel shader, hr %#lx.\n", hr);
++            goto fail;
++        }
++
++        for (i = 0; i < ARRAY_SIZE(shape_info); ++i)
++            cached_shape_vs[i] = tmp_vs[i];
++        cached_shape_ps = tmp_ps;
++        shape_shaders_cached = TRUE;
+     }
+-    device->precompiled_shape_ps = compiled;
+ 
++    for (i = 0; i < ARRAY_SIZE(shape_info); ++i)
++    {
++        vs[i] = cached_shape_vs[i];
++        ID3D10Blob_AddRef(vs[i]);
++    }
++    *ps = cached_shape_ps;
++    ID3D10Blob_AddRef(*ps);
++    LeaveCriticalSection(&shape_shaders_cs);
+     return S_OK;
++
++fail:
++    for (i = 0; i < ARRAY_SIZE(shape_info); ++i)
++        if (tmp_vs[i])
++            ID3D10Blob_Release(tmp_vs[i]);
++    LeaveCriticalSection(&shape_shaders_cs);
++    return hr;
++}
++
++HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGIDevice *dxgi_device,
++    bool allow_get_dxgi_device)
++{
++    device->ID2D1Device6_iface.lpVtbl = &d2d_device_vtbl;
++    device->ID2D1DeviceUnknown_iface.lpVtbl = &d2d_device_unknown_vtbl;
++    device->refcount = 1;
++    device->factory = factory;
++    ID2D1Factory1_AddRef(device->factory);
++    device->dxgi_device = dxgi_device;
++    IDXGIDevice_AddRef(device->dxgi_device);
++    device->allow_get_dxgi_device = allow_get_dxgi_device;
++
++    return d2d_get_precompiled_shape_shaders(device->precompiled_shape_vs, &device->precompiled_shape_ps);
+ }
+ 
+ HRESULT d2d_device_add_indexed_object(struct d2d_indexed_objects *objects,
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+index 42c552bdc418dec98b95f89374af7dcdc862f2b0..2654d78e1be4e9636cb28d6da9962470ecf673d8 100644
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -2679,5 +2679,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
+ {
+     if (reason == DLL_PROCESS_ATTACH)
+         d2d_settings_init();
++    else if (reason == DLL_PROCESS_DETACH && !reserved)
++        d2d_shape_shaders_cleanup();
+     return TRUE;
+ }
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 6ac52389ec21a1a9a17f4dbdf96f0efa579f7e5e..80aefda885ef412d2e25b9b27a4e0dcabd0cd139 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -158,8 +158,6 @@ IDXGISurface *dcomp_surface_get_composited_dxgi_surface(struct composition_surfa
+ struct composition_visual
+ {
+     IDCompositionVisualUnknown IDCompositionVisualUnknown_iface;
+-    ID2D1GdiInteropRenderTarget *interop;
+-    ID2D1DeviceContext *device_context;
+     /* Compositor-thread layer cache (device.c do_composite_dxgi_surface()): a staging copy of
+      * the content on the content's device and the DIB it is read back into. */
+     ID3D11Texture2D *staging;
+diff --git a/dlls/dcomp/visual.c b/dlls/dcomp/visual.c
+index 8a3f875b6759de7ff28d3df239bf04ec46c535b9..f93ea27a8c9430cb2e252adedd38d8b5246756d9 100644
+--- a/dlls/dcomp/visual.c
++++ b/dlls/dcomp/visual.c
+@@ -72,10 +72,6 @@ static ULONG STDMETHODCALLTYPE visual_Release(IDCompositionVisualUnknown *iface)
+     {
+         dcomp_visual_release_layer(visual);
+         dcomp_remote_view_release(visual);
+-        if (visual->interop)
+-            ID2D1GdiInteropRenderTarget_Release(visual->interop);
+-        if (visual->device_context)
+-            ID2D1DeviceContext_Release(visual->device_context);
+         if (visual->content)
+             IUnknown_Release(visual->content);
+         if (visual->shared_visual_handle)
+@@ -301,15 +297,13 @@ static HRESULT STDMETHODCALLTYPE visual_SetClip(IDCompositionVisualUnknown *ifac
+ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisualUnknown *iface, IUnknown *content)
+ {
+     struct composition_visual *visual = impl_from_IDCompositionVisualUnknown(iface);
+-    ID2D1GdiInteropRenderTarget *interop = NULL;
+-    ID2D1DeviceContext *device_context = NULL;
++    IUnknown *old_content;
+     IWineDCompHandleSurface *handle_surface;
+     IWineDCompHwndSurface *hwnd_surface;
+     IWineDCompSolidColor *solid_color;
+     IDXGISwapChain1 *dxgi_swapchain;
+     IDCompositionSurface *suface;
+     IDXGIDevice *dxgi_device = NULL;
+-    ID2D1Device *d2d_device;
+     const GUID *iid = NULL;
+     HRESULT hr;
+ 
+@@ -427,62 +421,21 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisualUnknown *i
+     }
+ 
+     if (dxgi_device)
+-    {
+-        hr = D2D1CreateDevice(dxgi_device, NULL, &d2d_device);
+         IDXGIDevice_Release(dxgi_device);
+-        if (FAILED(hr))
+-        {
+-            ERR("Failed to create a D2D device, hr %#lx.\n", hr);
+-            dcomp_unlock();
+-            return hr;
+-        }
+-
+-        hr = ID2D1Device_CreateDeviceContext(d2d_device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+-                &device_context);
+-        ID2D1Device_Release(d2d_device);
+-        if (FAILED(hr))
+-        {
+-            ERR("Failed to create a D2D device context, hr %#lx.\n", hr);
+-            dcomp_unlock();
+-            return hr;
+-        }
+ 
+-        if (FAILED(hr = ID2D1DeviceContext_QueryInterface(device_context,
+-                &IID_ID2D1GdiInteropRenderTarget, (void **)&interop)))
+-        {
+-            ERR("Failed to get a ID2D1GdiInteropRenderTarget, hr %#lx.\n", hr);
+-            ID2D1DeviceContext_Release(device_context);
+-            dcomp_unlock();
+-            return hr;
+-        }
+-    }
+-
+-    if (visual->interop)
+-    {
+-        ID2D1GdiInteropRenderTarget_Release(visual->interop);
+-        visual->interop = NULL;
+-    }
+-    if (visual->device_context)
+-    {
+-        ID2D1DeviceContext_Release(visual->device_context);
+-        visual->device_context = NULL;
+-    }
+-    if (visual->content)
+-    {
+-        IUnknown_Release(visual->content);
+-        visual->content = NULL;
+-    }
++    old_content = visual->content;
++    visual->content = NULL;
+ 
+     if (content)
+     {
+         IUnknown_AddRef(content);
+         visual->content = content;
+         visual->content_iid = *iid;
+-        visual->device_context = device_context;
+-        visual->interop = interop;
+     }
+ 
+     dcomp_unlock();
++    if (old_content)
++        IUnknown_Release(old_content);
+     return S_OK;
+ }
+ 
+diff --git a/dlls/wined3d/context_gl.c b/dlls/wined3d/context_gl.c
+index f259deb5c4e49c6734ec87893b29aeac87801168..c407da61c7bf7ff1b1c1b4b9754f6e122ef56da4 100644
+--- a/dlls/wined3d/context_gl.c
++++ b/dlls/wined3d/context_gl.c
+@@ -1170,6 +1170,9 @@ static BOOL wined3d_context_gl_set_pixel_format(struct wined3d_context_gl *conte
+     HDC dc = context_gl->dc;
+     int current;
+ 
++    if (!dc)
++        return FALSE;
++
+     if (private && context_gl->dc_has_format)
+         return TRUE;
+ 

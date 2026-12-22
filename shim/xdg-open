@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Opens a web or mail link of a Windows app in the desktop's own browser. The sandbox may not call the desktop portal
+# itself (it would open any type of link, and so any program the desktop starts for one): the link goes through a pipe to
+# transom, which checks it again and calls the portal.
+case $1 in http://*|https://*|mailto:*) ;; *) exit 3;; esac
+[[ $1 == *$'\n'* ]] && exit 3
+exec 3<>"$XDG_RUNTIME_DIR/transom-open" || exit 1     # read and write: does not wait for a reader
+printf '%s\n' "$1" >&3

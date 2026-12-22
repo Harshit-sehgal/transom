@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 09:07:38 +0530
+Subject: [PATCH] ninput: Process buffered packets; report secondary taps.
+
+
+diff --git a/dlls/ninput/main.c b/dlls/ninput/main.c
+index 5c0bf1a8a1ba828e5aececc82f20bec935dc222a..f3249be7c6b9f0d38989b3ea1f474d4112745f95 100644
+--- a/dlls/ninput/main.c
++++ b/dlls/ninput/main.c
+@@ -40,6 +40,7 @@ struct tracked_pointer
+     UINT32 id;
+     BOOL down;
+     BOOL moved_too_far;
++    POINTER_FLAGS buttons;   /* buttons held when the pointer went down */
+     POINT down_pixel;
+     POINT down_himetric;
+     DWORD down_time;
+@@ -59,6 +60,9 @@ struct interaction_context
+     INTERACTION_CONTEXT_OUTPUT_CALLBACK callback;
+     void *callback_data;
+     struct tracked_pointer pointers[8];
++    /* BufferPointerPacketsInteractionContext(), oldest first */
++    POINTER_INFO *packets;
++    UINT32 packets_count;
+     /* last tap, to count double taps */
+     DWORD last_tap_time;
+     POINT last_tap_pixel;
+@@ -161,19 +165,32 @@ static void process_manipulation(struct interaction_context *context, const POIN
+     }
+ }
+ 
+-static void process_pointer(struct interaction_context *context, const POINTER_INFO *info)
++static void process_pointer(struct interaction_context *context, const POINTER_INFO *pointer_info)
+ {
++    POINTER_INFO packet = *pointer_info, *info = &packet;
+     struct tracked_pointer *pointer;
+     DWORD now = info->dwTime ? info->dwTime : GetTickCount();
+ 
+-    TRACE("context %p pointer %u flags %#x at %ld,%ld time %lu (tick %lu)\n", context, info->pointerId,
+-          info->pointerFlags, info->ptPixelLocation.x, info->ptPixelLocation.y, info->dwTime, GetTickCount());
++    TRACE("context %p pointer %u flags %#x button change %d at %ld,%ld time %lu (tick %lu)\n", context, info->pointerId,
++          info->pointerFlags, info->ButtonChangeType, info->ptPixelLocation.x, info->ptPixelLocation.y, info->dwTime, GetTickCount());
++
++    /* The Windows App SDK's input code passes packets it makes itself, which say only whether the
++     * pointer is in contact: going down and up show as a change of that. */
++    if (!(info->pointerFlags & (POINTER_FLAG_DOWN | POINTER_FLAG_UPDATE | POINTER_FLAG_UP | POINTER_FLAG_CANCELED)))
++    {
++        BOOL was_down = !!find_pointer(context, info->pointerId, FALSE);
++
++        if (!(info->pointerFlags & POINTER_FLAG_INCONTACT)) info->pointerFlags |= was_down ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE;
++        else info->pointerFlags |= was_down ? POINTER_FLAG_UPDATE : POINTER_FLAG_DOWN;
++    }
+ 
+     if (info->pointerFlags & POINTER_FLAG_DOWN)
+     {
+         if (!(pointer = find_pointer(context, info->pointerId, TRUE))) return;
+         pointer->down = TRUE;
+         pointer->moved_too_far = FALSE;
++        pointer->buttons = info->pointerFlags & (POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_SECONDBUTTON
++                | POINTER_FLAG_THIRDBUTTON | POINTER_FLAG_FOURTHBUTTON | POINTER_FLAG_FIFTHBUTTON);
+         pointer->down_pixel = info->ptPixelLocation;
+         pointer->down_himetric = info->ptHimetricLocation;
+         pointer->down_time = now;
+@@ -192,6 +209,24 @@ static void process_pointer(struct interaction_context *context, const POINTER_I
+     if (info->pointerFlags & POINTER_FLAG_UP)
+     {
+         pointer->down = FALSE;
++        if (pointer->buttons & ~POINTER_FLAG_FIRSTBUTTON)
++        {
++            /* a tap with the right button is a secondary tap however long it took, one with
++             * another button is nothing */
++            if (pointer->buttons == POINTER_FLAG_SECONDBUTTON && !pointer->moved_too_far && context->callback &&
++                (context->config_flags[INTERACTION_ID_SECONDARY_TAP - 1] & INTERACTION_CONFIGURATION_FLAG_SECONDARY_TAP))
++            {
++                INTERACTION_CONTEXT_OUTPUT output = {.interactionId = INTERACTION_ID_SECONDARY_TAP};
++                POINT pos = pointer_location(context, info);
++
++                output.inputType = info->pointerType;
++                output.x = pos.x;
++                output.y = pos.y;
++                TRACE("secondary tap at %.0f,%.0f (pointer %u)\n", output.x, output.y, info->pointerId);
++                context->callback(context->callback_data, &output);
++            }
++            return;
++        }
+         if (pointer->moved_too_far || now - pointer->down_time > TAP_TIMEOUT_MS) return;
+         if ((context->config_flags[INTERACTION_ID_TAP - 1] & INTERACTION_CONFIGURATION_FLAG_TAP) && context->callback)
+         {
+@@ -232,10 +267,13 @@ static struct interaction_context *context_from_handle(HINTERACTIONCONTEXT handl
+     return (struct interaction_context *)handle;
+ }
+ 
+-HRESULT WINAPI BufferPointerPacketsInteractionContext(HINTERACTIONCONTEXT context,
++HRESULT WINAPI BufferPointerPacketsInteractionContext(HINTERACTIONCONTEXT handle,
+         UINT32 entries_count, const POINTER_INFO *pointer_info)
+ {
+-    FIXME("context %p, entries_count %u, pointer_info %p: stub!\n", context, entries_count, pointer_info);
++    struct interaction_context *context = context_from_handle(handle);
++    POINTER_INFO *packets;
++
++    TRACE("context %p, entries_count %u, pointer_info %p.\n", context, entries_count, pointer_info);
+ 
+     if (!context)
+         return E_HANDLE;
+@@ -244,6 +282,13 @@ HRESULT WINAPI BufferPointerPacketsInteractionContext(HINTERACTIONCONTEXT contex
+     if (!pointer_info)
+         return E_POINTER;
+ 
++    if (!(packets = realloc(context->packets, ((SIZE_T)context->packets_count + entries_count) * sizeof(*packets))))
++        return E_OUTOFMEMORY;
++    context->packets = packets;
++    /* a pointer's history is ordered newest first */
++    while (entries_count)
++        packets[context->packets_count++] = pointer_info[--entries_count];
++
+     return S_OK;
+ }
+ 
+@@ -278,6 +323,7 @@ HRESULT WINAPI DestroyInteractionContext(HINTERACTIONCONTEXT handle)
+     if (!context)
+         return E_HANDLE;
+ 
++    free(context->packets);
+     free(context);
+     return S_OK;
+ }
+@@ -447,13 +493,26 @@ HRESULT WINAPI RegisterOutputCallbackInteractionContext(HINTERACTIONCONTEXT hand
+     return S_OK;
+ }
+ 
+-HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT context)
++HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT handle)
+ {
+-    FIXME("context %p: stub!\n", context);
++    struct interaction_context *context = context_from_handle(handle);
++    POINTER_INFO *packets;
++    UINT32 i, count;
++
++    TRACE("context %p.\n", context);
+ 
+     if (!context)
+         return E_HANDLE;
+ 
++    /* the output callback may buffer more */
++    packets = context->packets;
++    count = context->packets_count;
++    context->packets = NULL;
++    context->packets_count = 0;
++    for (i = 0; i < count; i++)
++        process_pointer(context, &packets[i]);
++    free(packets);
++
+     return S_OK;
+ }
+ 
+@@ -519,6 +578,7 @@ HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT handle)
+         return E_HANDLE;
+ 
+     memset(context->pointers, 0, sizeof(context->pointers));
++    context->packets_count = 0;
+     context->last_tap_count = 0;
+     context->manip_active = FALSE;
+     return S_OK;

@@ -1,0 +1,1359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 06:01:46 +0530
+Subject: [PATCH] windows.graphics: Add
+ Windows.Graphics.Imaging.SoftwareBitmap.
+
+From wine-pogue (LGPL 3 or later), with a limit on the bitmap size.
+
+diff --git a/dlls/windows.graphics/Makefile.in b/dlls/windows.graphics/Makefile.in
+index b436b8e1f391d031c30358c00cbb78f4caa1f03f..ee4618a75b993667e234c790fea577cec97c30db 100644
+--- a/dlls/windows.graphics/Makefile.in
++++ b/dlls/windows.graphics/Makefile.in
+@@ -9,4 +9,5 @@ SOURCES = \
+ 	classes.idl \
+ 	displayinformation.c \
+ 	main.c \
++	softwarebitmap.c \
+ 	weakref.c
+diff --git a/dlls/windows.graphics/classes.idl b/dlls/windows.graphics/classes.idl
+index 82ab26f70c5395f380ca58389e2dfefd9d802908..d33349b5bb266dac87709d281dd7e324d680add9 100644
+--- a/dlls/windows.graphics/classes.idl
++++ b/dlls/windows.graphics/classes.idl
+@@ -22,8 +22,14 @@
+ #pragma winrt ns_prefix
+ 
+ import "windows.graphics.display.idl";
++import "windows.graphics.imaging.idl";
+ 
+ namespace Windows.Graphics.Display {
+     runtimeclass AdvancedColorInfo;
+     runtimeclass DisplayInformation;
+ }
++
++namespace Windows.Graphics.Imaging {
++    runtimeclass BitmapBuffer;
++    runtimeclass SoftwareBitmap;
++}
+diff --git a/dlls/windows.graphics/main.c b/dlls/windows.graphics/main.c
+index ba2837570668e71cbaff75337a8f1cf45090c501..4d5fc2986f640ef93c902860da5a8eccc9f53305 100644
+--- a/dlls/windows.graphics/main.c
++++ b/dlls/windows.graphics/main.c
+@@ -202,6 +202,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+ 
+     if (!wcscmp( name, RuntimeClass_Windows_Graphics_Display_DisplayInformation ))
+         IActivationFactory_QueryInterface( display_info_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( name, L"Windows.Graphics.Imaging.SoftwareBitmap" ))
++        IActivationFactory_QueryInterface( software_bitmap_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     return *factory ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.graphics/private.h b/dlls/windows.graphics/private.h
+index f6f68028ce6fdab1ccad3b9c69044630564afacb..b2c951ac5ef6e8457a993d2f6a38985436e06ec4 100644
+--- a/dlls/windows.graphics/private.h
++++ b/dlls/windows.graphics/private.h
+@@ -33,6 +33,7 @@
+ #include "weakreference.h"
+ 
+ extern HRESULT display_information_create( IDisplayInformation **out );
++extern IActivationFactory *software_bitmap_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.graphics/softwarebitmap.c b/dlls/windows.graphics/softwarebitmap.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f94c80f6cd17405a4cc14cc7085f238eb128d6ce
+--- /dev/null
++++ b/dlls/windows.graphics/softwarebitmap.c
+@@ -0,0 +1,1291 @@
++/*
++ * Windows.Graphics.Imaging.SoftwareBitmap and BitmapBuffer
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Based on wine-pogue by Geoff Woollams, https://github.com/geoffwoollams/wine-pogue
++ * (dlls/twinapi.appcore/imaging.c), without the decoder.
++ *
++ * A SoftwareBitmap keeps its pixels in planes laid out like Windows' (Bgra8: one plane, 4 bytes a pixel, no row
++ * padding; Nv12: a Y plane then an interleaved UV plane at half size). Conversions go through straight BGRA, so any
++ * supported format converts to any other; BT.601 limited range for the YUV formats, as Media Foundation uses. */
++
++
++#include "private.h"
++#include "roapi.h"
++#include "initguid.h"
++#define WIDL_using_Windows_Graphics_Imaging
++#define WIDL_using_Windows_Storage_Streams
++#define WIDL_using_Windows_Graphics_DirectX_Direct3D11
++#include "windows.graphics.imaging.h"
++#include "robuffer.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(imaging);
++
++static const GUID IID_IMemoryBufferByteAccess_ = {0x5b0d3235,0x4dba,0x4d44,{0x86,0x5e,0x8f,0x1d,0x0e,0x4f,0xd0,0x4d}};
++
++enum { FORMAT_UNKNOWN = 0, FORMAT_RGBA16 = 12, FORMAT_RGBA8 = 30, FORMAT_GRAY16 = 57, FORMAT_GRAY8 = 62,
++       FORMAT_BGRA8 = 87, FORMAT_NV12 = 103, FORMAT_P010 = 104, FORMAT_YUY2 = 107 };
++enum { ALPHA_PREMULTIPLIED = 0, ALPHA_STRAIGHT = 1, ALPHA_IGNORE = 2 };
++
++static HRESULT create_hstring( const WCHAR *str, HSTRING *out )
++{
++    return WindowsCreateString( str, wcslen( str ), out );
++}
++
++/* ---- pixel layout and conversions ---- */
++
++struct layout
++{
++    UINT32 planes;
++    BitmapPlaneDescription plane[2];
++    UINT32 size;
++};
++
++static BOOL format_supported( INT32 format )
++{
++    switch (format)
++    {
++    case FORMAT_RGBA16: case FORMAT_RGBA8: case FORMAT_GRAY16: case FORMAT_GRAY8: case FORMAT_BGRA8:
++    case FORMAT_NV12: case FORMAT_P010: case FORMAT_YUY2:
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static UINT32 format_bpp( INT32 format )
++{
++    switch (format)
++    {
++    case FORMAT_RGBA16: return 8;
++    case FORMAT_RGBA8: case FORMAT_BGRA8: return 4;
++    case FORMAT_GRAY16: case FORMAT_YUY2: return 2;
++    case FORMAT_GRAY8: case FORMAT_NV12: return 1;
++    case FORMAT_P010: return 2;
++    }
++    return 0;
++}
++
++static BOOL format_has_alpha( INT32 format )
++{
++    return format == FORMAT_BGRA8 || format == FORMAT_RGBA8 || format == FORMAT_RGBA16;
++}
++
++static void get_layout( INT32 format, UINT32 width, UINT32 height, struct layout *layout )
++{
++    UINT32 bpp = format_bpp( format );
++
++    memset( layout, 0, sizeof(*layout) );
++    layout->planes = 1;
++    layout->plane[0].Width = width;
++    layout->plane[0].Height = height;
++    layout->plane[0].Stride = width * bpp;
++    if (format == FORMAT_NV12 || format == FORMAT_P010)
++    {
++        layout->planes = 2;
++        layout->plane[1].StartIndex = layout->plane[0].Stride * height;
++        layout->plane[1].Width = (width + 1) / 2;
++        layout->plane[1].Height = (height + 1) / 2;
++        layout->plane[1].Stride = layout->plane[1].Width * 2 * bpp;
++        layout->size = layout->plane[1].StartIndex + layout->plane[1].Stride * layout->plane[1].Height;
++    }
++    else if (format == FORMAT_YUY2)
++    {
++        layout->plane[0].Stride = ((width + 1) & ~1) * 2;
++        layout->size = layout->plane[0].Stride * height;
++    }
++    else layout->size = layout->plane[0].Stride * height;
++}
++
++static BYTE clamp_byte( int value )
++{
++    return value < 0 ? 0 : value > 255 ? 255 : value;
++}
++
++static void yuv_to_rgb( int y, int u, int v, BYTE *bgra )
++{
++    int c = (y - 16) * 298, d = u - 128, e = v - 128;
++
++    bgra[0] = clamp_byte( (c + 516 * d + 128) >> 8 );
++    bgra[1] = clamp_byte( (c - 100 * d - 208 * e + 128) >> 8 );
++    bgra[2] = clamp_byte( (c + 409 * e + 128) >> 8 );
++    bgra[3] = 0xff;
++}
++
++static void rgb_to_yuv( const BYTE *bgra, int *y, int *u, int *v )
++{
++    int b = bgra[0], g = bgra[1], r = bgra[2];
++
++    *y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
++    *u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
++    *v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
++}
++
++/* any supported format -> straight BGRA (width * 4 bytes a row) */
++static void to_bgra( INT32 format, INT32 alpha, const BYTE *src, UINT32 width, UINT32 height, BYTE *dst )
++{
++    struct layout layout;
++    UINT32 x, y;
++
++    get_layout( format, width, height, &layout );
++    for (y = 0; y < height; y++)
++    {
++        const BYTE *row = src + layout.plane[0].StartIndex + y * layout.plane[0].Stride;
++        BYTE *out = dst + (SIZE_T)y * width * 4;
++
++        for (x = 0; x < width; x++, out += 4)
++        {
++            switch (format)
++            {
++            case FORMAT_BGRA8:
++                memcpy( out, row + x * 4, 4 );
++                break;
++            case FORMAT_RGBA8:
++                out[0] = row[x * 4 + 2]; out[1] = row[x * 4 + 1]; out[2] = row[x * 4]; out[3] = row[x * 4 + 3];
++                break;
++            case FORMAT_RGBA16:
++            {
++                const UINT16 *p = (const UINT16 *)(row + x * 8);
++                out[0] = p[2] >> 8; out[1] = p[1] >> 8; out[2] = p[0] >> 8; out[3] = p[3] >> 8;
++                break;
++            }
++            case FORMAT_GRAY8:
++                out[0] = out[1] = out[2] = row[x]; out[3] = 0xff;
++                break;
++            case FORMAT_GRAY16:
++                out[0] = out[1] = out[2] = ((const UINT16 *)row)[x] >> 8; out[3] = 0xff;
++                break;
++            case FORMAT_NV12:
++            case FORMAT_P010:
++            {
++                const BYTE *uv = src + layout.plane[1].StartIndex + (y / 2) * layout.plane[1].Stride;
++                if (format == FORMAT_NV12) yuv_to_rgb( row[x], uv[(x / 2) * 2], uv[(x / 2) * 2 + 1], out );
++                else yuv_to_rgb( ((const UINT16 *)row)[x] >> 8, ((const UINT16 *)uv)[(x / 2) * 2] >> 8,
++                                 ((const UINT16 *)uv)[(x / 2) * 2 + 1] >> 8, out );
++                break;
++            }
++            case FORMAT_YUY2:
++            {
++                const BYTE *pair = row + (x / 2) * 4;
++                yuv_to_rgb( pair[(x & 1) * 2], pair[1], pair[3], out );
++                break;
++            }
++            }
++            if (!format_has_alpha( format ) || alpha == ALPHA_IGNORE) out[3] = 0xff;
++            else if (alpha == ALPHA_PREMULTIPLIED)
++            {
++                if (!out[3]) out[0] = out[1] = out[2] = 0;
++                else if (out[3] != 0xff)
++                {
++                    out[0] = min( 255, out[0] * 255 / out[3] );
++                    out[1] = min( 255, out[1] * 255 / out[3] );
++                    out[2] = min( 255, out[2] * 255 / out[3] );
++                }
++            }
++        }
++    }
++}
++
++/* straight BGRA -> any supported format */
++static void from_bgra( const BYTE *src, UINT32 width, UINT32 height, INT32 format, INT32 alpha, BYTE *dst )
++{
++    struct layout layout;
++    UINT32 x, y;
++    BYTE px[4];
++
++    get_layout( format, width, height, &layout );
++    for (y = 0; y < height; y++)
++    {
++        const BYTE *in = src + (SIZE_T)y * width * 4;
++        BYTE *row = dst + layout.plane[0].StartIndex + y * layout.plane[0].Stride;
++
++        for (x = 0; x < width; x++, in += 4)
++        {
++            int Y, U, V;
++
++            memcpy( px, in, 4 );
++            if (alpha == ALPHA_IGNORE && format_has_alpha( format )) px[3] = 0xff;
++            else if (alpha == ALPHA_PREMULTIPLIED && format_has_alpha( format ))
++            {
++                px[0] = px[0] * px[3] / 255; px[1] = px[1] * px[3] / 255; px[2] = px[2] * px[3] / 255;
++            }
++            switch (format)
++            {
++            case FORMAT_BGRA8:
++                memcpy( row + x * 4, px, 4 );
++                break;
++            case FORMAT_RGBA8:
++                row[x * 4] = px[2]; row[x * 4 + 1] = px[1]; row[x * 4 + 2] = px[0]; row[x * 4 + 3] = px[3];
++                break;
++            case FORMAT_RGBA16:
++            {
++                UINT16 *p = (UINT16 *)(row + x * 8);
++                p[0] = px[2] * 0x101; p[1] = px[1] * 0x101; p[2] = px[0] * 0x101; p[3] = px[3] * 0x101;
++                break;
++            }
++            case FORMAT_GRAY8:
++            case FORMAT_GRAY16:
++            {
++                BYTE gray = (px[2] * 77 + px[1] * 150 + px[0] * 29 + 128) >> 8;
++                if (format == FORMAT_GRAY8) row[x] = gray;
++                else ((UINT16 *)row)[x] = gray * 0x101;
++                break;
++            }
++            case FORMAT_NV12:
++            case FORMAT_P010:
++                rgb_to_yuv( px, &Y, &U, &V );
++                if (format == FORMAT_NV12) row[x] = clamp_byte( Y );
++                else ((UINT16 *)row)[x] = clamp_byte( Y ) << 8;
++                if (!(x & 1) && !(y & 1))
++                {
++                    BYTE *uv = dst + layout.plane[1].StartIndex + (y / 2) * layout.plane[1].Stride;
++                    if (format == FORMAT_NV12)
++                    {
++                        uv[x] = clamp_byte( U );
++                        uv[x + 1] = clamp_byte( V );
++                    }
++                    else
++                    {
++                        ((UINT16 *)uv)[x] = clamp_byte( U ) << 8;
++                        ((UINT16 *)uv)[x + 1] = clamp_byte( V ) << 8;
++                    }
++                }
++                break;
++            case FORMAT_YUY2:
++                rgb_to_yuv( px, &Y, &U, &V );
++                row[(x / 2) * 4 + (x & 1) * 2] = clamp_byte( Y );
++                if (!(x & 1))
++                {
++                    row[(x / 2) * 4 + 1] = clamp_byte( U );
++                    row[(x / 2) * 4 + 3] = clamp_byte( V );
++                    if (x + 1 == width) row[(x / 2) * 4 + 2] = clamp_byte( Y );
++                }
++                break;
++            }
++        }
++    }
++}
++
++/* ---- the pixel store, shared by a bitmap, its read-only views and its locked buffers ---- */
++
++struct pixels
++{
++    LONG ref;
++    UINT32 size;
++    BYTE data[];
++};
++
++static struct pixels *pixels_create( UINT32 size )
++{
++    struct pixels *pixels;
++
++    if (!(pixels = calloc( 1, offsetof(struct pixels, data[size]) ))) return NULL;
++    pixels->ref = 1;
++    pixels->size = size;
++    return pixels;
++}
++
++static void pixels_release( struct pixels *pixels )
++{
++    if (pixels && !InterlockedDecrement( &pixels->ref )) free( pixels );
++}
++
++/* ---- IMemoryBufferReference over a BitmapBuffer ---- */
++
++struct buffer_reference
++{
++    IMemoryBufferReference IMemoryBufferReference_iface;
++    IClosable IClosable_iface;
++    const void *const *byte_access_vtbl;
++    LONG ref;
++    struct pixels *pixels;
++    BOOL closed;
++};
++
++static struct buffer_reference *reference_from( IMemoryBufferReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct buffer_reference, IMemoryBufferReference_iface );
++}
++
++static HRESULT WINAPI reference_QueryInterface( IMemoryBufferReference *iface, REFIID iid, void **out )
++{
++    struct buffer_reference *impl = reference_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMemoryBufferReference ))
++        *out = &impl->IMemoryBufferReference_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_IMemoryBufferByteAccess_ )) *out = &impl->byte_access_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI reference_AddRef( IMemoryBufferReference *iface )
++{
++    return InterlockedIncrement( &reference_from( iface )->ref );
++}
++
++static ULONG WINAPI reference_Release( IMemoryBufferReference *iface )
++{
++    struct buffer_reference *impl = reference_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        pixels_release( impl->pixels );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI reference_GetIids( IMemoryBufferReference *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI reference_GetRuntimeClassName( IMemoryBufferReference *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Foundation.IMemoryBufferReference", name );
++}
++
++static HRESULT WINAPI reference_GetTrustLevel( IMemoryBufferReference *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_get_Capacity( IMemoryBufferReference *iface, UINT32 *value )
++{
++    struct buffer_reference *impl = reference_from( iface );
++    *value = impl->closed ? 0 : impl->pixels->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_add_Closed( IMemoryBufferReference *iface,
++                                            ITypedEventHandler_IMemoryBufferReference_IInspectable *handler,
++                                            EventRegistrationToken *token )
++{
++    token->value = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_remove_Closed( IMemoryBufferReference *iface, EventRegistrationToken token )
++{
++    return S_OK;
++}
++
++static const IMemoryBufferReferenceVtbl reference_vtbl =
++{
++    reference_QueryInterface, reference_AddRef, reference_Release, reference_GetIids, reference_GetRuntimeClassName,
++    reference_GetTrustLevel,
++    reference_get_Capacity,
++    reference_add_Closed,
++    reference_remove_Closed,
++};
++
++static struct buffer_reference *reference_from_closable( IClosable *iface )
++{
++    return CONTAINING_RECORD( iface, struct buffer_reference, IClosable_iface );
++}
++
++static HRESULT WINAPI reference_closable_QueryInterface( IClosable *iface, REFIID iid, void **out )
++{
++    return reference_QueryInterface( &reference_from_closable( iface )->IMemoryBufferReference_iface, iid, out );
++}
++
++static ULONG WINAPI reference_closable_AddRef( IClosable *iface )
++{
++    return reference_AddRef( &reference_from_closable( iface )->IMemoryBufferReference_iface );
++}
++
++static ULONG WINAPI reference_closable_Release( IClosable *iface )
++{
++    return reference_Release( &reference_from_closable( iface )->IMemoryBufferReference_iface );
++}
++
++static HRESULT WINAPI reference_closable_GetIids( IClosable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI reference_closable_GetRuntimeClassName( IClosable *iface, HSTRING *name )
++{
++    return reference_GetRuntimeClassName( NULL, name );
++}
++
++static HRESULT WINAPI reference_closable_GetTrustLevel( IClosable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_closable_Close( IClosable *iface )
++{
++    reference_from_closable( iface )->closed = TRUE;
++    return S_OK;
++}
++
++static const IClosableVtbl reference_closable_vtbl =
++{
++    reference_closable_QueryInterface, reference_closable_AddRef, reference_closable_Release,
++    reference_closable_GetIids, reference_closable_GetRuntimeClassName, reference_closable_GetTrustLevel,
++    reference_closable_Close,
++};
++
++static struct buffer_reference *reference_from_byte_access( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct buffer_reference, byte_access_vtbl );
++}
++
++static HRESULT WINAPI byte_access_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return reference_QueryInterface( &reference_from_byte_access( iface )->IMemoryBufferReference_iface, iid, out );
++}
++
++static ULONG WINAPI byte_access_AddRef( void *iface )
++{
++    return reference_AddRef( &reference_from_byte_access( iface )->IMemoryBufferReference_iface );
++}
++
++static ULONG WINAPI byte_access_Release( void *iface )
++{
++    return reference_Release( &reference_from_byte_access( iface )->IMemoryBufferReference_iface );
++}
++
++/* IMemoryBufferByteAccess::GetBuffer: C# and C++/WinRT reach the pixels this way */
++static HRESULT WINAPI byte_access_GetBuffer( void *iface, BYTE **value, UINT32 *capacity )
++{
++    struct buffer_reference *impl = reference_from_byte_access( iface );
++
++    if (!value || !capacity) return E_POINTER;
++    if (impl->closed)
++    {
++        *value = NULL;
++        *capacity = 0;
++        return RO_E_CLOSED;
++    }
++    *value = impl->pixels->data;
++    *capacity = impl->pixels->size;
++    return S_OK;
++}
++
++static const void *const byte_access_vtbl[] =
++{
++    byte_access_QueryInterface, byte_access_AddRef, byte_access_Release, byte_access_GetBuffer,
++};
++
++/* ---- BitmapBuffer ---- */
++
++struct bitmap_buffer
++{
++    IBitmapBuffer IBitmapBuffer_iface;
++    IMemoryBuffer IMemoryBuffer_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    struct pixels *pixels;
++    struct layout layout;
++    BOOL closed;
++};
++
++static struct bitmap_buffer *buffer_from( IBitmapBuffer *iface )
++{
++    return CONTAINING_RECORD( iface, struct bitmap_buffer, IBitmapBuffer_iface );
++}
++
++static HRESULT WINAPI buffer_QueryInterface( IBitmapBuffer *iface, REFIID iid, void **out )
++{
++    struct bitmap_buffer *impl = buffer_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBitmapBuffer ))
++        *out = &impl->IBitmapBuffer_iface;
++    else if (IsEqualGUID( iid, &IID_IMemoryBuffer )) *out = &impl->IMemoryBuffer_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI buffer_AddRef( IBitmapBuffer *iface )
++{
++    return InterlockedIncrement( &buffer_from( iface )->ref );
++}
++
++static ULONG WINAPI buffer_Release( IBitmapBuffer *iface )
++{
++    struct bitmap_buffer *impl = buffer_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        pixels_release( impl->pixels );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI buffer_GetIids( IBitmapBuffer *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI buffer_GetRuntimeClassName( IBitmapBuffer *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Graphics.Imaging.BitmapBuffer", name );
++}
++
++static HRESULT WINAPI buffer_GetTrustLevel( IBitmapBuffer *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI buffer_GetPlaneCount( IBitmapBuffer *iface, INT32 *value )
++{
++    struct bitmap_buffer *impl = buffer_from( iface );
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->layout.planes;
++    return S_OK;
++}
++
++static HRESULT WINAPI buffer_GetPlaneDescription( IBitmapBuffer *iface, INT32 index, BitmapPlaneDescription *value )
++{
++    struct bitmap_buffer *impl = buffer_from( iface );
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (index < 0 || index >= impl->layout.planes) return E_INVALIDARG;
++    *value = impl->layout.plane[index];
++    return S_OK;
++}
++
++static const IBitmapBufferVtbl buffer_vtbl =
++{
++    buffer_QueryInterface, buffer_AddRef, buffer_Release, buffer_GetIids, buffer_GetRuntimeClassName,
++    buffer_GetTrustLevel,
++    buffer_GetPlaneCount,
++    buffer_GetPlaneDescription,
++};
++
++static struct bitmap_buffer *buffer_from_memory( IMemoryBuffer *iface )
++{
++    return CONTAINING_RECORD( iface, struct bitmap_buffer, IMemoryBuffer_iface );
++}
++
++static HRESULT WINAPI buffer_memory_QueryInterface( IMemoryBuffer *iface, REFIID iid, void **out )
++{
++    return buffer_QueryInterface( &buffer_from_memory( iface )->IBitmapBuffer_iface, iid, out );
++}
++
++static ULONG WINAPI buffer_memory_AddRef( IMemoryBuffer *iface )
++{
++    return buffer_AddRef( &buffer_from_memory( iface )->IBitmapBuffer_iface );
++}
++
++static ULONG WINAPI buffer_memory_Release( IMemoryBuffer *iface )
++{
++    return buffer_Release( &buffer_from_memory( iface )->IBitmapBuffer_iface );
++}
++
++static HRESULT WINAPI buffer_memory_GetIids( IMemoryBuffer *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI buffer_memory_GetRuntimeClassName( IMemoryBuffer *iface, HSTRING *name )
++{
++    return buffer_GetRuntimeClassName( NULL, name );
++}
++
++static HRESULT WINAPI buffer_memory_GetTrustLevel( IMemoryBuffer *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI buffer_memory_CreateReference( IMemoryBuffer *iface, IMemoryBufferReference **value )
++{
++    struct bitmap_buffer *impl = buffer_from_memory( iface );
++    struct buffer_reference *reference;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (!(reference = calloc( 1, sizeof(*reference) ))) return E_OUTOFMEMORY;
++    reference->IMemoryBufferReference_iface.lpVtbl = &reference_vtbl;
++    reference->IClosable_iface.lpVtbl = &reference_closable_vtbl;
++    reference->byte_access_vtbl = byte_access_vtbl;
++    reference->ref = 1;
++    InterlockedIncrement( &impl->pixels->ref );
++    reference->pixels = impl->pixels;
++    *value = &reference->IMemoryBufferReference_iface;
++    return S_OK;
++}
++
++static const IMemoryBufferVtbl buffer_memory_vtbl =
++{
++    buffer_memory_QueryInterface, buffer_memory_AddRef, buffer_memory_Release, buffer_memory_GetIids,
++    buffer_memory_GetRuntimeClassName, buffer_memory_GetTrustLevel,
++    buffer_memory_CreateReference,
++};
++
++static struct bitmap_buffer *buffer_from_closable( IClosable *iface )
++{
++    return CONTAINING_RECORD( iface, struct bitmap_buffer, IClosable_iface );
++}
++
++static HRESULT WINAPI buffer_closable_QueryInterface( IClosable *iface, REFIID iid, void **out )
++{
++    return buffer_QueryInterface( &buffer_from_closable( iface )->IBitmapBuffer_iface, iid, out );
++}
++
++static ULONG WINAPI buffer_closable_AddRef( IClosable *iface )
++{
++    return buffer_AddRef( &buffer_from_closable( iface )->IBitmapBuffer_iface );
++}
++
++static ULONG WINAPI buffer_closable_Release( IClosable *iface )
++{
++    return buffer_Release( &buffer_from_closable( iface )->IBitmapBuffer_iface );
++}
++
++static HRESULT WINAPI buffer_closable_GetIids( IClosable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI buffer_closable_GetRuntimeClassName( IClosable *iface, HSTRING *name )
++{
++    return buffer_GetRuntimeClassName( NULL, name );
++}
++
++static HRESULT WINAPI buffer_closable_GetTrustLevel( IClosable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI buffer_closable_Close( IClosable *iface )
++{
++    buffer_from_closable( iface )->closed = TRUE;
++    return S_OK;
++}
++
++static const IClosableVtbl buffer_closable_vtbl =
++{
++    buffer_closable_QueryInterface, buffer_closable_AddRef, buffer_closable_Release, buffer_closable_GetIids,
++    buffer_closable_GetRuntimeClassName, buffer_closable_GetTrustLevel,
++    buffer_closable_Close,
++};
++
++/* ---- SoftwareBitmap ---- */
++
++struct software_bitmap
++{
++    ISoftwareBitmap ISoftwareBitmap_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    INT32 format, alpha;
++    UINT32 width, height;
++    DOUBLE dpi_x, dpi_y;
++    BOOL read_only, closed;
++    struct layout layout;
++    struct pixels *pixels;
++};
++
++static const ISoftwareBitmapVtbl software_bitmap_vtbl;
++static const IClosableVtbl software_bitmap_closable_vtbl;
++
++static struct software_bitmap *bitmap_from( ISoftwareBitmap *iface )
++{
++    return CONTAINING_RECORD( iface, struct software_bitmap, ISoftwareBitmap_iface );
++}
++
++/* our SoftwareBitmap behind an app's pointer, or NULL */
++static struct software_bitmap *unsafe_bitmap( ISoftwareBitmap *iface )
++{
++    if (!iface || iface->lpVtbl != &software_bitmap_vtbl) return NULL;
++    return bitmap_from( iface );
++}
++
++static HRESULT software_bitmap_create( INT32 format, INT32 alpha, UINT32 width, UINT32 height,
++                                       struct pixels *pixels, struct software_bitmap **out )
++{
++    struct software_bitmap *impl;
++
++    *out = NULL;
++    if (!format_supported( format ))
++    {
++        FIXME( "pixel format %d not supported.\n", format );
++        return E_INVALIDARG;
++    }
++    if (!width || !height || width > 0x10000 || height > 0x10000) return E_INVALIDARG;
++    /* the plane offsets are INT32; 12 bytes a pixel covers every format's planes */
++    if ((UINT64)width * height * 12 > INT_MAX) return E_INVALIDARG;
++    if (alpha < ALPHA_PREMULTIPLIED || alpha > ALPHA_IGNORE) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISoftwareBitmap_iface.lpVtbl = &software_bitmap_vtbl;
++    impl->IClosable_iface.lpVtbl = &software_bitmap_closable_vtbl;
++    impl->ref = 1;
++    impl->format = format;
++    impl->alpha = alpha;
++    impl->width = width;
++    impl->height = height;
++    impl->dpi_x = impl->dpi_y = 96.0;
++    get_layout( format, width, height, &impl->layout );
++    if (pixels)
++    {
++        InterlockedIncrement( &pixels->ref );
++        impl->pixels = pixels;
++    }
++    else if (!(impl->pixels = pixels_create( impl->layout.size )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    *out = impl;
++    return S_OK;
++}
++
++/* a new bitmap in format/alpha with the pixels of src (any layout) */
++static HRESULT software_bitmap_convert( struct software_bitmap *src, INT32 format, INT32 alpha,
++                                        struct software_bitmap **out )
++{
++    struct software_bitmap *impl;
++    BYTE *bgra;
++    HRESULT hr;
++
++    if (FAILED(hr = software_bitmap_create( format, alpha, src->width, src->height, NULL, &impl ))) return hr;
++    impl->dpi_x = src->dpi_x;
++    impl->dpi_y = src->dpi_y;
++    if (src->format == format && (src->alpha == alpha || !format_has_alpha( format )))
++        memcpy( impl->pixels->data, src->pixels->data, impl->layout.size );
++    else if (!(bgra = malloc( (SIZE_T)src->width * src->height * 4 )))
++    {
++        ISoftwareBitmap_Release( &impl->ISoftwareBitmap_iface );
++        return E_OUTOFMEMORY;
++    }
++    else
++    {
++        to_bgra( src->format, src->alpha, src->pixels->data, src->width, src->height, bgra );
++        from_bgra( bgra, src->width, src->height, format, alpha, impl->pixels->data );
++        free( bgra );
++    }
++    *out = impl;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_QueryInterface( ISoftwareBitmap *iface, REFIID iid, void **out )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISoftwareBitmap ))
++        *out = &impl->ISoftwareBitmap_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI software_bitmap_AddRef( ISoftwareBitmap *iface )
++{
++    return InterlockedIncrement( &bitmap_from( iface )->ref );
++}
++
++static ULONG WINAPI software_bitmap_Release( ISoftwareBitmap *iface )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        pixels_release( impl->pixels );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI software_bitmap_GetIids( ISoftwareBitmap *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI software_bitmap_GetRuntimeClassName( ISoftwareBitmap *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Graphics.Imaging.SoftwareBitmap", name );
++}
++
++static HRESULT WINAPI software_bitmap_GetTrustLevel( ISoftwareBitmap *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_get_BitmapPixelFormat( ISoftwareBitmap *iface, BitmapPixelFormat *value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->format;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_get_BitmapAlphaMode( ISoftwareBitmap *iface, BitmapAlphaMode *value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->alpha;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_get_PixelWidth( ISoftwareBitmap *iface, INT32 *value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->width;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_get_PixelHeight( ISoftwareBitmap *iface, INT32 *value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->height;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_get_IsReadOnly( ISoftwareBitmap *iface, boolean *value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->read_only;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_put_DpiX( ISoftwareBitmap *iface, DOUBLE value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    if (impl->read_only) return E_ACCESSDENIED;
++    impl->dpi_x = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_get_DpiX( ISoftwareBitmap *iface, DOUBLE *value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->dpi_x;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_put_DpiY( ISoftwareBitmap *iface, DOUBLE value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    if (impl->read_only) return E_ACCESSDENIED;
++    impl->dpi_y = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_get_DpiY( ISoftwareBitmap *iface, DOUBLE *value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->dpi_y;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_LockBuffer( ISoftwareBitmap *iface, BitmapBufferAccessMode mode,
++                                                  IBitmapBuffer **value )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    struct bitmap_buffer *buffer;
++
++    TRACE( "iface %p, mode %d, value %p.\n", iface, mode, value );
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (impl->read_only && mode != BitmapBufferAccessMode_Read) return E_ACCESSDENIED;
++    if (!(buffer = calloc( 1, sizeof(*buffer) ))) return E_OUTOFMEMORY;
++    buffer->IBitmapBuffer_iface.lpVtbl = &buffer_vtbl;
++    buffer->IMemoryBuffer_iface.lpVtbl = &buffer_memory_vtbl;
++    buffer->IClosable_iface.lpVtbl = &buffer_closable_vtbl;
++    buffer->ref = 1;
++    InterlockedIncrement( &impl->pixels->ref );
++    buffer->pixels = impl->pixels;
++    buffer->layout = impl->layout;
++    *value = &buffer->IBitmapBuffer_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_CopyTo( ISoftwareBitmap *iface, ISoftwareBitmap *bitmap )
++{
++    struct software_bitmap *impl = bitmap_from( iface ), *dst;
++
++    TRACE( "iface %p, bitmap %p.\n", iface, bitmap );
++
++    if (!bitmap) return E_POINTER;
++    if (!(dst = unsafe_bitmap( bitmap ))) return E_INVALIDARG;
++    if (impl->closed || dst->closed) return RO_E_CLOSED;
++    if (dst->read_only) return E_ACCESSDENIED;
++    if (dst->format != impl->format || dst->width != impl->width || dst->height != impl->height)
++        return E_INVALIDARG;
++    if (dst->pixels != impl->pixels) memcpy( dst->pixels->data, impl->pixels->data, impl->layout.size );
++    return S_OK;
++}
++
++static HRESULT buffer_bytes( __x_ABI_CWindows_CStorage_CStreams_CIBuffer *buffer, BYTE **bytes, UINT32 *length, UINT32 *capacity )
++{
++    IBufferByteAccess *access;
++    HRESULT hr;
++
++    if (FAILED(hr = __x_ABI_CWindows_CStorage_CStreams_CIBuffer_get_Length( buffer, length ))) return hr;
++    if (FAILED(hr = __x_ABI_CWindows_CStorage_CStreams_CIBuffer_get_Capacity( buffer, capacity ))) return hr;
++    if (FAILED(hr = __x_ABI_CWindows_CStorage_CStreams_CIBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access ))) return hr;
++    hr = IBufferByteAccess_Buffer( access, bytes );
++    IBufferByteAccess_Release( access );
++    return hr;
++}
++
++static HRESULT WINAPI software_bitmap_CopyFromBuffer( ISoftwareBitmap *iface, __x_ABI_CWindows_CStorage_CStreams_CIBuffer *buffer )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    UINT32 length, capacity;
++    BYTE *bytes;
++    HRESULT hr;
++
++    TRACE( "iface %p, buffer %p.\n", iface, buffer );
++
++    if (!buffer) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (impl->read_only) return E_ACCESSDENIED;
++    if (FAILED(hr = buffer_bytes( buffer, &bytes, &length, &capacity ))) return hr;
++    if (length < impl->layout.size) return E_INVALIDARG;
++    memcpy( impl->pixels->data, bytes, impl->layout.size );
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_CopyToBuffer( ISoftwareBitmap *iface, __x_ABI_CWindows_CStorage_CStreams_CIBuffer *buffer )
++{
++    struct software_bitmap *impl = bitmap_from( iface );
++    UINT32 length, capacity;
++    BYTE *bytes;
++    HRESULT hr;
++
++    TRACE( "iface %p, buffer %p.\n", iface, buffer );
++
++    if (!buffer) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (FAILED(hr = buffer_bytes( buffer, &bytes, &length, &capacity ))) return hr;
++    if (capacity < impl->layout.size) return E_INVALIDARG;
++    memcpy( bytes, impl->pixels->data, impl->layout.size );
++    return __x_ABI_CWindows_CStorage_CStreams_CIBuffer_put_Length( buffer, impl->layout.size );
++}
++
++static HRESULT WINAPI software_bitmap_GetReadOnlyView( ISoftwareBitmap *iface, ISoftwareBitmap **value )
++{
++    struct software_bitmap *impl = bitmap_from( iface ), *view;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (FAILED(hr = software_bitmap_create( impl->format, impl->alpha, impl->width, impl->height, impl->pixels,
++                                            &view )))
++        return hr;
++    view->dpi_x = impl->dpi_x;
++    view->dpi_y = impl->dpi_y;
++    view->read_only = TRUE;
++    *value = &view->ISoftwareBitmap_iface;
++    return S_OK;
++}
++
++static const ISoftwareBitmapVtbl software_bitmap_vtbl =
++{
++    software_bitmap_QueryInterface, software_bitmap_AddRef, software_bitmap_Release, software_bitmap_GetIids,
++    software_bitmap_GetRuntimeClassName, software_bitmap_GetTrustLevel,
++    software_bitmap_get_BitmapPixelFormat,
++    software_bitmap_get_BitmapAlphaMode,
++    software_bitmap_get_PixelWidth,
++    software_bitmap_get_PixelHeight,
++    software_bitmap_get_IsReadOnly,
++    software_bitmap_put_DpiX,
++    software_bitmap_get_DpiX,
++    software_bitmap_put_DpiY,
++    software_bitmap_get_DpiY,
++    software_bitmap_LockBuffer,
++    software_bitmap_CopyTo,
++    software_bitmap_CopyFromBuffer,
++    software_bitmap_CopyToBuffer,
++    software_bitmap_GetReadOnlyView,
++};
++
++static struct software_bitmap *bitmap_from_closable( IClosable *iface )
++{
++    return CONTAINING_RECORD( iface, struct software_bitmap, IClosable_iface );
++}
++
++static HRESULT WINAPI software_bitmap_closable_QueryInterface( IClosable *iface, REFIID iid, void **out )
++{
++    return software_bitmap_QueryInterface( &bitmap_from_closable( iface )->ISoftwareBitmap_iface, iid, out );
++}
++
++static ULONG WINAPI software_bitmap_closable_AddRef( IClosable *iface )
++{
++    return software_bitmap_AddRef( &bitmap_from_closable( iface )->ISoftwareBitmap_iface );
++}
++
++static ULONG WINAPI software_bitmap_closable_Release( IClosable *iface )
++{
++    return software_bitmap_Release( &bitmap_from_closable( iface )->ISoftwareBitmap_iface );
++}
++
++static HRESULT WINAPI software_bitmap_closable_GetIids( IClosable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI software_bitmap_closable_GetRuntimeClassName( IClosable *iface, HSTRING *name )
++{
++    return software_bitmap_GetRuntimeClassName( NULL, name );
++}
++
++static HRESULT WINAPI software_bitmap_closable_GetTrustLevel( IClosable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI software_bitmap_closable_Close( IClosable *iface )
++{
++    bitmap_from_closable( iface )->closed = TRUE;
++    return S_OK;
++}
++
++static const IClosableVtbl software_bitmap_closable_vtbl =
++{
++    software_bitmap_closable_QueryInterface, software_bitmap_closable_AddRef, software_bitmap_closable_Release,
++    software_bitmap_closable_GetIids, software_bitmap_closable_GetRuntimeClassName,
++    software_bitmap_closable_GetTrustLevel,
++    software_bitmap_closable_Close,
++};
++
++/* ---- SoftwareBitmap's factory and statics ---- */
++
++struct software_bitmap_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    ISoftwareBitmapFactory ISoftwareBitmapFactory_iface;
++    ISoftwareBitmapStatics ISoftwareBitmapStatics_iface;
++};
++
++static struct software_bitmap_statics software_bitmap_statics;
++
++static HRESULT WINAPI sb_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &software_bitmap_statics.IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_ISoftwareBitmapFactory ))
++        *out = &software_bitmap_statics.ISoftwareBitmapFactory_iface;
++    else if (IsEqualGUID( iid, &IID_ISoftwareBitmapStatics ))
++        *out = &software_bitmap_statics.ISoftwareBitmapStatics_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI sb_factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI sb_factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI sb_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI sb_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Graphics.Imaging.SoftwareBitmap", name );
++}
++
++static HRESULT WINAPI sb_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI sb_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl sb_factory_vtbl =
++{
++    sb_factory_QueryInterface, sb_factory_AddRef, sb_factory_Release, sb_factory_GetIids,
++    sb_factory_GetRuntimeClassName, sb_factory_GetTrustLevel,
++    sb_factory_ActivateInstance,
++};
++
++#define SB_FORWARD( type, field ) \
++    static HRESULT WINAPI field##_QueryInterface( type *iface, REFIID iid, void **out ) \
++    { return sb_factory_QueryInterface( &software_bitmap_statics.IActivationFactory_iface, iid, out ); } \
++    static ULONG WINAPI field##_AddRef( type *iface ) { return 2; } \
++    static ULONG WINAPI field##_Release( type *iface ) { return 1; } \
++    static HRESULT WINAPI field##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; } \
++    static HRESULT WINAPI field##_GetRuntimeClassName( type *iface, HSTRING *name ) \
++    { return sb_factory_GetRuntimeClassName( NULL, name ); } \
++    static HRESULT WINAPI field##_GetTrustLevel( type *iface, TrustLevel *level ) \
++    { *level = BaseTrust; return S_OK; }
++
++SB_FORWARD( ISoftwareBitmapFactory, sb_create )
++
++static HRESULT WINAPI sb_create_CreateWithAlpha( ISoftwareBitmapFactory *iface, BitmapPixelFormat format, INT32 width,
++                                                 INT32 height, BitmapAlphaMode alpha, ISoftwareBitmap **value )
++{
++    struct software_bitmap *impl;
++    HRESULT hr;
++
++    TRACE( "format %d, size %dx%d, alpha %d.\n", format, width, height, alpha );
++
++    if (!value) return E_POINTER;
++    if (width <= 0 || height <= 0) return E_INVALIDARG;
++    if (FAILED(hr = software_bitmap_create( format, alpha, width, height, NULL, &impl ))) return hr;
++    *value = &impl->ISoftwareBitmap_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI sb_create_Create( ISoftwareBitmapFactory *iface, BitmapPixelFormat format, INT32 width,
++                                        INT32 height, ISoftwareBitmap **value )
++{
++    return sb_create_CreateWithAlpha( iface, format, width, height, BitmapAlphaMode_Premultiplied, value );
++}
++
++static const ISoftwareBitmapFactoryVtbl sb_create_vtbl =
++{
++    sb_create_QueryInterface, sb_create_AddRef, sb_create_Release, sb_create_GetIids,
++    sb_create_GetRuntimeClassName, sb_create_GetTrustLevel,
++    sb_create_Create,
++    sb_create_CreateWithAlpha,
++};
++
++SB_FORWARD( ISoftwareBitmapStatics, sb_statics )
++
++static HRESULT WINAPI sb_statics_Copy( ISoftwareBitmapStatics *iface, ISoftwareBitmap *source, ISoftwareBitmap **value )
++{
++    struct software_bitmap *src = unsafe_bitmap( source ), *impl;
++    HRESULT hr;
++
++    TRACE( "source %p.\n", source );
++
++    if (!value) return E_POINTER;
++    if (!src) return E_INVALIDARG;
++    if (src->closed) return RO_E_CLOSED;
++    if (FAILED(hr = software_bitmap_convert( src, src->format, src->alpha, &impl ))) return hr;
++    *value = &impl->ISoftwareBitmap_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI sb_statics_ConvertWithAlpha( ISoftwareBitmapStatics *iface, ISoftwareBitmap *source,
++                                                   BitmapPixelFormat format, BitmapAlphaMode alpha,
++                                                   ISoftwareBitmap **value )
++{
++    struct software_bitmap *src = unsafe_bitmap( source ), *impl;
++    HRESULT hr;
++
++    TRACE( "source %p, format %d, alpha %d.\n", source, format, alpha );
++
++    if (!value) return E_POINTER;
++    if (!src) return E_INVALIDARG;
++    if (src->closed) return RO_E_CLOSED;
++    if (FAILED(hr = software_bitmap_convert( src, format, alpha, &impl ))) return hr;
++    *value = &impl->ISoftwareBitmap_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI sb_statics_Convert( ISoftwareBitmapStatics *iface, ISoftwareBitmap *source,
++                                          BitmapPixelFormat format, ISoftwareBitmap **value )
++{
++    struct software_bitmap *src = unsafe_bitmap( source );
++    return sb_statics_ConvertWithAlpha( iface, source, format, src ? src->alpha : 0, value );
++}
++
++static HRESULT WINAPI sb_statics_CreateCopyWithAlphaFromBuffer( ISoftwareBitmapStatics *iface, __x_ABI_CWindows_CStorage_CStreams_CIBuffer *source,
++                                                                BitmapPixelFormat format, INT32 width, INT32 height,
++                                                                BitmapAlphaMode alpha, ISoftwareBitmap **value )
++{
++    struct software_bitmap *impl;
++    HRESULT hr;
++
++    TRACE( "source %p, format %d, size %dx%d, alpha %d.\n", source, format, width, height, alpha );
++
++    if (!value) return E_POINTER;
++    if (!source) return E_INVALIDARG;
++    if (width <= 0 || height <= 0) return E_INVALIDARG;
++    if (FAILED(hr = software_bitmap_create( format, alpha, width, height, NULL, &impl ))) return hr;
++    if (FAILED(hr = software_bitmap_CopyFromBuffer( &impl->ISoftwareBitmap_iface, source )))
++    {
++        ISoftwareBitmap_Release( &impl->ISoftwareBitmap_iface );
++        return hr;
++    }
++    *value = &impl->ISoftwareBitmap_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI sb_statics_CreateCopyFromBuffer( ISoftwareBitmapStatics *iface, __x_ABI_CWindows_CStorage_CStreams_CIBuffer *source,
++                                                       BitmapPixelFormat format, INT32 width, INT32 height,
++                                                       ISoftwareBitmap **value )
++{
++    return sb_statics_CreateCopyWithAlphaFromBuffer( iface, source, format, width, height,
++                                                     BitmapAlphaMode_Premultiplied, value );
++}
++
++static HRESULT WINAPI sb_statics_CreateCopyWithAlphaFromSurfaceAsync( ISoftwareBitmapStatics *iface,
++                                                                      IDirect3DSurface *surface,
++                                                                      BitmapAlphaMode alpha,
++                                                                      IAsyncOperation_SoftwareBitmap **value )
++{
++    FIXME( "surface %p, alpha %d, value %p stub!\n", surface, alpha, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI sb_statics_CreateCopyFromSurfaceAsync( ISoftwareBitmapStatics *iface, IDirect3DSurface *surface,
++                                                             IAsyncOperation_SoftwareBitmap **value )
++{
++    return sb_statics_CreateCopyWithAlphaFromSurfaceAsync( iface, surface, BitmapAlphaMode_Premultiplied, value );
++}
++
++static const ISoftwareBitmapStaticsVtbl sb_statics_vtbl =
++{
++    sb_statics_QueryInterface, sb_statics_AddRef, sb_statics_Release, sb_statics_GetIids,
++    sb_statics_GetRuntimeClassName, sb_statics_GetTrustLevel,
++    sb_statics_Copy,
++    sb_statics_Convert,
++    sb_statics_ConvertWithAlpha,
++    sb_statics_CreateCopyFromBuffer,
++    sb_statics_CreateCopyWithAlphaFromBuffer,
++    sb_statics_CreateCopyFromSurfaceAsync,
++    sb_statics_CreateCopyWithAlphaFromSurfaceAsync,
++};
++
++static struct software_bitmap_statics software_bitmap_statics =
++{
++    {&sb_factory_vtbl},
++    {&sb_create_vtbl},
++    {&sb_statics_vtbl},
++};
++
++IActivationFactory *software_bitmap_factory = &software_bitmap_statics.IActivationFactory_iface;

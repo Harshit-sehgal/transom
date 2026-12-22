@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 23:20:14 +0530
+Subject: [PATCH] kernelbase: AppContainer profile registration, tokens and
+ start options; advapi32: labels need WRITE_OWNER
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/advapi32/security.c b/dlls/advapi32/security.c
+index b6f91af85b29c1820a6b00f7983c0ebb31eb6636..390f680150a3647f6be1da95e83bdcc0e0ed2250 100644
+--- a/dlls/advapi32/security.c
++++ b/dlls/advapi32/security.c
+@@ -2424,7 +2424,7 @@ DWORD WINAPI SetNamedSecurityInfoW(LPWSTR pObjectName,
+ 
+     if (!pObjectName) return ERROR_INVALID_PARAMETER;
+ 
+-    if (SecurityInfo & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION))
++    if (SecurityInfo & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|LABEL_SECURITY_INFORMATION))
+         access |= WRITE_OWNER;
+     if (SecurityInfo & DACL_SECURITY_INFORMATION)
+         access |= WRITE_DAC;
+@@ -2786,7 +2786,7 @@ DWORD WINAPI GetNamedSecurityInfoW( const WCHAR *name, SE_OBJECT_TYPE type,
+     ||  ((info & SACL_SECURITY_INFORMATION)  && !sacl)  ))
+         return ERROR_INVALID_PARAMETER;
+ 
+-    if (info & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION))
++    if (info & (OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION|LABEL_SECURITY_INFORMATION))
+         access |= READ_CONTROL;
+     if (info & SACL_SECURITY_INFORMATION)
+         access |= ACCESS_SYSTEM_SECURITY;
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index 797ff72c710f4d48c1a85c97f0a650ad1181f99e..88574ad8412a53792402e7f8017fecd4468d04be 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -37,11 +37,11 @@
+ @ stdcall AllocateUserPhysicalPages(long ptr ptr)
+ @ stdcall AllocateUserPhysicalPagesNuma(long ptr ptr long)
+ # @ stub AppContainerDeriveSidFromMoniker
+-# @ stub AppContainerFreeMemory
++@ stdcall AppContainerFreeMemory(ptr)
+ # @ stub AppContainerLookupDisplayNameMrtReference
+-# @ stub AppContainerLookupMoniker
+-# @ stub AppContainerRegisterSid
+-# @ stub AppContainerUnregisterSid
++@ stdcall AppContainerLookupMoniker(ptr ptr)
++@ stdcall AppContainerRegisterSid(ptr wstr wstr)
++@ stdcall AppContainerUnregisterSid(ptr)
+ # @ stub AppPolicyGetClrCompat
+ # @ stub AppPolicyGetCreateFileAccess
+ # @ stub AppPolicyGetLifecycleManagement
+@@ -177,7 +177,7 @@
+ @ stdcall CopySid(long ptr ptr)
+ # @ stub CouldMultiUserAppsBehaviorBePossibleForPackage
+ @ stdcall CreateActCtxW(ptr)
+-# @ stub CreateAppContainerToken
++@ stdcall CreateAppContainerToken(ptr ptr ptr)
+ @ stdcall CreateBoundaryDescriptorW(wstr long)
+ @ stdcall CreateConsoleScreenBuffer(long long ptr long ptr)
+ @ stdcall CreateDirectoryA(str ptr)
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 1f3cc6c618821fa517c2d5bc212bbb83fe8cebaa..b9b6937324fb0d323790e1d997a9a994944be460 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -351,6 +351,9 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
+             attr->Attributes[pos].ReturnLength = NULL;
+             pos++;
+             break;
++        case PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES:
++            FIXME( "starting the process without the AppContainer restrictions\n" );
++            break;
+         default:
+             FIXME("Unsupported attribute %#Ix.\n", attrs->attrs[i].attr);
+             break;
+@@ -1855,8 +1858,12 @@ static inline DWORD validate_proc_thread_attribute( DWORD_PTR attr, SIZE_T size
+         if (size != sizeof(GROUP_AFFINITY)) return ERROR_BAD_LENGTH;
+         break;
+     case PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY:
++    case PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY:
+         if (size != sizeof(DWORD)) return ERROR_BAD_LENGTH;
+         break;
++    case PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES:
++        if (size != sizeof(SECURITY_CAPABILITIES)) return ERROR_BAD_LENGTH;
++        break;
+     default:
+         FIXME( "Unhandled attribute %Iu\n", attr & PROC_THREAD_ATTRIBUTE_NUMBER );
+         return ERROR_NOT_SUPPORTED;
+diff --git a/dlls/kernelbase/security.c b/dlls/kernelbase/security.c
+index edafede1b33cfc45cf1c68ffd78b250efbe4f3af..e49f85d91b9f5f8e577294a3a5dd893e3377f9f6 100644
+--- a/dlls/kernelbase/security.c
++++ b/dlls/kernelbase/security.c
+@@ -26,6 +26,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winerror.h"
++#include "winreg.h"
+ #include "winternl.h"
+ #include "winioctl.h"
+ #include "ddk/ntddk.h"
+@@ -987,7 +988,7 @@ BOOL WINAPI GetFileSecurityW( LPCWSTR name, SECURITY_INFORMATION info,
+ 
+     TRACE( "(%s,%ld,%p,%ld,%p)\n", debugstr_w(name), info, descr, len, ret_len );
+ 
+-    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION))
++    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION))
+         access |= READ_CONTROL;
+     if (info & SACL_SECURITY_INFORMATION)
+         access |= ACCESS_SYSTEM_SECURITY;
+@@ -1165,7 +1166,7 @@ BOOL WINAPI SetFileSecurityW( LPCWSTR name, SECURITY_INFORMATION info, PSECURITY
+ 
+     TRACE( "(%s, 0x%lx, %p)\n", debugstr_w(name), info, descr );
+ 
+-    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION)) access |= WRITE_OWNER;
++    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) access |= WRITE_OWNER;
+     if (info & SACL_SECURITY_INFORMATION) access |= ACCESS_SYSTEM_SECURITY;
+     if (info & DACL_SECURITY_INFORMATION) access |= WRITE_DAC;
+ 
+@@ -1574,3 +1575,121 @@ done:
+     }
+     return set_ntstatus( status );
+ }
++
++static LSTATUS open_app_container_key( PSID sid, BOOL create, HKEY *key, DWORD *disp )
++{
++    WCHAR path[MAX_PATH];
++    UNICODE_STRING str;
++
++    if (RtlConvertSidToUnicodeString( &str, sid, TRUE )) return ERROR_INVALID_SID;
++    swprintf( path, ARRAY_SIZE(path), L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion"
++              L"\\AppContainer\\Mappings\\%s", str.Buffer );
++    RtlFreeUnicodeString( &str );
++    if (!create) return RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_READ | DELETE, key );
++    return RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, key, disp );
++}
++
++/******************************************************************************
++ * AppContainerRegisterSid    (kernelbase.@)
++ */
++HRESULT WINAPI AppContainerRegisterSid( PSID sid, const WCHAR *moniker, const WCHAR *display_name )
++{
++    LSTATUS err;
++    DWORD disp;
++    HKEY key;
++
++    TRACE( "%s %s %s\n", debugstr_sid(sid), debugstr_w(moniker), debugstr_w(display_name) );
++
++    if (!sid || !moniker || !display_name) return E_INVALIDARG;
++    if ((err = open_app_container_key( sid, TRUE, &key, &disp ))) return HRESULT_FROM_WIN32( err );
++    if (disp == REG_OPENED_EXISTING_KEY)
++    {
++        RegCloseKey( key );
++        return HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS );
++    }
++    if (!(err = RegSetValueExW( key, L"Moniker", 0, REG_SZ, (const BYTE *)moniker, (wcslen(moniker) + 1) * sizeof(WCHAR) )))
++        err = RegSetValueExW( key, L"DisplayName", 0, REG_SZ, (const BYTE *)display_name,
++                              (wcslen(display_name) + 1) * sizeof(WCHAR) );
++    if (err) RegDeleteKeyExW( key, L"", 0, 0 );
++    RegCloseKey( key );
++    return HRESULT_FROM_WIN32( err );
++}
++
++/******************************************************************************
++ * AppContainerUnregisterSid    (kernelbase.@)
++ */
++HRESULT WINAPI AppContainerUnregisterSid( PSID sid )
++{
++    LSTATUS err;
++    HKEY key;
++
++    TRACE( "%s\n", debugstr_sid(sid) );
++
++    if (!sid) return E_INVALIDARG;
++    if ((err = open_app_container_key( sid, FALSE, &key, NULL ))) return HRESULT_FROM_WIN32( err );
++    err = RegDeleteKeyExW( key, L"", 0, 0 );
++    RegCloseKey( key );
++    return HRESULT_FROM_WIN32( err );
++}
++
++/******************************************************************************
++ * AppContainerLookupMoniker    (kernelbase.@)
++ */
++HRESULT WINAPI AppContainerLookupMoniker( PSID sid, WCHAR **moniker )
++{
++    LSTATUS err;
++    DWORD size;
++    HKEY key;
++
++    TRACE( "%s %p\n", debugstr_sid(sid), moniker );
++
++    if (!sid || !moniker) return E_INVALIDARG;
++    *moniker = NULL;
++    if ((err = open_app_container_key( sid, FALSE, &key, NULL ))) return HRESULT_FROM_WIN32( err );
++    if (!(err = RegGetValueW( key, NULL, L"Moniker", RRF_RT_REG_SZ, NULL, NULL, &size )))
++    {
++        if (!(*moniker = HeapAlloc( GetProcessHeap(), 0, size ))) err = ERROR_OUTOFMEMORY;
++        else if ((err = RegGetValueW( key, NULL, L"Moniker", RRF_RT_REG_SZ, NULL, *moniker, &size )))
++        {
++            HeapFree( GetProcessHeap(), 0, *moniker );
++            *moniker = NULL;
++        }
++    }
++    RegCloseKey( key );
++    return HRESULT_FROM_WIN32( err );
++}
++
++/******************************************************************************
++ * AppContainerFreeMemory    (kernelbase.@)
++ */
++void WINAPI AppContainerFreeMemory( void *ptr )
++{
++    HeapFree( GetProcessHeap(), 0, ptr );
++}
++
++/******************************************************************************
++ * CreateAppContainerToken    (kernelbase.@)
++ *
++ * wineserver has no AppContainer access checks, so this is a plain copy of the token.
++ */
++BOOL WINAPI CreateAppContainerToken( HANDLE token, SECURITY_CAPABILITIES *capabilities, HANDLE *ret )
++{
++    HANDLE process_token = NULL;
++    BOOL res;
++
++    FIXME( "%p %p %p: the token carries no AppContainer restrictions\n", token, capabilities, ret );
++
++    if (!capabilities || !ret)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!token)
++    {
++        if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE, &process_token )) return FALSE;
++        token = process_token;
++    }
++    res = DuplicateTokenEx( token, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, ret );
++    if (process_token) CloseHandle( process_token );
++    return res;
++}
+diff --git a/include/winnt.h b/include/winnt.h
+index d24dfc7bd81ed5a6fcaeddf274bbfd6ccd812fb8..f12aed2f37d28591b599a8cacfcba00f023297d8 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -4819,6 +4819,13 @@ typedef struct _SID_AND_ATTRIBUTES {
+   DWORD Attributes;
+ } SID_AND_ATTRIBUTES, *PSID_AND_ATTRIBUTES;
+ 
++typedef struct _SECURITY_CAPABILITIES {
++  PSID AppContainerSid;
++  PSID_AND_ATTRIBUTES Capabilities;
++  DWORD CapabilityCount;
++  DWORD Reserved;
++} SECURITY_CAPABILITIES, *PSECURITY_CAPABILITIES, *LPSECURITY_CAPABILITIES;
++
+ typedef SID_AND_ATTRIBUTES SID_AND_ATTRIBUTES_ARRAY[ANYSIZE_ARRAY];
+ typedef SID_AND_ATTRIBUTES_ARRAY *PSID_AND_ATTRIBUTES_ARRAY;
+ 

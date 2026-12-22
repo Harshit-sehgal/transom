@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 12:46:34 +0530
+Subject: [PATCH] d2d1: Implement DrawColorBitmapGlyphRun() for PNG glyphs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/d2d1/Makefile.in b/dlls/d2d1/Makefile.in
+index af78a9fcb93e627cba974df59ab9981813ef4035..fd11744caa22701e72985481dc7f209a71bf8271 100644
+--- a/dlls/d2d1/Makefile.in
++++ b/dlls/d2d1/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = d2d1.dll
+ IMPORTLIB = d2d1
+ IMPORTS   = d3d10_1 dxguid uuid gdi32 user32 advapi32 d3dcompiler
+-DELAYIMPORTS = dwrite xmllite ole32
++DELAYIMPORTS = dwrite xmllite ole32 windowscodecs
+ 
+ VER_FILEDESCRIPTION_STR = "Wine Direct2D"
+ VER_PRODUCTVERSION      = 6,2,9200,16765
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index cd733093d120e0af230bdc1cae2767996ea816e5..0a20473ba69fc8e74a261ff1c61cfe3a24ed472d 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -34,7 +34,7 @@
+ #ifdef D2D1_INIT_GUID
+ #include "initguid.h"
+ #endif
+-#include "dwrite_2.h"
++#include "dwrite_3.h"
+ #include "wine/list.h"
+ #include "private_iface.h"
+ 
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index e84470764aa166ba7e8285a33b90e51c3f015155..9a09d9935898f69ea55685f23987a499cd273730 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -19,6 +19,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "d2d1_private.h"
++#include "wincodec.h"
++
++HRESULT WINAPI WICCreateImagingFactory_Proxy(UINT sdk_version, IWICImagingFactory **factory);
+ 
+ 
+ struct d2d_device_context;
+@@ -5149,12 +5152,152 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext4_DrawTextLay
+             svg_glyph_style, color_palette_index, options);
+ }
+ 
++/* Decodes the picture of a glyph. A picture much larger than it is drawn is halved first, linear sampling alone
++ * would skip pixels. */
++static HRESULT d2d_device_context_create_png_bitmap(struct d2d_device_context *context, IWICImagingFactory *factory,
++        const DWRITE_GLYPH_IMAGE_DATA *image, float scale, ID2D1Bitmap **bitmap)
++{
++    D2D1_BITMAP_PROPERTIES desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
++    IWICFormatConverter *converter = NULL;
++    IWICBitmapFrameDecode *frame = NULL;
++    IWICBitmapDecoder *decoder = NULL;
++    unsigned int x, y, i, stride;
++    IWICStream *stream = NULL;
++    BYTE *bits = NULL;
++    D2D1_SIZE_U size;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = IWICImagingFactory_CreateStream(factory, &stream)))
++        hr = IWICStream_InitializeFromMemory(stream, (BYTE *)image->imageData, image->imageDataSize);
++    if (SUCCEEDED(hr))
++        hr = IWICImagingFactory_CreateDecoderFromStream(factory, (IStream *)stream, NULL,
++                WICDecodeMetadataCacheOnDemand, &decoder);
++    if (SUCCEEDED(hr))
++        hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
++    if (SUCCEEDED(hr))
++        hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
++    if (SUCCEEDED(hr))
++        hr = IWICFormatConverter_Initialize(converter, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPBGRA,
++                WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
++    if (SUCCEEDED(hr))
++        hr = IWICFormatConverter_GetSize(converter, &size.width, &size.height);
++    if (SUCCEEDED(hr) && !(bits = calloc(size.height, (size_t)size.width * 4)))
++        hr = E_OUTOFMEMORY;
++    if (SUCCEEDED(hr))
++        hr = IWICFormatConverter_CopyPixels(converter, NULL, size.width * 4, size.width * size.height * 4, bits);
++    if (SUCCEEDED(hr))
++    {
++        for (; scale <= 0.5f && !(size.width & 1) && !(size.height & 1); scale *= 2.0f)
++        {
++            BYTE *dst = bits;
++
++            stride = size.width * 4;
++            for (y = 0; y < size.height; y += 2)
++            {
++                for (x = 0; x < size.width; x += 2)
++                {
++                    const BYTE *src = bits + y * stride + x * 4;
++
++                    for (i = 0; i < 4; ++i, ++src)
++                        *dst++ = (src[0] + src[4] + src[stride] + src[stride + 4] + 2) / 4;
++                }
++            }
++            size.width /= 2;
++            size.height /= 2;
++        }
++        hr = d2d_device_context_CreateBitmap(&context->ID2D1DeviceContext6_iface, size, bits, size.width * 4, &desc, bitmap);
++    }
++    if (FAILED(hr))
++        WARN("Failed to decode a glyph image, hr %#lx.\n", hr);
++
++    free(bits);
++    if (converter) IWICFormatConverter_Release(converter);
++    if (frame) IWICBitmapFrameDecode_Release(frame);
++    if (decoder) IWICBitmapDecoder_Release(decoder);
++    if (stream) IWICStream_Release(stream);
++    return hr;
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_DrawColorBitmapGlyphRun(ID2D1DeviceContext6 *iface,
+         DWRITE_GLYPH_IMAGE_FORMATS glyph_image_format, D2D1_POINT_2F baseline_origin, const DWRITE_GLYPH_RUN *glyph_run,
+         DWRITE_MEASURING_MODE measuring_mode, D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION bitmap_snap_option)
+ {
+-    FIXME("iface %p, glyph_image_format %#x, baseline_origin %s, glyph_run %p, measuring_mode %u, bitmap_snap_option %#x stub!\n",
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    const D2D1_MATRIX_3X2_F *m = &context->drawing_state.transform;
++    float x = baseline_origin.x, advance, scale, pixel_scale;
++    IWICImagingFactory *wic_factory;
++    DWRITE_GLYPH_IMAGE_DATA image;
++    DWRITE_FONT_METRICS metrics;
++    IDWriteFontFace4 *fontface;
++    ID2D1Bitmap *bitmap;
++    void *image_context;
++    D2D1_RECT_F rect;
++    unsigned int i;
++
++    TRACE("iface %p, glyph_image_format %#x, baseline_origin %s, glyph_run %p, measuring_mode %u, bitmap_snap_option %#x.\n",
+             iface, glyph_image_format, debug_d2d_point_2f(&baseline_origin), glyph_run, measuring_mode, bitmap_snap_option);
++
++    if (glyph_image_format != DWRITE_GLYPH_IMAGE_FORMATS_PNG || glyph_run->isSideways)
++    {
++        FIXME("Unsupported glyph image format %#x, sideways %d.\n", glyph_image_format, glyph_run->isSideways);
++        return;
++    }
++
++    if (FAILED(IDWriteFontFace_QueryInterface(glyph_run->fontFace, &IID_IDWriteFontFace4, (void **)&fontface)))
++        return;
++    /* This one works without COM, CoCreateInstance() does not. */
++    if (FAILED(WICCreateImagingFactory_Proxy(WINCODEC_SDK_VERSION, &wic_factory)))
++    {
++        IDWriteFontFace4_Release(fontface);
++        return;
++    }
++
++    IDWriteFontFace_GetMetrics(glyph_run->fontFace, &metrics);
++    pixel_scale = sqrtf(fabsf(m->_11 * m->_22 - m->_12 * m->_21)) * context->desc.dpiY / 96.0f;
++
++    for (i = 0; i < glyph_run->glyphCount; ++i)
++    {
++        UINT16 glyph = glyph_run->glyphIndices[i];
++
++        if (glyph_run->glyphAdvances)
++            advance = glyph_run->glyphAdvances[i];
++        else
++        {
++            DWRITE_GLYPH_METRICS glyph_metrics = {0};
++
++            IDWriteFontFace4_GetDesignGlyphMetrics(fontface, &glyph, 1, &glyph_metrics, FALSE);
++            advance = glyph_metrics.advanceWidth * glyph_run->fontEmSize / metrics.designUnitsPerEm;
++        }
++        if (glyph_run->bidiLevel & 1) x -= advance;
++
++        if (SUCCEEDED(IDWriteFontFace4_GetGlyphImageData(fontface, glyph, max(1, glyph_run->fontEmSize * pixel_scale),
++                DWRITE_GLYPH_IMAGE_FORMATS_PNG, &image, &image_context)))
++        {
++            scale = glyph_run->fontEmSize / max(image.pixelsPerEm, 1);
++            /* ponytail: decoded for every draw, keep the bitmaps if text with many emoji turns out slow. */
++            if (SUCCEEDED(d2d_device_context_create_png_bitmap(context, wic_factory, &image, scale * pixel_scale, &bitmap)))
++            {
++                rect.left = x - image.horizontalLeftOrigin.x * scale;
++                rect.top = baseline_origin.y - image.horizontalLeftOrigin.y * scale;
++                if (glyph_run->glyphOffsets)
++                {
++                    rect.left += glyph_run->bidiLevel & 1 ? -glyph_run->glyphOffsets[i].advanceOffset
++                            : glyph_run->glyphOffsets[i].advanceOffset;
++                    rect.top -= glyph_run->glyphOffsets[i].ascenderOffset;
++                }
++                rect.right = rect.left + image.pixelSize.width * scale;
++                rect.bottom = rect.top + image.pixelSize.height * scale;
++                d2d_device_context_DrawBitmap(iface, bitmap, &rect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL);
++                ID2D1Bitmap_Release(bitmap);
++            }
++            IDWriteFontFace4_ReleaseGlyphImageData(fontface, image_context);
++        }
++
++        if (!(glyph_run->bidiLevel & 1)) x += advance;
++    }
++
++    IWICImagingFactory_Release(wic_factory);
++    IDWriteFontFace4_Release(fontface);
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_DrawSvgGlyphRun(ID2D1DeviceContext6 *iface,
+@@ -5471,11 +5614,11 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawGlyphRun(IDWriteTextRende
+ 
+     if (color_font)
+     {
+-        IDWriteColorGlyphRunEnumerator *layers;
+-        IDWriteFactory2 *dwrite_factory;
++        IDWriteColorGlyphRunEnumerator1 *layers;
++        IDWriteFactory4 *dwrite_factory;
+         HRESULT hr;
+ 
+-        if (FAILED(hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory2,
++        if (FAILED(hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory4,
+                 (IUnknown **)&dwrite_factory)))
+         {
+             ERR("Failed to create dwrite factory, hr %#lx.\n", hr);
+@@ -5483,9 +5626,10 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawGlyphRun(IDWriteTextRende
+             return hr;
+         }
+ 
+-        hr = IDWriteFactory2_TranslateColorGlyphRun(dwrite_factory, baseline_origin_x, baseline_origin_y,
+-                glyph_run, glyph_run_desc, measuring_mode, (DWRITE_MATRIX *)&render_target->drawing_state.transform, 0, &layers);
+-        IDWriteFactory2_Release(dwrite_factory);
++        hr = IDWriteFactory4_TranslateColorGlyphRun(dwrite_factory, baseline_origin, glyph_run, glyph_run_desc,
++                DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF | DWRITE_GLYPH_IMAGE_FORMATS_COLR
++                | DWRITE_GLYPH_IMAGE_FORMATS_PNG, measuring_mode, (DWRITE_MATRIX *)&render_target->drawing_state.transform, 0, &layers);
++        IDWriteFactory4_Release(dwrite_factory);
+         if (hr == DWRITE_E_NOCOLOR)
+         {
+             d2d_device_context_draw_glyph_run(render_target, baseline_origin, glyph_run, glyph_run_desc,
+@@ -5502,12 +5646,12 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawGlyphRun(IDWriteTextRende
+ 
+         for (;;)
+         {
+-            const DWRITE_COLOR_GLYPH_RUN *color_run;
++            const DWRITE_COLOR_GLYPH_RUN1 *color_run;
+             ID2D1Brush *color_brush;
+             D2D1_POINT_2F origin;
+             BOOL has_run = FALSE;
+ 
+-            if (FAILED(hr = IDWriteColorGlyphRunEnumerator_MoveNext(layers, &has_run)))
++            if (FAILED(hr = IDWriteColorGlyphRunEnumerator1_MoveNext(layers, &has_run)))
+             {
+                 ERR("Failed to switch colour glyph layer, hr %#lx.\n", hr);
+                 break;
+@@ -5516,12 +5660,22 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawGlyphRun(IDWriteTextRende
+             if (!has_run)
+                 break;
+ 
+-            if (FAILED(hr = IDWriteColorGlyphRunEnumerator_GetCurrentRun(layers, &color_run)))
++            if (FAILED(hr = IDWriteColorGlyphRunEnumerator1_GetCurrentRun(layers, &color_run)))
+             {
+                 ERR("Failed to get current colour run, hr %#lx.\n", hr);
+                 break;
+             }
+ 
++            if (color_run->glyphImageFormat == DWRITE_GLYPH_IMAGE_FORMATS_PNG)
++            {
++                origin.x = color_run->baselineOriginX;
++                origin.y = color_run->baselineOriginY;
++                d2d_device_context_DrawColorBitmapGlyphRun(&render_target->ID2D1DeviceContext6_iface,
++                        DWRITE_GLYPH_IMAGE_FORMATS_PNG, origin, &color_run->glyphRun, measuring_mode,
++                        D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT);
++                continue;
++            }
++
+             if (color_run->paletteIndex == 0xffff)
+                 color_brush = brush;
+             else
+@@ -5543,7 +5697,7 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawGlyphRun(IDWriteTextRende
+                 ID2D1Brush_Release(color_brush);
+         }
+ 
+-        IDWriteColorGlyphRunEnumerator_Release(layers);
++        IDWriteColorGlyphRunEnumerator1_Release(layers);
+     }
+     else
+         d2d_device_context_draw_glyph_run(render_target, baseline_origin, glyph_run, glyph_run_desc,

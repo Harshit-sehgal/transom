@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 00:41:09 +0530
+Subject: [PATCH] ntdll: Search the app's own package folder for DLLs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index d92f449dad9137452620d602a876b9262d02b2c9..b9fec8b11cb7cf8e868254848b86c4cb60682afb 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -2619,45 +2619,61 @@ static inline WCHAR *append_path( WCHAR *p, const WCHAR *str, int len )
+ 
+ 
+ /******************************************************************
+- *		get_package_graph_path
+- *
+- * The directories of a hosted packaged app's framework dependencies, as a load path ("dir;dir;" without the final
+- * separator removed), from WINE_UWP_PACKAGE_DEPENDENCIES ("fullname|family|path;..."). Windows searches the package
+- * graph of a packaged process even under LOAD_LIBRARY_SEARCH_* flags: .NET loads WinUI 3's Microsoft.ui.xaml.dll
+- * from the Windows App Runtime framework that way.
++ *		get_package_env
+  */
+-static WCHAR *get_package_graph_path(void)
++static WCHAR *get_package_env( const WCHAR *str )
+ {
+-    UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_UWP_PACKAGE_DEPENDENCIES" ), value;
+-    WCHAR *deps, *ret, *p, *q, *end, *bar;
++    UNICODE_STRING name, value = { 0 };
+ 
+-    value.Length = value.MaximumLength = 0;
+-    value.Buffer = NULL;
++    RtlInitUnicodeString( &name, str );
+     if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) != STATUS_BUFFER_TOO_SMALL || !value.Length) return NULL;
+-    if (!(deps = RtlAllocateHeap( GetProcessHeap(), 0, value.Length + sizeof(WCHAR) ))) return NULL;
+-    value.Buffer = deps;
+     value.MaximumLength = value.Length + sizeof(WCHAR);
+-    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) ||
+-        !(ret = RtlAllocateHeap( GetProcessHeap(), 0, value.Length + sizeof(WCHAR) )))
++    if (!(value.Buffer = RtlAllocateHeap( GetProcessHeap(), 0, value.MaximumLength ))) return NULL;
++    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ))
+     {
+-        RtlFreeHeap( GetProcessHeap(), 0, deps );
++        RtlFreeHeap( GetProcessHeap(), 0, value.Buffer );
+         return NULL;
+     }
+-    deps[value.Length / sizeof(WCHAR)] = 0;
+-    for (p = deps, q = ret; *p; p = end)
++    value.Buffer[value.Length / sizeof(WCHAR)] = 0;
++    return value.Buffer;
++}
++
++
++/******************************************************************
++ *		get_package_graph_path
++ *
++ * The directories of a hosted packaged app's package graph, as a load path ("dir;dir;", the final separator
++ * included): the app's own package from WINE_UWP_PACKAGE_PATH, then its framework dependencies from
++ * WINE_UWP_PACKAGE_DEPENDENCIES ("fullname|family|path;..."). Windows searches the package graph of a packaged
++ * process even under LOAD_LIBRARY_SEARCH_* flags: .NET loads WinUI 3's Microsoft.ui.xaml.dll from the Windows App
++ * Runtime framework that way, and helper programs in a subfolder find the DLLs in the package's root.
++ */
++static WCHAR *get_package_graph_path(void)
++{
++    WCHAR *root = get_package_env( L"WINE_UWP_PACKAGE_PATH" ), *deps = get_package_env( L"WINE_UWP_PACKAGE_DEPENDENCIES" );
++    WCHAR *ret = NULL, *p, *q, *end, *bar;
++
++    if ((root || deps) &&
++        (ret = RtlAllocateHeap( GetProcessHeap(), 0, ((root ? wcslen( root ) : 0) + (deps ? wcslen( deps ) : 0) + 3) * sizeof(WCHAR) )))
+     {
+-        if ((end = wcschr( p, ';' ))) *end++ = 0;
+-        else end = p + wcslen( p );
+-        if ((bar = wcschr( p, '|' )) && (bar = wcschr( bar + 1, '|' )) && bar[1])
+-            q = append_path( q, bar + 1, -1 );
++        q = ret;
++        if (root) q = append_path( q, root, -1 );
++        for (p = deps; p && *p; p = end)
++        {
++            if ((end = wcschr( p, ';' ))) *end++ = 0;
++            else end = p + wcslen( p );
++            if ((bar = wcschr( p, '|' )) && (bar = wcschr( bar + 1, '|' )) && bar[1])
++                q = append_path( q, bar + 1, -1 );
++        }
++        *q = 0;
++        if (q == ret)
++        {
++            RtlFreeHeap( GetProcessHeap(), 0, ret );
++            ret = NULL;
++        }
+     }
+-    *q = 0;
++    RtlFreeHeap( GetProcessHeap(), 0, root );
+     RtlFreeHeap( GetProcessHeap(), 0, deps );
+-    if (q == ret)
+-    {
+-        RtlFreeHeap( GetProcessHeap(), 0, ret );
+-        return NULL;
+-    }
+     return ret;
+ }
+ 

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 11:38:16 +0530
+Subject: [PATCH] win32u: Give the input site wheel locations in its own
+ window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index a5642f2c0db32fc9ca8487dc417b07567cf467c1..1efab72f0b69c305997b815d092bf943f64bbd73 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -3654,6 +3654,7 @@ LRESULT process_sink_pointer_message( HWND hwnd, LPARAM lparam )
+     struct sink_pointer_message *block = (struct sink_pointer_message *)lparam;
+     struct user_thread_info *thread_info = get_user_thread_info();
+     const MSG *msg = &block->msg;
++    POINT origin = {0};
+ 
+     if (msg->message == WM_POINTERUPDATE && block->generation != ReadNoFence( &sink_pointer_update_generation ))
+     {
+@@ -3666,6 +3667,12 @@ LRESULT process_sink_pointer_message( HWND hwnd, LPARAM lparam )
+     {
+         /* second stage, on the forward window's thread */
+         TRACE( "forwarding pointer message %#x (frame %u) to %p\n", msg->message, (UINT)block->pointer.info.frameId, hwnd );
++        /* The input site injects the wheel with this location unchanged, as one in its own window:
++         * with the location on the screen, XAML looks for the element too far right and down. */
++        client_to_screen( hwnd, &origin );
++        block->pointer.info.ptPixelLocation.x -= origin.x;
++        block->pointer.info.ptPixelLocation.y -= origin.y;
++        block->pointer.info.ptPixelLocationRaw = block->pointer.info.ptPixelLocation;
+         thread_info->pointer_snapshot = &block->pointer;
+         send_message( hwnd, msg->message, msg->wParam, msg->lParam );
+         thread_info->pointer_snapshot = NULL;

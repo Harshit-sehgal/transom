@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 09:02:27 +0530
+Subject: [PATCH] dcomp: Never suspend the thread that commits.
+
+A leftover debugging aid suspended the app's render thread after 10 s without a commit, with the compositor's lock held,
+and then called loader functions. If that thread held the loader or heap lock, the window froze for good.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index a70683024d39ed0cf11de91da60b0bff363bcb69..6ac52389ec21a1a9a17f4dbdf96f0efa579f7e5e 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -43,11 +43,6 @@ struct composition_device
+      * Commit() will take, confirmed_batch_id the last one that has been committed. */
+     UINT batch_id;
+     UINT confirmed_batch_id;
+-    /* TEMP DIAG: commit stall watchdog */
+-    DWORD last_commit_tid;
+-    DWORD last_commit_tick;
+-    DWORD commit_stall_reported_tick;
+-    DWORD commit_count;
+     HANDLE commit_completion_event;
+     int version;
+     LONG ref;
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index c0c16fc5ebf2633525f63c7f3329b966d877dde9..34cf353c02f0f1c094d1ed2b54f626af2ee49ebe 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1370,71 +1370,6 @@ static void dcomp_target_present_back_buffer(struct composition_target *target)
+     ReleaseDC(target->hwnd, dst_dc);
+ }
+ 
+-/* TEMP DIAG: when a device that used to commit stops committing for 10 s, print the stack of
+- * the thread that last committed (dwmcorei's render thread) as module+RVA, so a hang in that
+- * thread can be located with the PDBs. */
+-static void dcomp_commit_watchdog(struct composition_device *device)
+-{
+-#ifdef __x86_64__
+-    DWORD now = GetTickCount(), tid = device->last_commit_tid;
+-    HANDLE thread;
+-    CONTEXT ctx;
+-    unsigned int i;
+-
+-    if (!tid || device->commit_count < 100 || now - device->last_commit_tick < 10000) return;
+-    if (device->commit_stall_reported_tick && now - device->commit_stall_reported_tick < 30000) return;
+-    device->commit_stall_reported_tick = now;
+-    if (!(thread = OpenThread(THREAD_ALL_ACCESS, FALSE, tid)))
+-    {
+-        FIXME("TEMP DIAG commit stall: device %p, thread %04lx not openable.\n", device, tid);
+-        return;
+-    }
+-    if (SuspendThread(thread) == (DWORD)-1)
+-    {
+-        FIXME("TEMP DIAG commit stall: device %p, thread %04lx not suspendable.\n", device, tid);
+-        CloseHandle(thread);
+-        return;
+-    }
+-    memset(&ctx, 0, sizeof(ctx));
+-    ctx.ContextFlags = CONTEXT_FULL;
+-    if (GetThreadContext(thread, &ctx))
+-    {
+-        FIXME("TEMP DIAG commit stall: device %p, no commit for %lu ms, thread %04lx rip %p rsp %p\n",
+-              device, now - device->last_commit_tick, tid, (void *)ctx.Rip, (void *)ctx.Rsp);
+-        for (i = 0; i < 40 && ctx.Rip; i++)
+-        {
+-            HMODULE mod = NULL;
+-            WCHAR name[MAX_PATH] = {0};
+-            ULONG_PTR base = 0;
+-            RUNTIME_FUNCTION *func;
+-            void *handler_data;
+-            ULONG_PTR frame;
+-
+-            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+-                                   (LPCWSTR)ctx.Rip, &mod) && mod)
+-            {
+-                GetModuleFileNameW(mod, name, MAX_PATH);
+-                FIXME("TEMP DIAG   frame %u: %p = %s+%#lx\n", i, (void *)ctx.Rip,
+-                      debugstr_w(wcsrchr(name, '\\') ? wcsrchr(name, '\\') + 1 : name), (unsigned long)(ctx.Rip - (ULONG_PTR)mod));
+-            }
+-            else FIXME("TEMP DIAG   frame %u: %p (no module)\n", i, (void *)ctx.Rip);
+-            func = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
+-            if (!func)
+-            {
+-                /* leaf function: return address is at rsp */
+-                ctx.Rip = *(ULONG_PTR *)ctx.Rsp;
+-                ctx.Rsp += sizeof(ULONG_PTR);
+-                continue;
+-            }
+-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, func, &ctx, &handler_data, &frame, NULL);
+-        }
+-    }
+-    else FIXME("TEMP DIAG commit stall: device %p, GetThreadContext failed %lu.\n", device, GetLastError());
+-    ResumeThread(thread);
+-    CloseHandle(thread);
+-#endif
+-}
+-
+ /* What shows where the tree of a target has no pixels. A WS_EX_NOREDIRECTIONBITMAP window has none of its own,
+  * so on Windows the pixels of the window behind it show. They are its painted background, black if there is none.
+  * ponytail: one colour from the middle; copy the pixels if a window paints more than a plain background there. */
+@@ -1555,7 +1490,6 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+         else if (changed) composite_stats.by_timeout++;
+         committed = device->batch_id != last_batch_id;
+         last_batch_id = device->batch_id;
+-        dcomp_commit_watchdog(device);   /* TEMP DIAG */
+ 
+         count = 0;
+         composed = 0;
+@@ -1782,9 +1716,6 @@ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+      * dwmcorei's render thread reads the batch ids around every Commit() and waits on the
+      * commit completion event before it starts the next frame. */
+     device->confirmed_batch_id = global_confirmed_batch_id = global_batch_id++;
+-    device->last_commit_tid = GetCurrentThreadId();
+-    device->last_commit_tick = GetTickCount();
+-    device->commit_count++;
+     device->batch_id = global_batch_id;
+     {
+         struct completion_event_entry *e;

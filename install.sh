@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Transom installer. Per user, no root: nothing outside your home folder is touched.
+#
+#   ./install.sh                     download the latest release from GitHub and install it
+#   ./install.sh --version 0.1.0     install that release
+#   ./install.sh --local DIR         install from files that scripts/make-release wrote into DIR (no network)
+#   ./install.sh --rollback          go back to the runtime and launcher that the last install replaced
+#   ./install.sh --uninstall         remove runtime, launcher and the command; keeps your apps and their data
+#   ./install.sh --uninstall --purge also delete the apps and everything in the Transom folder (asks you to type "purge")
+#
+# Result:  $TRANSOM_HOME/runtime   patched Wine (default ~/.local/share/transom/runtime)
+#          $TRANSOM_HOME/lib       the launcher with its lib/, recipes/ and shim/
+#          ~/.local/bin/transom    link to the launcher
+#          *.prev                  the previous runtime and launcher, for --rollback
+set -euo pipefail
+
+# GitHub repository (owner/name) that publishes the releases. scripts/make-release fills it in for the copy in a release.
+TRANSOM_REPO=${TRANSOM_REPO:-}
+# TRANSOM_DOWNLOAD_URL and TRANSOM_API_URL replace the two GitHub addresses (for a mirror or for tests).
+
+base=${TRANSOM_HOME:-$HOME/.local/share/transom}
+bindir=${TRANSOM_BIN:-$HOME/.local/bin}
+mode=install version='' local_dir='' purge=0 yes=0
+
+https=(--proto '=https' --proto-redir '=https')
+[ -n "${TRANSOM_DOWNLOAD_URL:-}${TRANSOM_API_URL:-}" ] && https=() # a mirror or a test server that you named yourself
+
+die() { echo "install.sh: $*" >&2; exit 1; }
+say() { echo "install.sh: $*"; }
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --version) version=${2:?--version needs a number}; shift 2 ;;
+    --local) local_dir=${2:?--local needs a folder}; shift 2 ;;
+    --rollback) mode=rollback; shift ;;
+    --uninstall) mode=uninstall; shift ;;
+    --purge) purge=1; shift ;;
+    --yes) yes=1; shift ;;
+    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown option $1 (try --help)" ;;
+  esac
+done
+
+# ---- an app running from the runtime must not be pulled away -------------------------------------------------------
+running() {
+  local p exe cmd real
+  real=$(readlink -f "$base" 2>/dev/null || echo "$base")
+  for p in /proc/[0-9]*; do
+    [ "$p" = "/proc/$$" ] || [ "$p" = "/proc/$PPID" ] && continue
+    exe=$(readlink "$p/exe" 2>/dev/null || true)
+    case $exe in "$base"/runtime/*|"$real"/runtime/*) echo "${p#/proc/} ${exe}"; return 0 ;; esac
+    cmd=$(cat "$p/cmdline" 2>/dev/null | tr '\0' ' ' || true)
+    case $cmd in *" $base/lib/transom "*|*" $bindir/transom "*) echo "${p#/proc/} ${cmd}"; return 0 ;; esac
+  done
+  return 1
+}
+refuse_if_running() {
+  local r
+  if r=$(running); then
+    die "an app is still running (process ${r%% *}: ${r#* }). Close it with 'transom stop NAME', then run this again."
+  fi
+}
+
+# ---- uninstall and rollback --------------------------------------------------------------------------------------
+swap() { # swap NAME: put NAME.prev back as NAME, and the current NAME aside as NAME.prev
+  [ -d "$base/$1.prev" ] || die "no previous $1 to go back to"
+  mv -T "$base/$1" "$base/$1.tmp" && mv -T "$base/$1.prev" "$base/$1" && mv -T "$base/$1.tmp" "$base/$1.prev"
+}
+if [ "$mode" = rollback ]; then
+  refuse_if_running
+  [ -d "$base/runtime.prev" ] && [ -d "$base/lib.prev" ] || die "no previous version to go back to"
+  swap runtime
+  swap lib
+  say "rolled back; the replaced versions are kept as runtime.prev and lib.prev (run --rollback again to undo)"
+  exit 0
+fi
+if [ "$mode" = uninstall ]; then
+  refuse_if_running
+  away() { # the menu entries and the update timer name the launcher that goes away
+    [ -x "$base/lib/transom" ] || return 0
+    TRANSOM_HOME=$base "$base/lib/transom" _menu off || true
+    TRANSOM_HOME=$base "$base/lib/transom" auto-update off >/dev/null 2>&1 || true
+  }
+  if [ "$purge" = 1 ]; then
+    if [ "$yes" != 1 ]; then
+      echo "This deletes $base with every app, its Wine prefix and its data."
+      printf 'Type "purge" to go on: '; read -r answer
+      [ "$answer" = purge ] || die "not confirmed, nothing deleted"
+    fi
+    case $(readlink -f "$base") in /|"$(readlink -f "$HOME")") die "TRANSOM_HOME is $base: that is not a Transom folder" ;; esac
+    [ -d "$base/runtime" ] || [ -d "$base/lib" ] || [ -d "$base/apps" ] || die "$base is not a Transom folder"
+    away
+    rm -rf "$base"
+  else
+    away
+    rm -rf "${base:?}/runtime" "${base:?}/runtime.prev" "${base:?}/lib" "${base:?}/lib.prev"
+    [ -d "$base/apps" ] && say "kept your apps in $base/apps (add --purge to delete them)"
+  fi
+  [ "$(readlink "$bindir/transom" 2>/dev/null || true)" = "$base/lib/transom" ] && rm -f "$bindir/transom"
+  say "uninstalled"
+  exit 0
+fi
+
+# ---- checks ------------------------------------------------------------------------------------------------------
+[ "$(uname -m)" = x86_64 ] || die "this release is for x86_64 PCs; this one is $(uname -m)"
+
+pm=${TRANSOM_PM:-} # TRANSOM_PM=apt|dnf|pacman|zypper overrides the detection (used by tests)
+if [ -z "$pm" ] && [ -r /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  ids=$( . /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")
+  for i in $ids; do
+    case $i in
+      debian|ubuntu) pm=apt ;; fedora|rhel|centos) pm=dnf ;; arch|manjaro) pm=pacman ;; opensuse*|suse|sles) pm=zypper ;;
+    esac
+    [ -n "$pm" ] && break
+  done
+fi
+if [ -z "$pm" ]; then
+  for c in apt-get dnf pacman zypper; do command -v "$c" >/dev/null 2>&1 && { pm=${c/apt-get/apt}; break; }; done
+fi
+# command -> package name for each package manager
+pkg() {
+  case $1:$pm in
+    bwrap:*) echo bubblewrap ;;
+    xdg-dbus-proxy:*) echo xdg-dbus-proxy ;;
+    python3:pacman) echo python ;;
+    python3:*) echo python3 ;;
+    openssl:*|cabextract:*|zstd:*|curl:*) echo "$1" ;;
+    fc-match:*) echo fontconfig ;;
+    tar:*) echo tar ;;
+    sha256sum:*) echo coreutils ;;
+  esac
+}
+need=(bwrap xdg-dbus-proxy python3 openssl cabextract zstd fc-match tar sha256sum)
+[ -z "$local_dir" ] && need+=(curl)
+missing=() pkgs=()
+for c in "${need[@]}"; do
+  command -v "$c" >/dev/null 2>&1 && continue
+  missing+=("$c"); pkgs+=("$(pkg "$c")")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "install.sh: missing programs: ${missing[*]}" >&2
+  case $pm in
+    apt) echo "  sudo apt install ${pkgs[*]}" >&2 ;;
+    dnf) echo "  sudo dnf install ${pkgs[*]}" >&2 ;;
+    pacman) echo "  sudo pacman -S ${pkgs[*]}" >&2 ;;
+    zypper) echo "  sudo zypper install ${pkgs[*]}" >&2 ;;
+    *) echo "  install the packages that provide: ${missing[*]}" >&2 ;;
+  esac
+  exit 1
+fi
+
+# Ubuntu 24.04 and newer can forbid the user namespaces that bwrap needs. Explained, never changed from here.
+if ! bwrap --unshare-user --ro-bind / / true 2>/dev/null; then
+  cat >&2 <<'EOF'
+install.sh: warning: bubblewrap cannot start a sandbox on this computer.
+EOF
+  if [ "$(cat "${TRANSOM_USERNS_SYSCTL:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}" 2>/dev/null || echo 0)" = 1 ]; then
+    cat >&2 <<'EOF'
+  Cause: kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 24.04 default). It lets only programs with an AppArmor
+  profile create user namespaces, and bwrap has none. Transom will not run apps until you allow it. Either, as root,
+  give bwrap a profile (narrow; recommended):
+
+    # /etc/apparmor.d/bwrap
+    abi <abi/4.0>,
+    include <tunables/global>
+    profile bwrap /usr/bin/bwrap flags=(unconfined) {
+      userns,
+      include if exists <local/bwrap>
+    }
+    # then: sudo apparmor_parser -r /etc/apparmor.d/bwrap
+
+  or switch the restriction off for the whole computer (until reboot): sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+  This installer changes no system setting.
+EOF
+  else
+    echo "  Check that user namespaces are allowed (sysctl kernel.unprivileged_userns_clone, user.max_user_namespaces)." >&2
+  fi
+fi
+
+# ---- get the files and check them ----------------------------------------------------------------------------------
+work=$(mktemp -d "${TMPDIR:-/tmp}/transom-install.XXXXXX")
+stage=''
+trap 'rm -rf "$work" ${stage:+"$stage"}' EXIT
+if [ -n "$local_dir" ]; then
+  # a copy, so that what was checked is what is unpacked
+  src=$work/dl
+  mkdir "$src"
+  cp "$local_dir"/{SHA256SUMS,BUILD-INFO} "$local_dir"/transom-*.tar.* "$src"/ || die "$local_dir does not hold a release"
+else
+  src=$work/dl
+  mkdir "$src"
+  [ -n "$TRANSOM_REPO" ] || [ -n "${TRANSOM_DOWNLOAD_URL:-}" ] ||
+    die "this copy does not know where the releases are. Use the install.sh from a release page, set TRANSOM_REPO=owner/name, or use --local DIR"
+  if [ -z "$version" ]; then
+    version=$(curl -fsSL "${https[@]}" "${TRANSOM_API_URL:-https://api.github.com/repos/$TRANSOM_REPO/releases/latest}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))') ||
+      die "cannot find the latest release of $TRANSOM_REPO"
+  fi
+  url=${TRANSOM_DOWNLOAD_URL:-https://github.com/$TRANSOM_REPO/releases/download}/v$version
+  say "downloading Transom $version from ${TRANSOM_DOWNLOAD_URL:-$TRANSOM_REPO}"
+  curl -fsSL "${https[@]}" --retry 3 -o "$src/SHA256SUMS" "$url/SHA256SUMS" || die "no release v$version in $TRANSOM_REPO"
+  curl -fsSL "${https[@]}" --retry 3 -o "$src/BUILD-INFO" "$url/BUILD-INFO"
+fi
+[ -f "$src/SHA256SUMS" ] && [ -f "$src/BUILD-INFO" ] || die "$src has no SHA256SUMS and BUILD-INFO"
+
+glibc_min=$(sed -n 's/^glibc_min=//p' "$src/BUILD-INFO")
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
+[ -n "$glibc" ] || die "this computer does not use glibc, which the runtime needs"
+[ "$(printf '%s\n%s\n' "$glibc_min" "$glibc" | sort -V | head -n 1)" = "$glibc_min" ] ||
+  die "glibc $glibc is older than the $glibc_min this runtime was built with"
+
+rt_name=$(awk '$2 ~ /^transom-runtime-.*-x86_64\.tar\.zst$/ {print $2; exit}' "$src/SHA256SUMS")
+lib_name=$(awk '$2 ~ /^transom-[0-9].*\.tar\.gz$/ {print $2; exit}' "$src/SHA256SUMS")
+[ -n "$rt_name" ] && [ -n "$lib_name" ] || die "SHA256SUMS does not list a runtime and a launcher"
+if [ -z "$local_dir" ]; then
+  curl -fsSL "${https[@]}" --retry 3 -o "$src/$rt_name" "$url/$rt_name"
+  curl -fsSL "${https[@]}" --retry 3 -o "$src/$lib_name" "$url/$lib_name"
+fi
+(cd "$src" && grep -E " (BUILD-INFO|$rt_name|$lib_name)\$" SHA256SUMS | sha256sum -c --quiet -) ||
+  die "checksum mismatch: the files do not match SHA256SUMS, nothing was installed"
+say "checksums ok"
+version=${lib_name#transom-}; version=${version%.tar.gz}
+
+# ---- install: unpack beside the target, then swap by renaming -----------------------------------------------------
+refuse_if_running
+mkdir -p "$base" "$bindir"
+stage=$(mktemp -d "$base/.stage.XXXXXX")
+mkdir "$stage/runtime" "$stage/lib"
+zstd -dc --long=27 "$src/$rt_name" | tar -x -C "$stage/runtime" --no-same-owner
+tar -xzf "$src/$lib_name" -C "$stage/lib" --strip-components=1 --no-same-owner
+echo "$version" > "$stage/lib/VERSION"
+[ -x "$stage/runtime/bin/wine" ] && [ -x "$stage/lib/transom" ] || die "the archives do not hold what was expected"
+
+put() { # put NAME: the staged NAME becomes $base/NAME, the old one becomes NAME.prev
+  rm -rf "$base/$1.prev"
+  [ -e "$base/$1" ] && mv -T "$base/$1" "$base/$1.prev"
+  mv -T "$stage/$1" "$base/$1"
+}
+put runtime
+put lib
+ln -sfn "$base/lib/transom" "$bindir/transom"
+TRANSOM_HOME=$base "$base/lib/transom" _menu on || say "the menu entries of your apps could not be written again"
+say "installed Transom $version in $base"
+case ":$PATH:" in *":$bindir:"*) ;; *) say "add $bindir to your PATH to run 'transom'" ;; esac
+[ -d "$base/runtime.prev" ] && say "the previous version is kept for './install.sh --rollback'"
+exit 0

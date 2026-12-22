@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 10:40:35 +0530
+Subject: [PATCH] msmpeg2vdec, msauddecmft, wmvdecod: Create decoders without
+ needing COM to be initialized.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/msauddecmft/msauddecmft.c b/dlls/msauddecmft/msauddecmft.c
+index 813d81387b51ee83e53072f7995e467131871099..5324eec16d20fd8a5a7a39438ba866ab743c96ff 100644
+--- a/dlls/msauddecmft/msauddecmft.c
++++ b/dlls/msauddecmft/msauddecmft.c
+@@ -35,11 +35,35 @@ WINE_DEFAULT_DEBUG_CHANNEL(dmo);
+ 
+ DEFINE_MEDIATYPE_GUID(MFAudioFormat_RAW_AAC,WAVE_FORMAT_RAW_AAC1);
+ 
++static HRESULT create_wg_decoder(const GUID *clsid, IUnknown *outer, REFIID riid, void **out)
++{
++    HRESULT (WINAPI *get_class_object)(REFCLSID, REFIID, void **);
++    IClassFactory *factory;
++    HMODULE module;
++    HRESULT hr;
++
++    *out = NULL;
++
++    /* Decoders may be created on a thread that never initialized COM, so CoCreateInstance() can't be used here. */
++    if (!(module = LoadLibraryW(L"winegstreamer.dll"))
++            || !(get_class_object = (void *)GetProcAddress(module, "DllGetClassObject")))
++    {
++        ERR("Failed to load winegstreamer, error %lu.\n", GetLastError());
++        return CLASS_E_CLASSNOTAVAILABLE;
++    }
++
++    if (FAILED(hr = get_class_object(clsid, &IID_IClassFactory, (void **)&factory)))
++        return hr;
++    hr = IClassFactory_CreateInstance(factory, outer, riid, out);
++    IClassFactory_Release(factory);
++    return hr;
++}
++
+ static HRESULT WINAPI aac_decoder_factory_CreateInstance(IClassFactory *iface, IUnknown *outer,
+         REFIID riid, void **out)
+ {
+     static const GUID CLSID_wg_aac_decoder = {0xe7889a8a,0x2083,0x4844,{0x83,0x70,0x5e,0xe3,0x49,0xb1,0x45,0x03}};
+-    return CoCreateInstance(&CLSID_wg_aac_decoder, outer, CLSCTX_INPROC_SERVER, riid, out);
++    return create_wg_decoder(&CLSID_wg_aac_decoder, outer, riid, out);
+ }
+ 
+ static HRESULT WINAPI class_factory_QueryInterface(IClassFactory *iface, REFIID riid, void **out)
+diff --git a/dlls/wmvdecod/video_decoder.c b/dlls/wmvdecod/video_decoder.c
+index 7c4c0ddd6830a653607dc5dbacf40c9265f987ad..f9689f5fb75ac7ecc2df59f6d1d119837e59b721 100644
+--- a/dlls/wmvdecod/video_decoder.c
++++ b/dlls/wmvdecod/video_decoder.c
+@@ -18,16 +18,44 @@
+ 
+ #include "video_decoder.h"
+ 
++#include "wine/debug.h"
++
+ #include "initguid.h"
+ 
+ DEFINE_MEDIATYPE_GUID(MEDIASUBTYPE_VC1S,MAKEFOURCC('V','C','1','S'));
+ DEFINE_GUID(MEDIASUBTYPE_WMV_Unknown, 0x7ce12ca9,0xbfbf,0x43d9,0x9d,0x00,0x82,0xb8,0xed,0x54,0x31,0x6b);
+ 
++WINE_DEFAULT_DEBUG_CHANNEL(dmo);
++
++static HRESULT create_wg_decoder(const GUID *clsid, IUnknown *outer, REFIID riid, void **out)
++{
++    HRESULT (WINAPI *get_class_object)(REFCLSID, REFIID, void **);
++    IClassFactory *factory;
++    HMODULE module;
++    HRESULT hr;
++
++    *out = NULL;
++
++    /* Decoders may be created on a thread that never initialized COM, so CoCreateInstance() can't be used here. */
++    if (!(module = LoadLibraryW(L"winegstreamer.dll"))
++            || !(get_class_object = (void *)GetProcAddress(module, "DllGetClassObject")))
++    {
++        ERR("Failed to load winegstreamer, error %lu.\n", GetLastError());
++        return CLASS_E_CLASSNOTAVAILABLE;
++    }
++
++    if (FAILED(hr = get_class_object(clsid, &IID_IClassFactory, (void **)&factory)))
++        return hr;
++    hr = IClassFactory_CreateInstance(factory, outer, riid, out);
++    IClassFactory_Release(factory);
++    return hr;
++}
++
+ static HRESULT WINAPI h264_decoder_factory_CreateInstance(IClassFactory *iface, IUnknown *outer,
+         REFIID riid, void **out)
+ {
+     static const GUID CLSID_wg_h264_decoder = {0x1f1e273d,0x12c0,0x4b3a,{0x8e,0x9b,0x19,0x33,0xc2,0x49,0x8a,0xea}};
+-    return CoCreateInstance(&CLSID_wg_h264_decoder, outer, CLSCTX_INPROC_SERVER, riid, out);
++    return create_wg_decoder(&CLSID_wg_h264_decoder, outer, riid, out);
+ }
+ 
+ static const IClassFactoryVtbl h264_decoder_factory_vtbl =
+@@ -45,7 +73,7 @@ static HRESULT WINAPI wmv_decoder_factory_CreateInstance(IClassFactory *iface, I
+         REFIID riid, void **out)
+ {
+     static const GUID CLSID_wg_wmv_decoder = {0x62ee5ddb,0x4f52,0x48e2,{0x89,0x28,0x78,0x7b,0x02,0x53,0xa0,0xbc}};
+-    return CoCreateInstance(&CLSID_wg_wmv_decoder, outer, CLSCTX_INPROC_SERVER, riid, out);
++    return create_wg_decoder(&CLSID_wg_wmv_decoder, outer, riid, out);
+ }
+ 
+ static const IClassFactoryVtbl wmv_decoder_factory_vtbl =

@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 05:19:26 +0530
+Subject: [PATCH] win32u: Don't send WM_NCHITTEST when guessing the owner of a
+ new window.
+
+The guess looks at the window below the corner of the new one. Sending it a message there re-enters the WinUI input code, which ends the process. Every Direct3D device makes a hidden window at (10,10), which a maximised window always covers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 3ad6a8076e3ba897ce1ee23c45c2c5399d83b049..e0458dd00827428c51628ad9ee514df89bf761e8 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2510,8 +2510,14 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+         }
+ 
+         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
+-        /* fallback to any window that is right below our top left corner */
+-        if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top - 1);
++        /* fallback to any window that is right below our top left corner, without sending it WM_NCHITTEST:
++         * the window may be in the middle of something, WinUI input code ends the process on re-entry */
++        if (!owner_hint)
++        {
++            POINT pt = { .x = new_rects->window.left - 1, .y = new_rects->window.top - 1 };
++            INT hittest;
++            owner_hint = window_from_point( 0, pt, &hittest, FALSE );
++        }
+         if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
+ 
+         user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,

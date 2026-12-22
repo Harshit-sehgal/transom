@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 11:12:33 +0530
+Subject: [PATCH] windows.ui: Add Windows.UI.Core.CoreCursor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index a87fc7aba6295b3a5261dea0548d39e28cd4e36f..ecfd21589349d2d0b6373bb3d06a9752340799c2 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -5,6 +5,7 @@ SOURCES = \
+ 	accessibilitysettings.c \
+ 	classes.idl \
+ 	colors.c \
++	corecursor.c \
+ 	corewindow.c \
+ 	fontweights.c \
+ 	inputpane.c \
+diff --git a/dlls/windows.ui/classes.idl b/dlls/windows.ui/classes.idl
+index 374e3c46c46f31c88763cb9f28e3a37d9369fa99..2a5513dda3f0dd681d638978b94ab25276a53709 100644
+--- a/dlls/windows.ui/classes.idl
++++ b/dlls/windows.ui/classes.idl
+@@ -45,6 +45,7 @@ namespace Windows.UI {
+ }
+ 
+ namespace Windows.UI.Core {
++    runtimeclass CoreCursor;
+     runtimeclass CoreWindow;
+ }
+ 
+diff --git a/dlls/windows.ui/corecursor.c b/dlls/windows.ui/corecursor.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9959517c9602be788555fdecc00c36c19a8a3d7
+--- /dev/null
++++ b/dlls/windows.ui/corecursor.c
+@@ -0,0 +1,239 @@
++/* WinRT Windows.UI.Core.CoreCursor Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++struct core_cursor
++{
++    ICoreCursor ICoreCursor_iface;
++    LONG ref;
++    CoreCursorType type;
++    UINT32 id;
++};
++
++static inline struct core_cursor *impl_from_ICoreCursor( ICoreCursor *iface )
++{
++    return CONTAINING_RECORD( iface, struct core_cursor, ICoreCursor_iface );
++}
++
++static HRESULT WINAPI cursor_QueryInterface( ICoreCursor *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICoreCursor ))
++    {
++        ICoreCursor_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI cursor_AddRef( ICoreCursor *iface )
++{
++    struct core_cursor *impl = impl_from_ICoreCursor( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI cursor_Release( ICoreCursor *iface )
++{
++    struct core_cursor *impl = impl_from_ICoreCursor( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI cursor_GetIids( ICoreCursor *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI cursor_GetRuntimeClassName( ICoreCursor *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Core_CoreCursor,
++                                ARRAY_SIZE(RuntimeClass_Windows_UI_Core_CoreCursor) - 1, class_name );
++}
++
++static HRESULT WINAPI cursor_GetTrustLevel( ICoreCursor *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI cursor_get_Id( ICoreCursor *iface, UINT32 *value )
++{
++    struct core_cursor *impl = impl_from_ICoreCursor( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl->id;
++    return S_OK;
++}
++
++static HRESULT WINAPI cursor_get_Type( ICoreCursor *iface, CoreCursorType *value )
++{
++    struct core_cursor *impl = impl_from_ICoreCursor( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl->type;
++    return S_OK;
++}
++
++static const struct ICoreCursorVtbl cursor_vtbl =
++{
++    cursor_QueryInterface,
++    cursor_AddRef,
++    cursor_Release,
++    /* IInspectable methods */
++    cursor_GetIids,
++    cursor_GetRuntimeClassName,
++    cursor_GetTrustLevel,
++    /* ICoreCursor methods */
++    cursor_get_Id,
++    cursor_get_Type,
++};
++
++struct corecursor_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    ICoreCursorFactory ICoreCursorFactory_iface;
++};
++
++static inline struct corecursor_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct corecursor_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct corecursor_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_ICoreCursorFactory ))
++    {
++        *out = &impl->ICoreCursorFactory_iface;
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Core_CoreCursor,
++                                ARRAY_SIZE(RuntimeClass_Windows_UI_Core_CoreCursor) - 1, class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* a cursor can only be made with ICoreCursorFactory */
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( cursor_factory, ICoreCursorFactory, struct corecursor_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI cursor_factory_CreateCursor( ICoreCursorFactory *iface, CoreCursorType type, UINT32 id, ICoreCursor **cursor )
++{
++    struct core_cursor *impl;
++
++    TRACE( "iface %p, type %d, id %u, cursor %p.\n", iface, type, id, cursor );
++
++    if (!cursor) return E_POINTER;
++    *cursor = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++
++    impl->ICoreCursor_iface.lpVtbl = &cursor_vtbl;
++    impl->ref = 1;
++    impl->type = type;
++    impl->id = id;
++    *cursor = &impl->ICoreCursor_iface;
++    return S_OK;
++}
++
++static const struct ICoreCursorFactoryVtbl cursor_factory_vtbl =
++{
++    cursor_factory_QueryInterface,
++    cursor_factory_AddRef,
++    cursor_factory_Release,
++    /* IInspectable methods */
++    cursor_factory_GetIids,
++    cursor_factory_GetRuntimeClassName,
++    cursor_factory_GetTrustLevel,
++    /* ICoreCursorFactory methods */
++    cursor_factory_CreateCursor,
++};
++
++static struct corecursor_statics corecursor_statics =
++{
++    { &factory_vtbl },
++    { &cursor_factory_vtbl },
++};
++
++IActivationFactory *corecursor_factory = &corecursor_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index 435afe529138fab6b581964cf4fba0c27a407952..1b7fc9ea8442190927e498fcbd4b14a9cf51c942 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -53,6 +53,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Colors ))
+         IActivationFactory_QueryInterface( colors_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreCursor ))
++        IActivationFactory_QueryInterface( corecursor_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreWindow ))
+         IActivationFactory_QueryInterface( corewindow_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index 22e06413683da52b35f62b9db42d56d1394e929d..4a7ce7b8498c070fba75872bd09419611797bc3d 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -50,6 +50,7 @@ extern IActivationFactory *fontweights_factory;
+ extern IActivationFactory *inputpane_factory;
+ extern IActivationFactory *jumplist_factory;
+ extern IActivationFactory *keyboardcapabilities_factory;
++extern IActivationFactory *corecursor_factory;
+ extern IActivationFactory *corewindow_factory;
+ extern IActivationFactory *colors_factory;
+ 

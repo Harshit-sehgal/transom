@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 05:50:00 +0530
+Subject: [PATCH] ntdll, server: Don't signal an ALPC port for the reply to a
+ synchronous request.
+
+
+diff --git a/dlls/ntdll/unix/alpc.c b/dlls/ntdll/unix/alpc.c
+index 09b9179a2bb7e49715f937a5c14433cae17b8169..1f9436950e03e8272676eacd836f1e38a185d18b 100644
+--- a/dlls/ntdll/unix/alpc.c
++++ b/dlls/ntdll/unix/alpc.c
+@@ -132,7 +132,10 @@ static NTSTATUS receive_message( HANDLE port, unsigned int reply_id, ALPC_PORT_M
+ 
+         if (status == STATUS_PENDING)
+         {
+-            status = NtWaitForSingleObject( port, FALSE, timeout );
++            HANDLE wait = wine_server_ptr_handle( info.wait );
++
++            status = NtWaitForSingleObject( wait ? wait : port, FALSE, timeout );
++            if (wait) NtClose( wait );
+             if (status == STATUS_TIMEOUT || status == STATUS_USER_APC || status == STATUS_ALERTED) break;
+             if (status) break;
+             continue;
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 01b8ab130784f7ea9c5d50daa4a818371b8040af..4e4afa73fcf6faf8e0e8c36b6624a67f0d66a526 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6361,8 +6361,10 @@ struct alpc_receive_reply
+     unsigned int        sequence;
+     obj_handle_t        msg_handle;
+     int                 refused;
++    obj_handle_t        wait;
+     data_size_t         size;
+     /* VARARG(data,bytes); */
++    char __pad_60[4];
+ };
+ 
+ 
+@@ -7431,6 +7433,6 @@ union generic_reply
+     struct dcomp_get_shared_visual_info_reply dcomp_get_shared_visual_info_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 981
++#define SERVER_PROTOCOL_VERSION 982
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/alpc.c b/server/alpc.c
+index 33f838cd6f6e242f996e4fbd99fc0dcd8e6eddff..0674e1f811353742c7c206ccd87cb5821bb012c9 100644
+--- a/server/alpc.c
++++ b/server/alpc.c
+@@ -92,6 +92,7 @@ struct alpc_port
+     struct list              queue;                 /* incoming messages */
+     struct list              pending;               /* received connection requests awaiting accept */
+     struct object           *sync;                  /* signaled while a message (or a connection verdict) is waiting */
++    struct event            *reply_sync;            /* same, for the threads waiting for the reply to their own request */
+ };
+ 
+ struct alpc_port_init_data
+@@ -142,8 +143,10 @@ static bool alpc_port_init( struct object *obj, const void *init_data )
+     port->sequence    = 0;
+     list_init( &port->queue );
+     list_init( &port->pending );
+-    port->sync = create_internal_sync( 1, 0 );
+-    return !!port->sync;
++    port->reply_sync = NULL;
++    if (!(port->sync = create_internal_sync( 1, 0 ))) return false;
++    port->reply_sync = create_event( NULL, empty_str, 0, 1, 0, NULL );
++    return !!port->reply_sync;
+ }
+ 
+ static struct object *alpc_port_get_sync( struct object *obj )
+@@ -155,13 +158,24 @@ static struct object *alpc_port_get_sync( struct object *obj )
+     return grab_object( port->sync );
+ }
+ 
+-/* a port is signaled while something is waiting to be picked up */
++/* A port is signaled while something is waiting to be picked up. The reply to a synchronous request only
++ * concerns the thread that sent it: signaling the port as well makes whoever waits on it go and receive a
++ * message that isn't there. */
+ static void update_signal( struct alpc_port *port )
+ {
+-    if (!list_empty( &port->queue ) || port->status == REFUSED || port->status == DISCONNECTED)
+-        signal_sync( port->sync );
+-    else
+-        reset_sync( port->sync );
++    bool gone = port->status == REFUSED || port->status == DISCONNECTED, message = gone, reply = gone;
++    struct alpc_msg *msg;
++
++    LIST_FOR_EACH_ENTRY( msg, &port->queue, struct alpc_msg, entry )
++    {
++        if (msg->type != ALPC_MESSAGE_TYPE_REPLY) message = true;
++        if (msg->type == ALPC_MESSAGE_TYPE_REPLY || msg->type == ALPC_MESSAGE_TYPE_CONNECTION_REPLY ||
++            msg->type == ALPC_MESSAGE_TYPE_PORT_CLOSED) reply = true;
++    }
++    if (message) signal_sync( port->sync );
++    else reset_sync( port->sync );
++    if (reply) set_event( port->reply_sync );
++    else reset_event( port->reply_sync );
+ }
+ 
+ static void free_msg( struct alpc_msg *msg )
+@@ -272,6 +286,7 @@ static void alpc_port_destroy( struct object *obj )
+     }
+     if (port->connection) release_object( port->connection );
+     if (port->sync) release_object( port->sync );
++    if (port->reply_sync) release_object( port->reply_sync );
+     release_object( port->thread );
+ }
+ 
+@@ -498,13 +513,21 @@ DECL_HANDLER(alpc_receive)
+             }
+         }
+     }
+-    else if (!list_empty( &owner->queue )) msg = LIST_ENTRY( list_head( &owner->queue ), struct alpc_msg, entry );
++    else
++    {
++        LIST_FOR_EACH_ENTRY( cur, &owner->queue, struct alpc_msg, entry )
++            if (cur->type != ALPC_MESSAGE_TYPE_REPLY) { msg = cur; break; }
++    }
+ 
+     if (!msg)
+     {
+         if (port->status == REFUSED) set_error( STATUS_PORT_CONNECTION_REFUSED );
+         else if (port->status == DISCONNECTED) set_error( STATUS_PORT_DISCONNECTED );
+-        else set_error( STATUS_PENDING );
++        else
++        {
++            if (req->reply_id) reply->wait = alloc_handle( current->process, owner->reply_sync, SYNCHRONIZE, 0 );
++            if (!get_error()) set_error( STATUS_PENDING );
++        }
+         release_object( port );
+         return;
+     }
+diff --git a/server/protocol.def b/server/protocol.def
+index 3d118329124dfff263b221ec8d4eb811e31cea41..fff03385d59053836c640bfb2a412854b2f92474 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4424,6 +4424,7 @@ enum inproc_sync_type
+     unsigned int        sequence;       /* receive sequence number */
+     obj_handle_t        msg_handle;     /* transferred handle, in the receiving process */
+     int                 refused;        /* the connection this port requested was refused */
++    obj_handle_t        wait;           /* when pending: what to wait on for the reply to reply_id */
+     data_size_t         size;           /* message data size */
+     VARARG(data,bytes);                 /* message data */
+ @END
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index e7eb5676efbea1c0f27a67836f5ce841ebd49ab3..2526b4787e27b95106789629b4ad44aa064c129b 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -2462,8 +2462,9 @@ C_ASSERT( offsetof(struct alpc_receive_reply, port_context) == 32 );
+ C_ASSERT( offsetof(struct alpc_receive_reply, sequence) == 40 );
+ C_ASSERT( offsetof(struct alpc_receive_reply, msg_handle) == 44 );
+ C_ASSERT( offsetof(struct alpc_receive_reply, refused) == 48 );
+-C_ASSERT( offsetof(struct alpc_receive_reply, size) == 52 );
+-C_ASSERT( sizeof(struct alpc_receive_reply) == 56 );
++C_ASSERT( offsetof(struct alpc_receive_reply, wait) == 52 );
++C_ASSERT( offsetof(struct alpc_receive_reply, size) == 56 );
++C_ASSERT( sizeof(struct alpc_receive_reply) == 64 );
+ C_ASSERT( offsetof(struct alpc_disconnect_request, handle) == 12 );
+ C_ASSERT( sizeof(struct alpc_disconnect_request) == 16 );
+ C_ASSERT( offsetof(struct alpc_query_info_request, handle) == 12 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index dde20add33a29605136d3be5a133ac1bd9602b7d..0dc5ebcfeca4db323777759822ffb8ba3e2d7a61 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3619,6 +3619,7 @@ static void dump_alpc_receive_reply( const struct alpc_receive_reply *req )
+     fprintf( stderr, ", sequence=%08x", req->sequence );
+     fprintf( stderr, ", msg_handle=%04x", req->msg_handle );
+     fprintf( stderr, ", refused=%d", req->refused );
++    fprintf( stderr, ", wait=%04x", req->wait );
+     fprintf( stderr, ", size=%u", req->size );
+     dump_varargs_bytes( ", data=", cur_size );
+ }

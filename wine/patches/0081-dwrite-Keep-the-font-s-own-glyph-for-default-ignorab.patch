@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 11:58:40 +0530
+Subject: [PATCH] dwrite: Keep the font's own glyph for default ignorable
+ characters.
+
+Replacing missing ones with a space broke the analyzer tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dwrite/opentype.c b/dlls/dwrite/opentype.c
+index c86aed1f47fb3372c865faff86fbd672947cf501..6bf07d2ea88e5f38aada043ea238edd04671c441 100644
+--- a/dlls/dwrite/opentype.c
++++ b/dlls/dwrite/opentype.c
+@@ -6321,12 +6321,6 @@ static void opentype_get_nominal_glyphs(struct scriptshaping_context *context, c
+         if (opentype_is_default_ignorable(codepoint))
+         {
+             context->glyph_infos[g].props |= GLYPH_PROP_IGNORABLE;
+-            /* Such characters stay invisible when the font has no glyph for them. */
+-            if (!context->u.buffer.glyphs[g])
+-            {
+-                context->u.buffer.glyphs[g] = font->get_glyph(context->cache->context, ' ');
+-                context->u.buffer.glyph_props[g].isZeroWidthSpace = 1;
+-            }
+             if (codepoint == 0x200d)
+                 context->glyph_infos[g].props |= GLYPH_PROP_ZWJ;
+             else if (codepoint == 0x200c)

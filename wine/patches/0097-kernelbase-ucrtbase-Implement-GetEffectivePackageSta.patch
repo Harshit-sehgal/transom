@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Sat, 19 Dec 2026 00:33:59 +0530
+Subject: [PATCH] kernelbase, ucrtbase: Implement
+ GetEffectivePackageStatusForUserSid and _invoke_watson.
+
+
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index 396b0b5d8287a043b74a3bcb8df7a58c69962115..7a344b78d29b9c7d700da0398065f5dce0a194b6 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -529,6 +529,7 @@
+ @ stdcall GetDynamicTimeZoneInformation(ptr)
+ @ stdcall GetDynamicTimeZoneInformationEffectiveYears(ptr ptr ptr)
+ @ stdcall GetEffectivePackageStatusForUser(ptr wstr ptr)
++@ stdcall GetEffectivePackageStatusForUserSid(ptr wstr ptr) GetEffectivePackageStatusForUser
+ # @ stub GetEightBitStringToUnicodeSizeRoutine
+ # @ stub GetEightBitStringToUnicodeStringRoutine
+ @ stdcall -ret64 -arch=i386,x86_64 GetEnabledXStateFeatures()
+diff --git a/dlls/msvcrt/errno.c b/dlls/msvcrt/errno.c
+index e011eff46aab967c096875e9885be51d2c0884b0..259d7ec9b4bf0ae4bbbe155a28a12868680b46ca 100644
+--- a/dlls/msvcrt/errno.c
++++ b/dlls/msvcrt/errno.c
+@@ -499,6 +499,17 @@ void CDECL _invalid_parameter_noinfo_noreturn(void)
+     _exit( STATUS_INVALID_CRUNTIME_PARAMETER );
+ }
+ 
++/*********************************************************************
++ * _invoke_watson (UCRTBASE.@)
++ */
++void CDECL DECLSPEC_NORETURN _invoke_watson( const wchar_t *expr, const wchar_t *func,
++        const wchar_t *file, unsigned int line, uintptr_t reserved )
++{
++    ERR( "%s:%u %s: %s %Ix\n", debugstr_w(file), line, debugstr_w(func), debugstr_w(expr), reserved );
++    RaiseException( STATUS_INVALID_CRUNTIME_PARAMETER, EXCEPTION_NONCONTINUABLE, 0, NULL );
++    _exit( STATUS_INVALID_CRUNTIME_PARAMETER );
++}
++
+ /*********************************************************************
+  * _get_invalid_parameter_handler (MSVCR80.@)
+  */
+diff --git a/dlls/ucrtbase/ucrtbase.spec b/dlls/ucrtbase/ucrtbase.spec
+index bf8ee1b8daad8483f286655f07838f4951dc0a0e..91d135009982cdbc41fd10ad3cdc4a0e98cba62a 100644
+--- a/dlls/ucrtbase/ucrtbase.spec
++++ b/dlls/ucrtbase/ucrtbase.spec
+@@ -430,7 +430,7 @@
+ @ cdecl _initterm_e(ptr ptr)
+ @ cdecl _invalid_parameter_noinfo()
+ @ cdecl _invalid_parameter_noinfo_noreturn()
+-@ stub _invoke_watson
++@ cdecl _invoke_watson(wstr wstr wstr long ptr)
+ @ stub _is_exception_typeof
+ @ cdecl _isalnum_l(long ptr)
+ @ cdecl _isalpha_l(long ptr)

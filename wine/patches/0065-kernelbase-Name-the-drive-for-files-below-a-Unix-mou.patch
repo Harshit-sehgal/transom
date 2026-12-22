@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 00:50:00 +0530
+Subject: [PATCH] kernelbase: Name the drive for files below a Unix mount point
+ in GetFinalPathNameByHandleW.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+index 7b0f0a6a39acdcefa52be664a21c8c746c725cc1..4948c259d5d146b72216f3e4f5f0897c98ef1f85 100644
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -1979,6 +1979,9 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetFinalPathNameByHandleW( HANDLE file, LPWSTR pa
+             SetLastError( ERROR_GEN_FAILURE );
+             goto done;
+         }
++        /* a Unix mount point looks like a mounted folder, but has no volume of its own: name the drive instead */
++        if (drive_part_len > 3 && drive_part[1] == ':') drive_part_len = 3;
++        drive_part[drive_part_len] = 0;
+     }
+ 
+     if (flags == VOLUME_NAME_NONE)

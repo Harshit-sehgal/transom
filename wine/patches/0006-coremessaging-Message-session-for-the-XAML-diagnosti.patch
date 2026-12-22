@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 04:35:05 +0530
+Subject: [PATCH] coremessaging: Message session for the XAML diagnostics port;
+ add microsoft.internal.frameworkudk.system; twinapi.appcore: three more
+ private slots.
+
+
+diff --git a/configure.ac b/configure.ac
+index c4bf9aa6f4118e427126d308b2ac72bac5446dba..62163d6f1f713c785175b62b4073f68ce16ce92b 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2834,6 +2834,7 @@ WINE_CONFIG_MAKEFILE(dlls/mfsrcsnk)
+ WINE_CONFIG_MAKEFILE(dlls/mfsrcsnk/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mfwmaaec)
+ WINE_CONFIG_MAKEFILE(dlls/mgmtapi)
++WINE_CONFIG_MAKEFILE(dlls/microsoft.internal.frameworkudk.system)
+ WINE_CONFIG_MAKEFILE(dlls/midimap)
+ WINE_CONFIG_MAKEFILE(dlls/mlang)
+ WINE_CONFIG_MAKEFILE(dlls/mlang/tests)
+diff --git a/dlls/coremessaging/coremessaging.spec b/dlls/coremessaging/coremessaging.spec
+index fb98c802077b2c694cc2c75e88844a545c21430c..3bc2c0e54737a51d84cb8a2d4b4e2e07892a5460 100644
+--- a/dlls/coremessaging/coremessaging.spec
++++ b/dlls/coremessaging/coremessaging.spec
+@@ -8,7 +8,7 @@
+ @ stub CoreUICallSendVaList
+ @ stub CoreUIConfigureTestHost
+ @ stub CoreUIConfigureUserIntegration
+-@ stub CoreUICreate
++@ stdcall CoreUICreate(ptr)
+ @ stub CoreUICreateAnonymousStream
+ @ stub CoreUICreateEx
+ @ stub CoreUIInitializeTestService
+diff --git a/dlls/coremessaging/main.c b/dlls/coremessaging/main.c
+index 6fa2e282be44c8986bc4a4bc293652d0ba6b50b5..a3e035ec5f635b38b3896b7f92217c2e27fd92d7 100644
+--- a/dlls/coremessaging/main.c
++++ b/dlls/coremessaging/main.c
+@@ -285,3 +285,317 @@ HRESULT WINAPI CreateDispatcherQueueController( DispatcherQueueOptions options,
+     TRACE( "created IDispatcherQueueController %p.\n", *queue_controller );
+     return S_OK;
+ }
++
++/* A message session which never delivers anything. The interfaces are private and undocumented; only the
++ * methods below were seen in use, by the Windows App SDK's VisualDiagnosticsPort_Register, which announces
++ * the process to Visual Studio and which XAML does not start without. Everything else fails loudly. */
++static const IID IID_message_session = {0x4b2edab9, 0x129b, 0x4733, {0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce}};
++static const IID IID_session_endpoint = {0xfcd9d50d, 0x0902, 0x4a2d, {0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0}};
++static const IID IID_session_registrar = {0x37a94c05, 0x1aa6, 0x4cea, {0x90, 0x49, 0x08, 0x3b, 0xba, 0x05, 0x5c, 0xec}};
++
++struct session_object
++{
++    IUnknown IUnknown_iface;
++    const IID *iid;
++    LONG ref;
++};
++
++static struct session_object *impl_from_session( IUnknown *iface )
++{
++    return CONTAINING_RECORD( iface, struct session_object, IUnknown_iface );
++}
++
++static HRESULT WINAPI session_object_QueryInterface( IUnknown *iface, REFIID iid, void **out )
++{
++    struct session_object *impl = impl_from_session( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, impl->iid ))
++    {
++        IUnknown_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI session_object_AddRef( IUnknown *iface )
++{
++    return InterlockedIncrement( &impl_from_session( iface )->ref );
++}
++
++static ULONG WINAPI session_object_Release( IUnknown *iface )
++{
++    struct session_object *impl = impl_from_session( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT session_object_create( const void *vtbl, const IID *iid, void **out )
++{
++    struct session_object *impl;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IUnknown_iface.lpVtbl = vtbl;
++    impl->iid = iid;
++    impl->ref = 1;
++    *out = &impl->IUnknown_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI session_unknown3( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown4( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown5( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown6( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown7( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown8( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown9( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown10( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown11( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown12( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown13( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown14( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown15( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown16( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown17( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown18( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown19( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown20( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown21( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown22( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown23( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown24( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown25( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown26( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown27( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown28( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown29( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown30( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_unknown31( IUnknown *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static const void *const session_endpoint_vtbl[] =
++{
++    session_object_QueryInterface,
++    session_object_AddRef,
++    session_object_Release,
++        session_unknown3, session_unknown4, session_unknown5, session_unknown6, session_unknown7,
++    session_unknown8, session_unknown9, session_unknown10, session_unknown11, session_unknown12,
++    session_unknown13, session_unknown14, session_unknown15, session_unknown16, session_unknown17,
++    session_unknown18, session_unknown19, session_unknown20, session_unknown21, session_unknown22,
++    session_unknown23, session_unknown24, session_unknown25, session_unknown26, session_unknown27,
++    session_unknown28, session_unknown29, session_unknown30, session_unknown31,
++};
++
++static HRESULT WINAPI session_registrar_register( IUnknown *iface, void *handler, void *context, UINT32 flags )
++{
++    FIXME( "iface %p, handler %p, context %p, flags %#x: nobody will ever connect.\n", iface, handler, context, flags );
++    return S_OK;
++}
++
++static const void *const session_registrar_vtbl[] =
++{
++    session_object_QueryInterface,
++    session_object_AddRef,
++    session_object_Release,
++        session_unknown3, session_unknown4,
++    session_registrar_register,
++        session_unknown6, session_unknown7, session_unknown8, session_unknown9, session_unknown10,
++    session_unknown11, session_unknown12, session_unknown13, session_unknown14, session_unknown15,
++    session_unknown16, session_unknown17, session_unknown18, session_unknown19, session_unknown20,
++    session_unknown21, session_unknown22, session_unknown23, session_unknown24, session_unknown25,
++    session_unknown26, session_unknown27, session_unknown28, session_unknown29, session_unknown30,
++    session_unknown31,
++};
++
++static HRESULT WINAPI session_get_registrar( IUnknown *iface, void **out )
++{
++    TRACE( "iface %p, out %p.\n", iface, out );
++    return session_object_create( session_registrar_vtbl, &IID_session_registrar, out );
++}
++
++static HRESULT WINAPI session_create_endpoint( IUnknown *iface, void *host, void **out )
++{
++    TRACE( "iface %p, host %p, out %p.\n", iface, host, out );
++    return session_object_create( session_endpoint_vtbl, &IID_session_endpoint, out );
++}
++
++static HRESULT WINAPI session_unknown12_ok( IUnknown *iface, void *arg1, void *arg2 )
++{
++    FIXME( "iface %p, arg1 %p, arg2 %p semi-stub!\n", iface, arg1, arg2 );
++    return S_OK;
++}
++
++static const void *const session_vtbl[] =
++{
++    session_object_QueryInterface,
++    session_object_AddRef,
++    session_object_Release,
++    session_get_registrar,
++        session_unknown4, session_unknown5, session_unknown6, session_unknown7,
++    session_create_endpoint,
++        session_unknown9, session_unknown10, session_unknown11,
++        session_unknown12_ok,
++        session_unknown13, session_unknown14, session_unknown15, session_unknown16, session_unknown17,
++    session_unknown18, session_unknown19, session_unknown20, session_unknown21, session_unknown22,
++    session_unknown23, session_unknown24, session_unknown25, session_unknown26, session_unknown27,
++    session_unknown28, session_unknown29, session_unknown30, session_unknown31,
++};
++
++/***********************************************************************
++ *              CoreUICreate (coremessaging.@)
++ */
++HRESULT WINAPI CoreUICreate( void **session )
++{
++    FIXME( "session %p semi-stub!\n", session );
++    return session_object_create( session_vtbl, &IID_message_session, session );
++}
+diff --git a/dlls/microsoft.internal.frameworkudk.system/Makefile.in b/dlls/microsoft.internal.frameworkudk.system/Makefile.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..186b24e9026eccd50c3a2db2bb781b22595d5399
+--- /dev/null
++++ b/dlls/microsoft.internal.frameworkudk.system/Makefile.in
+@@ -0,0 +1,4 @@
++MODULE    = microsoft.internal.frameworkudk.system.dll
++
++SOURCES = \
++	main.c
+diff --git a/dlls/microsoft.internal.frameworkudk.system/main.c b/dlls/microsoft.internal.frameworkudk.system/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9dce475663853ed5bc4548e50baa0d1ccb31697
+--- /dev/null
++++ b/dlls/microsoft.internal.frameworkudk.system/main.c
+@@ -0,0 +1,37 @@
++/*
++ * System half of the Windows App SDK's framework UDK
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(frameworkudk);
++
++/***********************************************************************
++ *           GetFunctionTableById (microsoft.internal.frameworkudk.system.@)
++ *
++ * The Windows App SDK falls back to its own tables for the ones missing here.
++ */
++void * WINAPI GetFunctionTableById( UINT32 id, UINT32 *size, UINT32 *version )
++{
++    FIXME( "id %u, size %p (%u), version %p (%u).\n", id, size, size ? *size : 0, version, version ? *version : 0 );
++    return NULL;
++}
+diff --git a/dlls/microsoft.internal.frameworkudk.system/microsoft.internal.frameworkudk.system.spec b/dlls/microsoft.internal.frameworkudk.system/microsoft.internal.frameworkudk.system.spec
+new file mode 100644
+index 0000000000000000000000000000000000000000..25197a8caba1a4a507eb8fd3e681b99df35fa93e
+--- /dev/null
++++ b/dlls/microsoft.internal.frameworkudk.system/microsoft.internal.frameworkudk.system.spec
+@@ -0,0 +1 @@
++@ stdcall GetFunctionTableById(long ptr ptr)
+diff --git a/dlls/twinapi.appcore/core_application.c b/dlls/twinapi.appcore/core_application.c
+index 34d0bddaca6600a7b4e140947baeccd54d5c6e4e..f8b47ca2861cfabeb56cef3d1cae18aca07fe524 100644
+--- a/dlls/twinapi.appcore/core_application.c
++++ b/dlls/twinapi.appcore/core_application.c
+@@ -44,6 +44,9 @@ typedef struct IStaticLifetimeVtbl
+     HRESULT (WINAPI *unknown10)( IStaticLifetime *iface );
+     HRESULT (WINAPI *add_FinalUnhandledErrorDetected)( IStaticLifetime *iface, IUnknown *handler, EventRegistrationToken *token );
+     HRESULT (WINAPI *remove_FinalUnhandledErrorDetected)( IStaticLifetime *iface, EventRegistrationToken token );
++    HRESULT (WINAPI *unknown13)( IStaticLifetime *iface );
++    HRESULT (WINAPI *unknown14)( IStaticLifetime *iface );
++    HRESULT (WINAPI *unknown15)( IStaticLifetime *iface );
+ } IStaticLifetimeVtbl;
+ struct IStaticLifetime
+ {
+@@ -321,6 +324,24 @@ static HRESULT WINAPI static_lifetime_remove_FinalUnhandledErrorDetected( IStati
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI static_lifetime_unknown13( IStaticLifetime *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_unknown14( IStaticLifetime *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_unknown15( IStaticLifetime *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
+ static const IStaticLifetimeVtbl static_lifetime_vtbl =
+ {
+     static_lifetime_QueryInterface,
+@@ -338,6 +359,9 @@ static const IStaticLifetimeVtbl static_lifetime_vtbl =
+     static_lifetime_unknown10,
+     static_lifetime_add_FinalUnhandledErrorDetected,
+     static_lifetime_remove_FinalUnhandledErrorDetected,
++    static_lifetime_unknown13,
++    static_lifetime_unknown14,
++    static_lifetime_unknown15,
+ };
+ 
+ static struct factory factory =

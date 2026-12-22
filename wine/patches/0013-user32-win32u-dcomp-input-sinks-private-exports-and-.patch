@@ -1,0 +1,1777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 05:21:17 +0530
+Subject: [PATCH] user32, win32u, dcomp: input sinks, private exports and
+ device surfaces for WinUI 3
+
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 5399d7ae55c59c3037bac0c79a3d5dc4358238ad..d5c5f6655cb682126aaa9eba8a5065093135f8a2 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -30,6 +30,7 @@ struct composition_device
+     IDCompositionDeviceUnknown IDCompositionDeviceUnknown_iface;
+     IDCompositionDevice5 IDCompositionDevice5_iface;
+     IDCompositionDeviceInternal IDCompositionDeviceInternal_iface;
++    IUnknown *rendering_device; /* what DCompositionCreateDevice*() was given, may be NULL */
+     IDCompositionSurfaceUnknown *drawing_surface;
+     struct list targets;
+     struct list surfaces;       /* composition_surface.device_entry */
+diff --git a/dlls/dcomp/dcomp_private_iface.idl b/dlls/dcomp/dcomp_private_iface.idl
+index e3ad5bd3ee65c3056494a59b4a23fa98350ff8ce..3e19e4c3159e7b9df6efdedd32fb6739537b6fea 100644
+--- a/dlls/dcomp/dcomp_private_iface.idl
++++ b/dlls/dcomp/dcomp_private_iface.idl
+@@ -88,7 +88,10 @@ interface IDCompositionDeviceUnknown : IDCompositionDesktopDevicePartner
+     HRESULT Unknown39();
+     HRESULT Unknown40();
+     HRESULT Unknown41();
+-    HRESULT Unknown42();
++    /* Slot 71, used on {ca67b562-1c32-4017-9dd9-3d4b7e2510aa} by Microsoft.UI.Windowing.Core for each
++     * top-level window: CreateTargetForHwnd() with flags (0x5a) and a pointer that is left alone. */
++    HRESULT CreateTargetForHwnd2([in] HWND hwnd, [out] IDCompositionTarget **target,
++            [in] UINT_PTR flags, [in] void *unknown);
+     HRESULT Unknown43();
+     HRESULT Unknown44();
+     HRESULT Unknown45();
+@@ -162,7 +165,7 @@ interface IDCompositionDeviceUnknown : IDCompositionDesktopDevicePartner
+ ]
+ interface IDCompositionDeviceInternal : IUnknown
+ {
+-    HRESULT HintSize();
++    HRESULT HintSize([in] UINT width, [in] UINT height);
+     HRESULT HintTiles();
+     HRESULT SetCommitCompletionEvent([in] HANDLE event);
+     HRESULT TelemetrySetApplicationId();
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 4f25748fe7bbf5ee21e5a26ded89559661f14f3e..a3da30e88d8e2dd4892539ce80ab9cd3f9f52672 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -66,6 +66,9 @@ struct completion_event_entry
+  * the callers here go (FrameworkUdk's CCompositionBatchQuery uses slots 45/46). */
+ DEFINE_GUID(IID_IDCompositionDesktopDevicePartner3, 0x28d6ad3d, 0xee2a, 0x4bcd, 0x94,0x19, 0x7d,0x54,0x80,0x04,0x35,0xb1);
+ 
++/* Microsoft.UI.Windowing.Core's title bar: again the same object, it calls slot 71. */
++DEFINE_GUID(IID_IDCompositionDesktopDevicePartner6, 0xca67b562, 0x1c32, 0x4017, 0x9d,0xd9, 0x3d,0x4b,0x7e,0x25,0x10,0xaa);
++
+ static CRITICAL_SECTION dcomp_cs;
+ static CRITICAL_SECTION_DEBUG dcomp_debug =
+ {
+@@ -116,6 +119,7 @@ static HRESULT STDMETHODCALLTYPE device_QueryInterface(IDCompositionDevice *ifac
+                   || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)))
+               || IsEqualGUID(iid, &IID_IDCompositionDesktopDevicePartner)
+               || IsEqualGUID(iid, &IID_IDCompositionDesktopDevicePartner3)
++              || IsEqualGUID(iid, &IID_IDCompositionDesktopDevicePartner6)
+               || IsEqualGUID(iid, &IID_IDCompositionDeviceUnknown))
+     {
+         IUnknown_AddRef(&device->IDCompositionDeviceUnknown_iface);
+@@ -168,6 +172,8 @@ static ULONG STDMETHODCALLTYPE device_Release(IDCompositionDevice *iface)
+         dcomp_lock();
+         list_remove(&device->global_entry);
+         dcomp_unlock();
++        if (device->rendering_device)
++            IUnknown_Release(device->rendering_device);
+         free(device);
+     }
+ 
+@@ -1502,13 +1508,30 @@ static HRESULT STDMETHODCALLTYPE device_CreateVisual(IDCompositionDevice *iface,
+     return create_visual(1, &IID_IDCompositionVisual, (void **)visual);
+ }
+ 
++/* A surface drawn with the device's own rendering device. */
++static HRESULT create_device_surface(struct composition_device *device, UINT width, UINT height,
++        DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionSurface **surface)
++{
++    IDCompositionSurfaceFactory *factory;
++    HRESULT hr;
++
++    if (FAILED(hr = create_surface_factory(device, device->rendering_device, &factory)))
++        return hr;
++    /* the surface keeps the factory alive */
++    hr = IDCompositionSurfaceFactory_CreateSurface(factory, width, height, pixel_format, alpha_mode, surface);
++    IDCompositionSurfaceFactory_Release(factory);
++    return hr;
++}
++
+ static HRESULT STDMETHODCALLTYPE device_CreateSurface(IDCompositionDevice *iface,
+         UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
+         IDCompositionSurface **surface)
+ {
+-    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++    TRACE("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p.\n", iface,
+             width, height, pixel_format, alpha_mode, surface);
+-    return E_NOTIMPL;
++
++    return create_device_surface(impl_from_IDCompositionDevice(iface), width, height, pixel_format,
++            alpha_mode, surface);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE device_CreateVirtualSurface(IDCompositionDevice *iface,
+@@ -1749,9 +1772,11 @@ static HRESULT STDMETHODCALLTYPE desktop_device_CreateSurface(IDCompositionDevic
+         UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
+         IDCompositionSurface **surface)
+ {
+-    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++    TRACE("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p.\n", iface,
+             width, height, pixel_format, alpha_mode, surface);
+-    return E_NOTIMPL;
++
++    return create_device_surface(impl_from_IDCompositionDeviceUnknown(iface), width, height, pixel_format,
++            alpha_mode, surface);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE desktop_device_CreateVirtualSurface(IDCompositionDeviceUnknown *iface,
+@@ -2269,10 +2294,14 @@ static HRESULT STDMETHODCALLTYPE desktop_device_Unknown41(IDCompositionDeviceUnk
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE desktop_device_Unknown42(IDCompositionDeviceUnknown *iface)
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateTargetForHwnd2(IDCompositionDeviceUnknown *iface,
++        HWND hwnd, IDCompositionTarget **target, UINT_PTR flags, void *unknown)
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    struct composition_device *device = impl_from_IDCompositionDeviceUnknown(iface);
++
++    TRACE("iface %p, hwnd %p, target %p, flags %#Ix, unknown %p.\n", iface, hwnd, target, flags, unknown);
++
++    return IDCompositionDevice_CreateTargetForHwnd(&device->IDCompositionDevice_iface, hwnd, FALSE, target);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE desktop_device_Unknown43(IDCompositionDeviceUnknown *iface)
+@@ -2695,7 +2724,7 @@ static const struct IDCompositionDeviceUnknownVtbl desktop_device_vtbl =
+     desktop_device_Unknown39,
+     desktop_device_Unknown40,
+     desktop_device_Unknown41,
+-    desktop_device_Unknown42,
++    desktop_device_CreateTargetForHwnd2,
+     desktop_device_Unknown43,
+     desktop_device_Unknown44,
+     desktop_device_Unknown45,
+@@ -3146,10 +3175,11 @@ static HRESULT device_internal_set_commit_completion_event(struct composition_de
+     return S_OK;
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE device_internal_HintSize(IDCompositionDeviceInternal *iface)
++static HRESULT STDMETHODCALLTYPE device_internal_HintSize(IDCompositionDeviceInternal *iface, UINT width, UINT height)
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    /* Only a hint. */
++    TRACE("iface %p, width %u, height %u.\n", iface, width, height);
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE device_internal_HintTiles(IDCompositionDeviceInternal *iface)
+@@ -3251,7 +3281,7 @@ static const struct IDCompositionDeviceInternalVtbl device_internal_vtbl =
+     device_internal_CreateSlateVirtualMonitorCaptureRenderTarget,
+ };
+ 
+-static HRESULT create_device(int version, REFIID iid, void **out)
++static HRESULT create_device(int version, IUnknown *rendering_device, REFIID iid, void **out)
+ {
+     struct composition_device *device;
+     HRESULT hr;
+@@ -3272,6 +3302,8 @@ static HRESULT create_device(int version, REFIID iid, void **out)
+     device->IDCompositionDeviceUnknown_iface.lpVtbl = &desktop_device_vtbl;
+     device->IDCompositionDevice5_iface.lpVtbl = &device5_vtbl;
+     device->IDCompositionDeviceInternal_iface.lpVtbl = &device_internal_vtbl;
++    if ((device->rendering_device = rendering_device))
++        IUnknown_AddRef(rendering_device);
+     device->batch_id = 1;
+     device->version = version;
+     device->ref = 1;
+@@ -3287,7 +3319,7 @@ HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, vo
+     if (!IsEqualIID(iid, &IID_IDCompositionDevice))
+         return E_NOINTERFACE;
+ 
+-    return create_device(1, iid, device);
++    return create_device(1, (IUnknown *)dxgi_device, iid, device);
+ }
+ 
+ HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid, void **device)
+@@ -3298,7 +3330,7 @@ HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid,
+             && !IsEqualIID(iid, &IID_IDCompositionDesktopDevice))
+         return E_NOINTERFACE;
+ 
+-    return create_device(2, iid, device);
++    return create_device(2, rendering_device, iid, device);
+ }
+ 
+ HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)
+@@ -3312,7 +3344,7 @@ HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid,
+             && !IsEqualIID(iid, &IID_IDCompositionDesktopDevice))
+         return E_NOINTERFACE;
+ 
+-    return create_device(3, iid, device);
++    return create_device(3, rendering_device, iid, device);
+ }
+ 
+ /* dcomp.dll ordinal 1038.
+@@ -3340,7 +3372,7 @@ HRESULT WINAPI DCompositionCreateTargetFromSharedVisualHandle(HANDLE shared_visu
+         return E_INVALIDARG;
+ 
+     *target = NULL;
+-    if (FAILED(hr = create_device(3, &IID_IDCompositionDevice, (void **)&dcomp_device)))
++    if (FAILED(hr = create_device(3, NULL, &IID_IDCompositionDevice, (void **)&dcomp_device)))
+         return hr;
+ 
+     hr = create_target_from_shared_visual_handle(impl_from_IDCompositionDevice(dcomp_device),
+diff --git a/dlls/gdi32/gdi32.spec b/dlls/gdi32/gdi32.spec
+index 207549ff826b0827f57e350340d19ed056fed90f..b752e0fcee6b3db267142f0a7598270b9a3ec38e 100644
+--- a/dlls/gdi32/gdi32.spec
++++ b/dlls/gdi32/gdi32.spec
+@@ -570,7 +570,7 @@
+ @ stdcall ScriptString_pLogAttr(ptr)
+ @ stdcall ScriptString_pSize(ptr)
+ @ stdcall ScriptString_pcOutChars(ptr)
+-# @ stub ScriptSubstituteSingleGlyph
++@ stdcall ScriptSubstituteSingleGlyph(ptr ptr ptr long long long long long ptr)
+ @ stdcall ScriptTextOut(ptr ptr long long long ptr ptr ptr long ptr long ptr ptr ptr)
+ @ stdcall ScriptXtoCP(long long long ptr ptr ptr ptr ptr ptr)
+ @ stub SelectBrushLocal
+diff --git a/dlls/gdi32/uniscribe/usp10.c b/dlls/gdi32/uniscribe/usp10.c
+index 2880a5f1434ef786f967355bdbd5acb50a2e48ce..53504b220af39a3cef473e67652ac4e551efa041 100644
+--- a/dlls/gdi32/uniscribe/usp10.c
++++ b/dlls/gdi32/uniscribe/usp10.c
+@@ -4063,3 +4063,24 @@ HRESULT WINAPI ScriptGetFontAlternateGlyphs( HDC hdc, SCRIPT_CACHE *sc, SCRIPT_A
+ 
+     return E_NOTIMPL;
+ }
++
++/***********************************************************************
++ *      ScriptSubstituteSingleGlyph (USP10.@)
++ *
++ * Apply one OpenType feature to a single glyph. WinUIEdit.dll (the WinUI 3 TextBox)
++ * imports it, and usp10.dll used to forward it to an export that did not exist here,
++ * which made that DLL unloadable. Until the feature lookup is wired to the OpenType
++ * tables, return the glyph unchanged: a legal answer meaning "no substitution".
++ */
++HRESULT WINAPI ScriptSubstituteSingleGlyph( HDC hdc, SCRIPT_CACHE *psc, SCRIPT_ANALYSIS *psa,
++                                            OPENTYPE_TAG tagScript, OPENTYPE_TAG tagLangSys,
++                                            OPENTYPE_TAG tagFeature, LONG lParameter,
++                                            WORD wGlyphId, WORD *pwOutGlyphId )
++{
++    FIXME( "%p, %p, %p, %s, %s, %s, %ld, %u, %p: semi-stub, no substitution\n", hdc, psc, psa,
++           debugstr_an( (char *)&tagScript, 4 ), debugstr_an( (char *)&tagLangSys, 4 ),
++           debugstr_an( (char *)&tagFeature, 4 ), lParameter, wGlyphId, pwOutGlyphId );
++    if (!pwOutGlyphId) return E_INVALIDARG;
++    *pwOutGlyphId = wGlyphId;
++    return S_OK;
++}
+diff --git a/dlls/user32/input.c b/dlls/user32/input.c
+index ccba4d6a19babad8436608fed42d8ed058c53ef7..04d8bc570e386a11e3d15ba2f0a3e48b06a20b4d 100644
+--- a/dlls/user32/input.c
++++ b/dlls/user32/input.c
+@@ -24,6 +24,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "user_private.h"
+ #include "dbt.h"
+ #include "wine/debug.h"
+@@ -889,22 +891,75 @@ HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE t
+ /***********************************************************************
+  *           DelegateInput (USER32.@)
+  *
+- * Undocumented. Function prototype might be wrong.
++ * Undocumented, exported by ordinal 2503 only. Routes the hardware input that
++ * would reach this process' composition input sink windows through a callback
++ * on another thread first. Microsoft.InputStateManager.dll (WinUI 3) calls it
++ * from InputSinkInfrastructure::MessageOnlyWindowRegistration with the thread
++ * id of its DelegatedMasterInputThread, a thunk that ends in
++ * DelegatedMasterInputThread::DelegateInputCallback( MSG * ), that thread
++ * object, its message-only window and flags 0x1000; the thunk swaps its two
++ * arguments, so the callback is called as callback( MSG *msg, void *context ).
++ * The callback returns the HDIOPTION for the message, or defers it and later
++ * releases it with HandleDelegatedInput().
+  */
+-UINT_PTR WINAPI DelegateInput(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6)
++UINT_PTR WINAPI DelegateInput( DWORD thread_id, void *callback, void *context, HWND hwnd,
++                               DWORD flags, DWORD reserved )
+ {
+-    FIXME( "p1 %p p2 %p p3 %p p4 %p p5 %p p6 %p stub!\n", p1, p2, p3, p4, p5, p6 );
+-    return 1;
++    struct delegate_input_params params;
++
++    TRACE( "thread_id %04lx, callback %p, context %p, hwnd %p, flags %#lx, reserved %#lx\n",
++           thread_id, callback, context, hwnd, flags, reserved );
++
++    params.thread_id = thread_id;
++    params.callback = (UINT_PTR)callback;
++    params.context = (UINT_PTR)context;
++    params.flags = flags;
++    return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_DelegateInput );
+ }
+ 
+ /***********************************************************************
+  *           UndelegateInput (USER32.@)
+  *
+- * Undocumented. Function prototype might be wrong.
++ * Undocumented, exported by ordinal 2504 only.
++ */
++void WINAPI UndelegateInput( void *p1, void *p2 )
++{
++    TRACE( "p1 %p p2 %p\n", p1, p2 );
++    NtUserCallHwndParam( 0, 0, NtUserCallHwndParam_UndelegateInput );
++}
++
++/***********************************************************************
++ *           HandleDelegatedInput (USER32.@)
++ *
++ * Undocumented, exported by ordinal 2505 only. Releases a message that the
++ * DelegateInput() callback deferred, with the HDIOPTION decided for it.
++ * Microsoft.InputStateManager.dll's DelegatedMasterInputThread::
++ * CheckDelegatedInputQueue() fail-fasts on a zero return for every message
++ * but WM_POINTERROUTEDAWAY.
+  */
+-void WINAPI UndelegateInput(void *p1, void *p2)
++BOOL WINAPI HandleDelegatedInput( const MSG *msg, UINT option )
+ {
+-    FIXME( "p1 %p p2 %p stub!\n", p1, p2 );
++    struct handle_delegated_input_params params = { .msg = msg, .option = option };
++
++    TRACE( "msg %p (hwnd %p, message %#x), option %#x\n", msg, msg ? msg->hwnd : NULL,
++           msg ? msg->message : 0, option );
++
++    if (!msg) return FALSE;
++    return NtUserCallHwndParam( msg->hwnd, (UINT_PTR)&params, NtUserCallHwndParam_HandleDelegatedInput );
++}
++
++/* win32u calls this on the delegate thread for every delegated message */
++NTSTATUS WINAPI User32CallDelegatedInput( void *args, ULONG size )
++{
++    struct delegated_input_params *params = args;
++    LRESULT (WINAPI *callback)( MSG *msg, void *context ) = (void *)(UINT_PTR)params->callback;
++    LRESULT result;
++
++    TRACE( "callback %p, context %p, hwnd %p, message %#x\n", callback, (void *)(UINT_PTR)params->context,
++           params->msg.hwnd, params->msg.message );
++
++    result = callback( &params->msg, (void *)(UINT_PTR)params->context );
++    return NtCallbackReturn( &result, sizeof(result), STATUS_SUCCESS );
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/user32/misc.c b/dlls/user32/misc.c
+index 7fc6d885ed998908456458f70f33363ce07b0b06..a0cf872f8dc4adb75f79e5a64efc6052de8ad0c3 100644
+--- a/dlls/user32/misc.c
++++ b/dlls/user32/misc.c
+@@ -597,3 +597,29 @@ LRESULT WINAPI ImeWndProcW( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam )
+     if (!imm_ime_wnd_proc) return DefWindowProcW(hwnd, msg, wParam, lParam);
+     return imm_ime_wnd_proc( hwnd, msg, wParam, lParam, FALSE );
+ }
++
++/***********************************************************************
++ *           IsWindowInDestroy (USER32.@)
++ *
++ * Undocumented: whether the window is currently inside WM_DESTROY
++ * processing.
++ */
++BOOL WINAPI IsWindowInDestroy( HWND hwnd )
++{
++    FIXME( "hwnd %p semi-stub!\n", hwnd );
++    return FALSE;
++}
++
++/***********************************************************************
++ *           IsShellManagedWindow (USER32.2574)
++ *
++ * Unnamed private export: whether the window belongs to a z-band managed
++ * by the shell. FrameworkUdk's PlatformFunctions::IsShellManagedHwnd()
++ * resolves it from ext-ms-win-ntuser-private-l1-1-1 by ordinal and treats
++ * the result as a BOOL. No Wine window is shell-managed.
++ */
++BOOL WINAPI IsShellManagedWindow( HWND hwnd )
++{
++    TRACE( "hwnd %p.\n", hwnd );
++    return FALSE;
++}
+diff --git a/dlls/user32/sysparams.c b/dlls/user32/sysparams.c
+index da0e9f41374292815c18ca622fa9beda676abb7d..74fd2c6d856ffdabad5f97e92a40c6bef548895e 100644
+--- a/dlls/user32/sysparams.c
++++ b/dlls/user32/sysparams.c
+@@ -761,6 +761,54 @@ BOOL WINAPI IsValidDpiAwarenessContext( DPI_AWARENESS_CONTEXT context )
+     return is_valid_dpi_awareness_context( value, 0 );
+ }
+ 
++/* the DPI a screen coordinate is expressed in for a given awareness context.
++ * Wine scales coordinates of DPI unaware threads only, everything else uses
++ * the raw, physical coordinates. */
++static UINT screen_dpi_from_context( DPI_AWARENESS_CONTEXT context )
++{
++    UINT value = get_ntuser_dpi_context( context );
++
++    if (!is_valid_dpi_awareness_context( value, 0 )) return 0;
++    if (NTUSER_DPI_CONTEXT_GET_AWARENESS( value ) == DPI_AWARENESS_UNAWARE) return USER_DEFAULT_SCREEN_DPI;
++    return system_dpi ? system_dpi : USER_DEFAULT_SCREEN_DPI;
++}
++
++/***********************************************************************
++ *              User32ConvertPointBetweenDpiContexts   (USER32.@)
++ *
++ * Undocumented, exported by ordinal 2557 only (NtUserConvertPoint?). Converts a
++ * screen point expressed in the "from" DPI awareness context into the "to" one.
++ * Microsoft.UI.Windowing.Core's CTitleBar::ClientToWindowUnvirtualized and
++ * CTitleBar::WindowUnvirtualizedToClient call it while handling mouse input over
++ * the caption buttons.
++ */
++BOOL WINAPI User32ConvertPointBetweenDpiContexts( POINT *point, DPI_AWARENESS_CONTEXT to,
++                                                  DPI_AWARENESS_CONTEXT from )
++{
++    UINT dpi_to, dpi_from;
++
++    TRACE( "point %p, to %p, from %p\n", point, to, from );
++
++    if (!point)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    if (!(dpi_to = screen_dpi_from_context( to )) || !(dpi_from = screen_dpi_from_context( from )))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    if (dpi_to != dpi_from)
++    {
++        point->x = MulDiv( point->x, dpi_to, dpi_from );
++        point->y = MulDiv( point->y, dpi_to, dpi_from );
++    }
++    return TRUE;
++}
++
+ /***********************************************************************
+  *              SetProcessDPIAware   (USER32.@)
+  */
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index 63b8287fc4ed05db5eed388ecc0259e9c849f505..91902a492becc243d260985518dc15bf9b5644ce 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -16,7 +16,7 @@
+ 
+ 2503 stdcall DelegateInput(ptr ptr ptr ptr ptr ptr)  # NtUserDelegateInput
+ 2504 stdcall UndelegateInput(ptr ptr)  # NtUserUndelegateInput
+-2505 stub HandleDelegatedInput  # NtUserHandleDelegatedInput
++2505 stdcall HandleDelegatedInput(ptr long)  # NtUserHandleDelegatedInput
+ 2506 stub @
+ 2507 stub -noname SetAutoRotation  # NtUserSetAutoRotation
+ 2508 stub -noname PromotePointer  # NtUserPromotePointer
+@@ -68,7 +68,7 @@
+ 2554 stub @
+ 2555 stub @
+ 2556 stub -noname SetActivationFilter  # NtUserSetActivationFilter
+-2557 stub @
++2557 stdcall @(ptr ptr ptr) User32ConvertPointBetweenDpiContexts
+ 2558 stub @
+ 2559 stub -noname GetOwnerTransformedMonitorRect  # NtUserGetOwnerTransformedMonitorRect
+ 2560 stub @
+@@ -85,7 +85,7 @@
+ 2571 stdcall SetCoreWindow(long ptr)
+ 2572 stub @
+ 2573 stub @
+-2574 stub @
++2574 stdcall -noname IsShellManagedWindow(long)
+ 2575 stub @
+ 2576 stdcall SetCoreWindowPartner(long ptr)
+ 
+@@ -805,6 +805,7 @@
+ @ stdcall IsWindow(long)
+ @ stdcall IsWindowArranged(long)
+ @ stdcall IsWindowEnabled(long)
++@ stdcall IsWindowInDestroy(long)
+ # @ stub IsWindowInDestroy
+ @ stdcall IsWindowRedirectedForPrint(long)
+ @ stdcall IsWindowUnicode(long)
+diff --git a/dlls/user32/user_private.h b/dlls/user32/user_private.h
+index abb84b0e8802ec83ab5b84a7f34b4b8657f0c473..b7591251412de80d9e1d5c2458aeba0dc08cd086 100644
+--- a/dlls/user32/user_private.h
++++ b/dlls/user32/user_private.h
+@@ -90,6 +90,7 @@ extern void get_class_version( UNICODE_STRING *name, UNICODE_STRING *version, BO
+ 
+ NTSTATUS WINAPI User32CallEnumDisplayMonitor( void *args, ULONG size );
+ NTSTATUS WINAPI User32CallSendAsyncCallback( void *args, ULONG size );
++NTSTATUS WINAPI User32CallDelegatedInput( void *args, ULONG size );
+ NTSTATUS WINAPI User32CallWinEventHook( void *args, ULONG size );
+ NTSTATUS WINAPI User32CallWinProc( void *args, ULONG size );
+ NTSTATUS WINAPI User32CallWindowsHook( void *args, ULONG size );
+diff --git a/dlls/user32/win.c b/dlls/user32/win.c
+index bcf88ee21bd2b61e80dfa3358f738c14f17a5714..6f2c0fffd323a8e2965b53fdbfdbd18307d63bd8 100644
+--- a/dlls/user32/win.c
++++ b/dlls/user32/win.c
+@@ -1601,9 +1601,10 @@ BOOL WINAPI SetWindowDisplayAffinity(HWND hwnd, DWORD affinity)
+  */
+ BOOL WINAPI SetWindowCompositionAttribute(HWND hwnd, void *data)
+ {
+-    FIXME("(%p, %p): stub\n", hwnd, data);
+-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+-    return FALSE;
++    /* WinUI 3 (FrameworkUdk Theming_TryEnableHostBackdropBrush) turns FALSE into E_FAIL and
++     * XAML then fail-fasts on Window.SystemBackdrop; report success and keep no attribute. */
++    FIXME("(%p, %p): semi-stub, accepting\n", hwnd, data);
++    return TRUE;
+ }
+ 
+ /**********************************************************************
+diff --git a/dlls/usp10/usp10.spec b/dlls/usp10/usp10.spec
+index 70bce16902d6cb6ad93669f272e9dfaddaee8987..5ae238558a4cf014fe86eecaf615f6afbba7215b 100644
+--- a/dlls/usp10/usp10.spec
++++ b/dlls/usp10/usp10.spec
+@@ -36,7 +36,7 @@
+ @ stdcall ScriptString_pLogAttr(ptr) gdi32.ScriptString_pLogAttr
+ @ stdcall ScriptString_pSize(ptr) gdi32.ScriptString_pSize
+ @ stdcall ScriptString_pcOutChars(ptr) gdi32.ScriptString_pcOutChars
+-@ stdcall ScriptSubstituteSingleGlyph() gdi32.ScriptSubstituteSingleGlyph
++@ stdcall ScriptSubstituteSingleGlyph(ptr ptr ptr long long long long long ptr) gdi32.ScriptSubstituteSingleGlyph
+ @ stdcall ScriptTextOut(ptr ptr long long long ptr ptr ptr long ptr long ptr ptr ptr) gdi32.ScriptTextOut
+ @ stdcall ScriptXtoCP(long long long ptr ptr ptr ptr ptr ptr) gdi32.ScriptXtoCP
+ @ stdcall UspAllocCache() gdi32.UspAllocCache
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index b68618ab979da0b40c66cb881c3bd98cfbf50862..ec7225d4200edede0031cbce1807d220986c1ceb 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -671,6 +671,10 @@ NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc )
+  */
+ NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
+ {
++    TRACE( "adapter %#x, device %#x, type %#x, flags %#x, data %p, size %u, context %#x\n",
++           desc->hAdapter, desc->hDevice, desc->Type, desc->Flags.Value, desc->pPrivateDriverData,
++           desc->PrivateDriverDataSize, desc->hContext );
++
+     switch (desc->Type)
+     {
+     case D3DKMT_ESCAPE_UPDATE_RESOURCE_WINE:
+@@ -838,6 +842,17 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
+         *value = KMT_DRIVERVERSION_WDDM_3_1;
+         return STATUS_SUCCESS;
+     }
++    case KMTQAITYPE_ADAPTERTYPE:
++    {
++        /* D3DKMT_ADAPTERTYPE, not in our headers yet: RenderSupported | DisplaySupported. */
++        UINT *value = desc->pPrivateDriverData;
++
++        if (desc->PrivateDriverDataSize < sizeof(*value))
++            return STATUS_INVALID_PARAMETER;
++
++        *value = 0x3;
++        return STATUS_SUCCESS;
++    }
+     default:
+     {
+         FIXME( "type %d not handled.\n", desc->Type );
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 67d3dc84bc7ce6fd641596e4d087ec8ceb5f5955..b179ef5ab370958ca4eb1828a810083dee9e04ad 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -32,6 +32,10 @@
+ #include "wine/server.h"
+ #include "wine/debug.h"
+ 
++#ifndef WS_EX_NOREDIRECTIONBITMAP
++#define WS_EX_NOREDIRECTIONBITMAP 0x00200000
++#endif
++
+ WINE_DEFAULT_DEBUG_CHANNEL(win);
+ 
+ struct dce
+@@ -862,6 +866,21 @@ static void update_visible_region( struct dce *dce )
+ 
+     if (status || !vis_rgn) return;
+ 
++    /* A window created with WS_EX_NOREDIRECTIONBITMAP has no redirection surface: its pixels
++     * come from DirectComposition only and GDI output to it is discarded. Without this the
++     * default erase and the application's GDI painting overwrite the composed frame that
++     * dcomp presents (layered popups). */
++    if (top_win && top_win != get_desktop_window() && (get_window_long( top_win, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP))
++    {
++        static int enabled = -1;
++        if (enabled < 0)
++        {
++            const char *env = getenv( "WINE_GDI_NOREDIRECTIONBITMAP" );
++            enabled = !(env && *env == '0');
++        }
++        if (enabled) NtGdiSetRectRgn( vis_rgn, 0, 0, 0, 0 );
++    }
++
+     user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
+ 
+     if (dce->clip_rgn) NtGdiCombineRgn( vis_rgn, vis_rgn, dce->clip_rgn,
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index f6e07a4f5e9ed3dec0e3c4c7a6770cc0670cb5ca..a5642f2c0db32fc9ca8487dc417b07567cf467c1 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -1790,6 +1790,18 @@ void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos )
+     tracking->last_mouse_message_pos = pos;
+ }
+ 
++/* the mouse pointer left hwnd: tell it so, if it is the window it entered last */
++static void check_pointer_leave( HWND hwnd )
++{
++    struct user_thread_info *thread_info = get_user_thread_info();
++
++    if (!hwnd || thread_info->pointer_hwnd != hwnd) return;
++    if (!is_mouse_in_pointer_enabled( hwnd )) return;
++
++    thread_info->pointer_hwnd = 0;
++    NtUserPostMessage( hwnd, WM_POINTERLEAVE, MAKELONG( 1, POINTER_MESSAGE_FLAG_PRIMARY ), 0 );
++}
++
+ static void check_mouse_leave( HWND hwnd, int hittest, struct mouse_tracking_info *tracking )
+ {
+     if (tracking->info.hwndTrack != hwnd)
+@@ -1798,6 +1810,7 @@ static void check_mouse_leave( HWND hwnd, int hittest, struct mouse_tracking_inf
+             NtUserPostMessage( tracking->info.hwndTrack, WM_NCMOUSELEAVE, 0, 0 );
+         else
+             NtUserPostMessage( tracking->info.hwndTrack, WM_MOUSELEAVE, 0, 0 );
++        check_pointer_leave( tracking->info.hwndTrack );
+ 
+         tracking->info.dwFlags &= ~TME_LEAVE;
+     }
+@@ -1980,6 +1993,7 @@ BOOL WINAPI NtUserTrackMouseEvent( TRACKMOUSEEVENT *info )
+                 NtUserPostMessage( info->hwndTrack, WM_NCMOUSELEAVE, 0, 0 );
+             else
+                 NtUserPostMessage( info->hwndTrack, WM_MOUSELEAVE, 0, 0 );
++            check_pointer_leave( info->hwndTrack );
+             return TRUE;
+         }
+ 
+@@ -2768,9 +2782,14 @@ BOOL WINAPI NtUserEnableMouseInPointer( BOOL enable )
+  */
+ BOOL WINAPI NtUserEnableMouseInPointerForThread( void )
+ {
+-    FIXME( "stub!\n" );
+-    RtlSetLastWin32Error( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    struct user_thread_info *thread_info = get_user_thread_info();
++
++    TRACE( "enabling mouse in pointer for thread %04x\n", (UINT)GetCurrentThreadId() );
++
++    /* Unlike NtUserEnableMouseInPointer() this cannot be undone, and it only
++     * affects the windows owned by the calling thread. */
++    thread_info->mouse_in_pointer = TRUE;
++    return TRUE;
+ }
+ 
+ /**********************************************************************
+@@ -2778,14 +2797,18 @@ BOOL WINAPI NtUserEnableMouseInPointerForThread( void )
+  */
+ BOOL WINAPI NtUserIsMouseInPointerEnabled(void)
+ {
+-    BOOL ret = ReadNoFence( &enable_mouse_in_pointer ) == 1;
++    BOOL ret = ReadNoFence( &enable_mouse_in_pointer ) == 1 || get_user_thread_info()->mouse_in_pointer;
+     TRACE( "-> %d.\n", ret );
+     return ret;
+ }
+ 
+ BOOL is_mouse_in_pointer_enabled( HWND hwnd )
+ {
+-    return ReadNoFence( &enable_mouse_in_pointer ) == 1;
++    if (ReadNoFence( &enable_mouse_in_pointer ) == 1) return TRUE;
++    /* hardware messages are always processed on the thread owning the target
++     * window, so the per-thread flag of the current thread is the one that
++     * decides for hwnd. */
++    return get_user_thread_info()->mouse_in_pointer;
+ }
+ 
+ static BOOL is_captured_by_system(void)
+@@ -2963,21 +2986,20 @@ INT WINAPI NtUserScheduleDispatchNotification( HWND hwnd )
+     return 0;
+ }
+ 
++/* Pointer records are process-wide: the composition input sink delegate
++ * (Microsoft.InputStateManager's master input thread) reads through
++ * GetPointerInfo() the pointers that the UI thread's hardware messages
++ * created.  Windows keeps them per desktop. */
++static struct list known_pointers = LIST_INIT( known_pointers );
++static pthread_mutex_t pointer_lock = PTHREAD_MUTEX_INITIALIZER;
++
+ void destroy_thread_pointers(void)
+ {
+-    struct user_thread_info *thread_info = get_user_thread_info();
+-    struct pointer *pointer, *next;
+-
+-    LIST_FOR_EACH_ENTRY_SAFE( pointer, next, &thread_info->known_pointers, struct pointer, entry )
+-    {
+-        list_remove( &pointer->entry );
+-        free( pointer );
+-    }
+ }
+ 
++/* the caller holds pointer_lock */
+ static struct pointer *pointer_create( UINT32 id, POINTER_INPUT_TYPE type )
+ {
+-    struct user_thread_info *thread_info = get_user_thread_info();
+     struct pointer *pointer;
+ 
+     TRACE( "allocating pointer id %d, type %#x\n", id, type );
+@@ -2985,28 +3007,35 @@ static struct pointer *pointer_create( UINT32 id, POINTER_INPUT_TYPE type )
+     if (!(pointer = calloc( 1, sizeof(*pointer) ))) return NULL;
+     pointer->id = id;
+     pointer->type = type;
+-    list_add_tail( &thread_info->known_pointers, &pointer->entry );
++    list_add_tail( &known_pointers, &pointer->entry );
+ 
+     return pointer;
+ }
+ 
++/* the caller holds pointer_lock */
+ static struct pointer *find_pointer( UINT32 id )
+ {
+-    struct user_thread_info *thread_info = get_user_thread_info();
++    struct pointer *snapshot = get_user_thread_info()->pointer_snapshot;
+     struct pointer *pointer;
+ 
+     TRACE( "looking for pointer id %d\n", id );
+ 
+-    LIST_FOR_EACH_ENTRY( pointer, &thread_info->known_pointers, struct pointer, entry )
++    /* while a sink pointer message is dispatched, its own snapshot is the
++     * pointer's state, not whatever the hardware queue moved on to since */
++    if (snapshot && snapshot->id == id) return snapshot;
++
++    LIST_FOR_EACH_ENTRY( pointer, &known_pointers, struct pointer, entry )
+         if (pointer->id == id) return pointer;
+ 
+     WARN( "failed to find pointer with id %d\n", id );
+     return NULL;
+ }
+ 
+-static POINTER_INFO pointer_info_from_msg( const MSG *msg )
++static POINTER_INFO pointer_info_from_msg( const MSG *msg, const POINTER_INFO *prev )
+ {
+-    POINT location = { LOWORD( msg->lParam ), HIWORD( msg->lParam ) };
++    /* the location is packed as two signed 16bit words: it is negative on a
++     * monitor left of / above the primary one */
++    POINT location = { (short)LOWORD( msg->lParam ), (short)HIWORD( msg->lParam ) };
+     LARGE_INTEGER counter;
+     POINTER_INFO info =
+     {
+@@ -3026,9 +3055,13 @@ static POINTER_INFO pointer_info_from_msg( const MSG *msg )
+     case WM_POINTERUP: info.pointerFlags |= POINTER_FLAG_UP; break;
+     case WM_POINTERWHEEL:
+     case WM_POINTERHWHEEL:
+-        /* the high word carries the wheel delta, not pointer flags */
+-        info.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY |
+-                            (msg->message == WM_POINTERWHEEL ? POINTER_FLAG_WHEEL : POINTER_FLAG_HWHEEL);
++        /* wheel messages carry the wheel delta in the wParam high word instead
++         * of the pointer flags: keep the flags the pointer already had and
++         * report the delta in InputData, where GetPointerInfo() users expect it. */
++        info.pointerFlags = prev->pointerFlags & ~(POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_UPDATE |
++                                                   POINTER_FLAG_WHEEL | POINTER_FLAG_HWHEEL);
++        info.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY;
++        info.pointerFlags |= msg->message == WM_POINTERWHEEL ? POINTER_FLAG_WHEEL : POINTER_FLAG_HWHEEL;
+         info.InputData = (short)HIWORD( msg->wParam );
+         break;
+     }
+@@ -3071,18 +3104,23 @@ static POINTER_BUTTON_CHANGE_TYPE compare_button( const POINTER_INFO *old, const
+ 
+ void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg )
+ {
+-    POINTER_INFO info = pointer_info_from_msg( msg );
++    UINT32 id = GET_POINTERID_WPARAM( msg->wParam );
+     POINTER_BUTTON_CHANGE_TYPE buttons;
+     struct pointer *pointer;
++    POINTER_INFO info;
+ 
+-    TRACE( "updating pointer id %d.\n", info.pointerId );
+-
+-    if (!(pointer = find_pointer( info.pointerId )) && !(pointer = pointer_create( info.pointerId, type ))) return;
++    TRACE( "updating pointer id %d.\n", id );
+ 
+-    buttons = compare_button( &pointer->info, &info );
+-    pointer->info = info;
+-    pointer->info.pointerType = pointer->type;
+-    pointer->info.ButtonChangeType = buttons;
++    pthread_mutex_lock( &pointer_lock );
++    if ((pointer = find_pointer( id )) || (pointer = pointer_create( id, type )))
++    {
++        info = pointer_info_from_msg( msg, &pointer->info );
++        buttons = compare_button( &pointer->info, &info );
++        pointer->info = info;
++        pointer->info.pointerType = pointer->type;
++        pointer->info.ButtonChangeType = buttons;
++    }
++    pthread_mutex_unlock( &pointer_lock );
+ }
+ 
+ static POINTER_INPUT_TYPE pointer_type_from_hw( const struct hw_msg_source *source )
+@@ -3134,13 +3172,16 @@ BOOL WINAPI NtUserGetPointerType( UINT32 id, POINTER_INPUT_TYPE *type )
+         return TRUE;
+     }
+ 
++    pthread_mutex_lock( &pointer_lock );
+     if (!id || !type || !(pointer = find_pointer( id )))
+     {
++        pthread_mutex_unlock( &pointer_lock );
+         RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+         return FALSE;
+     }
+ 
+     *type = pointer->type;
++    pthread_mutex_unlock( &pointer_lock );
+     return TRUE;
+ }
+ 
+@@ -3172,15 +3213,18 @@ BOOL WINAPI NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, UINT_P
+         return FALSE;
+     }
+ 
++    pthread_mutex_lock( &pointer_lock );
+     if (!(pointer = find_pointer( id )))
+     {
++        pthread_mutex_unlock( &pointer_lock );
+         TRACE( "pointer id %d not found.\n", id );
+         RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+         return FALSE;
+     }
+     /* only for the current message's pointer (see note_retrieved_message) */
+-    if (get_user_thread_info()->current_pointer_id != id)
++    if (!get_user_thread_info()->pointer_snapshot && get_user_thread_info()->current_pointer_id != id)
+     {
++        pthread_mutex_unlock( &pointer_lock );
+         TRACE( "pointer id %d is not the current message's (%u)\n", id, get_user_thread_info()->current_pointer_id );
+         RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+         return FALSE;
+@@ -3191,8 +3235,13 @@ BOOL WINAPI NtUserGetPointerInfoList( UINT32 id, POINTER_INPUT_TYPE type, UINT_P
+     *entry_count = 1;
+     *pointer_count = 1;
+ 
+-    memset( pointer_info, 0, size );
+-    *(POINTER_INFO *)pointer_info = pointer->info;
++    /* GetPointerFrameInfoHistory( id, &entries, &pointers, NULL ) only asks for the counts */
++    if (pointer_info)
++    {
++        memset( pointer_info, 0, size );
++        *(POINTER_INFO *)pointer_info = pointer->info;
++    }
++    pthread_mutex_unlock( &pointer_lock );
+     return TRUE;
+ }
+ 
+@@ -3216,6 +3265,371 @@ BOOL WINAPI NtUserGetPointerDeviceRects( HANDLE handle, RECT *device_rect, RECT
+     *display_rect = get_virtual_screen_rect( get_thread_dpi(), MDT_DEFAULT );
+ 
+     TRACE( "returning device %s, display %s\n", wine_dbgstr_rect(device_rect), wine_dbgstr_rect(display_rect) );
++    {   /* TEMP DIAG */
++        static unsigned int once;
++        if (!once++) FIXME( "TEMP DIAG pointer device rects: device %s, display %s, system_dpi %u, thread dpi %u\n",
++                            wine_dbgstr_rect(device_rect), wine_dbgstr_rect(display_rect), system_dpi, get_thread_dpi() );
++    }
++    return TRUE;
++}
++
++/*
++ * Composition input sinks.
++ *
++ * Undocumented.  Microsoft.UI.Input.dll (WinUI 3) creates one per input site
++ * window (SystemInputSinkHelpers::CreateInputSinkForHwnd) and attaches it to a
++ * composition visual (SystemInputSinkHelpers::AttachInputSinkToVisual ->
++ * IVisualInternal on the system visual): on Windows the compositor then
++ * hit-tests pointer input against that visual and win32k delivers the input
++ * to the sink window, which is a 0x0 child of the window hosting the visual
++ * and never has a size of its own (WinUI only records UIA_HWNDWidth/Height
++ * properties on it).
++ *
++ * We have no composition hit testing, so the closest equivalent is to route
++ * the hardware mouse input a host window would receive to the sink window
++ * that is its child (get_composition_input_sink_window(), used by
++ * process_mouse_message()).  The sink covers the whole island, which is the
++ * whole host window in every WinUI 3 desktop layout.
++ */
++struct composition_input_sink
++{
++    HANDLE handle;
++    HWND hwnd;
++};
++
++static struct composition_input_sink composition_input_sinks[32];
++static pthread_mutex_t composition_input_sink_lock = PTHREAD_MUTEX_INITIALIZER;
++
++/* The 0xe8-byte parameter block: a size, then four 0x38-byte records of the
++ * form { UINT kind; UINT pad; UINT64 value; ... } where kind 2 means value is
++ * an HWND. */
++static HWND composition_input_sink_hwnd_from_params( const void *params )
++{
++    const UINT64 *block = params;
++    UINT64 size = block[0];
++    unsigned int i;
++
++    for (i = 0; 8 + i * 0x38 + 0x10 <= size && i < 4; i++)
++    {
++        const UINT *record = (const UINT *)((const char *)params + 8 + i * 0x38);
++        if (record[0] == 2 && record[2]) return UlongToHandle( record[2] );
++    }
++    return 0;
++}
++
++/* the composition input sink window hosted by hwnd, if any */
++static HWND get_composition_input_sink_child_by_class( HWND hwnd );
++
++HWND get_composition_input_sink_window( HWND hwnd )
++{
++    HWND ret = 0;
++    unsigned int i;
++
++    pthread_mutex_lock( &composition_input_sink_lock );
++    for (i = 0; i < ARRAY_SIZE(composition_input_sinks); i++)
++    {
++        HWND sink = composition_input_sinks[i].hwnd;
++        if (!sink || sink == hwnd) continue;
++        if (get_window_relative( sink, GW_OWNER ) || NtUserGetAncestor( sink, GA_PARENT ) != hwnd) continue;
++        ret = sink;
++        break;
++    }
++    pthread_mutex_unlock( &composition_input_sink_lock );
++    if (ret) return ret;
++    return get_composition_input_sink_child_by_class( hwnd );
++}
++
++/* The composition input sink window that receives the pointer input hitting
++ * the visuals of hwnd's island: Microsoft.InputStateManager's message-only
++ * window (the one sink it creates with NtCreateCompositionInputSink()), which
++ * maps the pointer to the island's input site from POINTER_INFO.hwndTarget and
++ * delivers the pointer frames over CoreMessaging.  NULL when there is none
++ * or it is hwnd's own child (then the child gets the messages directly). */
++HWND get_composition_input_sink_target( HWND hwnd )
++{
++    HWND ret = 0;
++    unsigned int i;
++
++    pthread_mutex_lock( &composition_input_sink_lock );
++    for (i = 0; i < ARRAY_SIZE(composition_input_sinks); i++)
++    {
++        HWND sink = composition_input_sinks[i].hwnd;
++        if (!sink || sink == hwnd || NtUserGetAncestor( sink, GA_PARENT ) == hwnd) continue;
++        ret = sink;
++        break;
++    }
++    pthread_mutex_unlock( &composition_input_sink_lock );
++    return ret;
++}
++
++static HWND get_composition_input_sink_child_by_class( HWND hwnd )
++{
++    static const WCHAR input_site_class[] = {'I','n','p','u','t','S','i','t','e','W','i','n','d','o','w','C','l','a','s','s',0};
++    HWND ret = 0, *list;
++    unsigned int i;
++
++    /* EXPERIMENT: WinUI 3 with the lifted (in-process) compositor never attaches
++     * its island input site to a system visual, so no sink is registered for
++     * it; look the input site window up by class instead. */
++    if ((list = list_window_children( hwnd )))
++    {
++        WCHAR buffer[64];
++        UNICODE_STRING name = { .Buffer = buffer, .MaximumLength = sizeof(buffer) };
++
++        for (i = 0; list[i]; i++)
++        {
++            name.Length = 0;
++            if (NtUserGetClassName( list[i], FALSE, &name ) && !wcscmp( buffer, input_site_class ))
++            {
++                ret = list[i];
++                break;
++            }
++        }
++        free( list );
++    }
++    return ret;
++}
++
++/**********************************************************************
++ *       NtCreateCompositionInputSink    (win32u.@)
++ */
++NTSTATUS WINAPI NtCreateCompositionInputSink( void *params, HANDLE *sink )
++{
++    static LONG next_sink;
++    unsigned int i;
++    HWND hwnd;
++
++    if (!params || !sink) return STATUS_INVALID_PARAMETER;
++
++    hwnd = composition_input_sink_hwnd_from_params( params );
++    FIXME( "params %p (size %u), sink %p, hwnd %p semi-stub\n", params, *(UINT *)params, sink, hwnd );
++    if (TRACE_ON(win))
++    {
++        const unsigned char *bytes = params;
++        for (i = 0; i < min( *(UINT *)params, 0xe8 ); i += 16)
++            TRACE( "  %03x: %02x %02x %02x %02x %02x %02x %02x %02x  %02x %02x %02x %02x %02x %02x %02x %02x\n", i,
++                   bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
++                   bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11], bytes[i + 12], bytes[i + 13], bytes[i + 14], bytes[i + 15] );
++    }
++
++    *sink = ULongToHandle( 0xc1000000 | (InterlockedIncrement( &next_sink ) & 0xffff) );
++
++    pthread_mutex_lock( &composition_input_sink_lock );
++    for (i = 0; i < ARRAY_SIZE(composition_input_sinks); i++)
++    {
++        if (composition_input_sinks[i].handle) continue;
++        composition_input_sinks[i].handle = *sink;
++        composition_input_sinks[i].hwnd = hwnd;
++        break;
++    }
++    pthread_mutex_unlock( &composition_input_sink_lock );
++    if (i == ARRAY_SIZE(composition_input_sinks)) FIXME( "too many composition input sinks\n" );
++    return STATUS_SUCCESS;
++}
++
++/**********************************************************************
++ *       NtCloseCompositionInputSink    (win32u.@)
++ */
++NTSTATUS WINAPI NtCloseCompositionInputSink( HANDLE sink )
++{
++    unsigned int i;
++
++    TRACE( "sink %p\n", sink );
++
++    pthread_mutex_lock( &composition_input_sink_lock );
++    for (i = 0; i < ARRAY_SIZE(composition_input_sinks); i++)
++    {
++        if (composition_input_sinks[i].handle != sink) continue;
++        composition_input_sinks[i].handle = 0;
++        composition_input_sinks[i].hwnd = 0;
++    }
++    pthread_mutex_unlock( &composition_input_sink_lock );
++    return STATUS_SUCCESS;
++}
++
++/*
++ * Delegated input.
++ *
++ * DelegateInput() (user32 ordinal 2503) names a thread and a callback that get
++ * the first look at the hardware input of this process' composition input sink
++ * windows: Microsoft.InputStateManager.dll's DelegatedMasterInputThread reads
++ * each message's pointer through GetPointerInfo(), hit-tests it against the
++ * input sites it has registered, hands the resulting pointer frame to the
++ * owning island over CoreMessaging, and answers with an HDIOPTION telling what
++ * to do with the message itself.  process_mouse_message() forwards the pointer
++ * message to that thread (forward_delegated_input()), where peek_message()
++ * meets it as WM_WINE_DELEGATED_INPUT and process_delegated_input() runs the
++ * callback through user32.
++ */
++static struct
++{
++    DWORD thread_id;
++    UINT64 callback;
++    UINT64 context;
++    HWND hwnd;
++    DWORD flags;
++} delegated_input;
++static pthread_mutex_t delegated_input_lock = PTHREAD_MUTEX_INITIALIZER;
++
++struct delegated_message
++{
++    struct delegated_input_params params;
++};
++
++BOOL delegate_input( HWND hwnd, const struct delegate_input_params *params )
++{
++    TRACE( "hwnd %p, thread_id %04x, callback %s, context %s, flags %#x\n", hwnd, (UINT)params->thread_id,
++           wine_dbgstr_longlong(params->callback), wine_dbgstr_longlong(params->context), (UINT)params->flags );
++
++    pthread_mutex_lock( &delegated_input_lock );
++    delegated_input.thread_id = params->thread_id;
++    delegated_input.callback = params->callback;
++    delegated_input.context = params->context;
++    delegated_input.hwnd = hwnd;
++    delegated_input.flags = params->flags;
++    pthread_mutex_unlock( &delegated_input_lock );
++    return TRUE;
++}
++
++void undelegate_input(void)
++{
++    pthread_mutex_lock( &delegated_input_lock );
++    memset( &delegated_input, 0, sizeof(delegated_input) );
++    pthread_mutex_unlock( &delegated_input_lock );
++}
++
++/* Hand a pointer message for a composition input sink window to the delegate
++ * thread.  Returns FALSE when there is none (or it is this thread), and the
++ * caller delivers the message itself. */
++BOOL forward_delegated_input( const MSG *msg )
++{
++    struct delegated_message *delegated;
++    DWORD thread_id;
++
++    pthread_mutex_lock( &delegated_input_lock );
++    thread_id = delegated_input.thread_id;
++    if (!thread_id || thread_id == GetCurrentThreadId() || !delegated_input.callback)
++    {
++        pthread_mutex_unlock( &delegated_input_lock );
++        return FALSE;
++    }
++    if (!(delegated = calloc( 1, sizeof(*delegated) )))
++    {
++        pthread_mutex_unlock( &delegated_input_lock );
++        return FALSE;
++    }
++    delegated->params.callback = delegated_input.callback;
++    delegated->params.context = delegated_input.context;
++    delegated->params.msg = *msg;
++    pthread_mutex_unlock( &delegated_input_lock );
++
++    TRACE( "forwarding msg %#x for %p (pointer %#x) to thread %04x\n", msg->message, msg->hwnd,
++           (UINT)msg->wParam, (UINT)thread_id );
++
++    if (!NtUserPostThreadMessage( thread_id, WM_WINE_DELEGATED_INPUT, 0, (LPARAM)delegated ))
++    {
++        free( delegated );
++        return FALSE;
++    }
++    return TRUE;
++}
++
++/* deliver a delegated message to its window once the delegate has decided about it */
++static void deliver_delegated_input( const MSG *msg, UINT option )
++{
++    TRACE( "msg %#x for %p, option %u\n", msg->message, msg->hwnd, option );
++
++    /* FIXME: the HDIOPTION values are unknown; Microsoft.InputStateManager
++     * initialises a queued message's option to 1 and uses 3 for a decision
++     * still pending.  Deliver everything for now. */
++    NtUserPostMessage( msg->hwnd, msg->message, msg->wParam, msg->lParam );
++}
++
++/* WM_WINE_DELEGATED_INPUT on the delegate thread */
++LRESULT process_delegated_input( LPARAM lparam )
++{
++    struct delegated_message *delegated = (struct delegated_message *)lparam;
++    void *ret_ptr;
++    ULONG ret_len;
++    LRESULT option = 0;
++
++    TRACE( "msg %#x for %p on thread %04x\n", delegated->params.msg.message, delegated->params.msg.hwnd,
++           (UINT)GetCurrentThreadId() );
++
++    if (!KeUserModeCallback( NtUserCallDelegatedInput, &delegated->params, sizeof(delegated->params),
++                             &ret_ptr, &ret_len ) && ret_len >= sizeof(option))
++        option = *(LRESULT *)ret_ptr;
++
++    TRACE( "callback returned option %#lx\n", (long)option );
++
++    deliver_delegated_input( &delegated->params.msg, option );
++    free( delegated );
++    return 0;
++}
++
++BOOL handle_delegated_input( HWND hwnd, const struct handle_delegated_input_params *params )
++{
++    FIXME( "hwnd %p, msg %p (message %#x), option %#x: releasing a deferred decision is not implemented\n",
++           hwnd, params->msg, params->msg ? params->msg->message : 0, params->option );
++    return TRUE;
++}
++
++/*
++ * Pointer messages for a composition input sink window.
++ *
++ * GetPointerInfo() returns the pointer's latest state, and the frame ids the
++ * sink's consumer (Microsoft.InputStateManager) reads from it must match the
++ * message it is handling: Windows coalesces WM_POINTERUPDATE and keeps the
++ * two in step.  A pointer message posted to another thread's window is not
++ * coalesced, so each one carries its own snapshot of the pointer, installed as
++ * the thread's pointer state while the window procedure runs, and an update
++ * that a newer update has overtaken is dropped.
++ */
++struct sink_pointer_message
++{
++    struct pointer pointer;     /* snapshot taken when the message was posted */
++    MSG msg;
++    LONG generation;
++    /* Wheel messages: the sink's thread hands the message on to this window
++     * (WinUI's input site, on the UI thread) synchronously once it reaches it
++     * in its queue, so that the wheel is injected after every pointer update
++     * that preceded it: InputStateManager fail-fasts on a frame id that goes
++     * backwards, and the input site injects wheels with the current one. */
++    HWND forward_hwnd;
++    BOOL forwarded;
++};
++
++static LONG sink_pointer_update_generation;
++
++BOOL post_sink_pointer_message( HWND target, const MSG *msg, HWND forward_hwnd )
++{
++    struct sink_pointer_message *block;
++    struct pointer *pointer;
++    UINT32 id = GET_POINTERID_WPARAM( msg->wParam );
++
++    if (!(block = calloc( 1, sizeof(*block) ))) return FALSE;
++    block->msg = *msg;
++    block->forward_hwnd = forward_hwnd;
++
++    pthread_mutex_lock( &pointer_lock );
++    if ((pointer = find_pointer( id ))) block->pointer = *pointer;
++    pthread_mutex_unlock( &pointer_lock );
++    if (!pointer)
++    {
++        free( block );
++        return FALSE;
++    }
++    list_init( &block->pointer.entry );
++    if (msg->message == WM_POINTERUPDATE) block->generation = InterlockedIncrement( &sink_pointer_update_generation );
++
++    TRACE( "posting pointer message %#x for %p (pointer %u, frame %u) to sink window %p\n", msg->message,
++           msg->hwnd, id, (UINT)block->pointer.info.frameId, target );
++
++    if (!NtUserPostMessage( target, WM_WINE_SINK_POINTER, 0, (LPARAM)block ))
++    {
++        free( block );
++        return FALSE;
++    }
+     return TRUE;
+ }
+ 
+@@ -3233,3 +3647,42 @@ NTSTATUS WINAPI NtQueryCompositionInputSinkLuid( HANDLE sink, LUID *luid )
+     luid->HighPart = 0x55495043; /* 'CPIU' */
+     return STATUS_SUCCESS;
+ }
++
++/* WM_WINE_SINK_POINTER on the sink window's thread */
++LRESULT process_sink_pointer_message( HWND hwnd, LPARAM lparam )
++{
++    struct sink_pointer_message *block = (struct sink_pointer_message *)lparam;
++    struct user_thread_info *thread_info = get_user_thread_info();
++    const MSG *msg = &block->msg;
++
++    if (msg->message == WM_POINTERUPDATE && block->generation != ReadNoFence( &sink_pointer_update_generation ))
++    {
++        TRACE( "dropping stale pointer update (frame %u) for %p\n", (UINT)block->pointer.info.frameId, hwnd );
++        free( block );
++        return 0;
++    }
++
++    if (block->forwarded)
++    {
++        /* second stage, on the forward window's thread */
++        TRACE( "forwarding pointer message %#x (frame %u) to %p\n", msg->message, (UINT)block->pointer.info.frameId, hwnd );
++        thread_info->pointer_snapshot = &block->pointer;
++        send_message( hwnd, msg->message, msg->wParam, msg->lParam );
++        thread_info->pointer_snapshot = NULL;
++        return 0;
++    }
++    if (block->forward_hwnd)
++    {
++        block->forwarded = TRUE;
++        send_message( block->forward_hwnd, WM_WINE_SINK_POINTER, 0, (LPARAM)block );
++        free( block );
++        return 0;
++    }
++    TRACE( "dispatching pointer message %#x (frame %u) to %p\n", msg->message, (UINT)block->pointer.info.frameId, hwnd );
++
++    thread_info->pointer_snapshot = &block->pointer;
++    send_message( hwnd, msg->message, msg->wParam, msg->lParam );
++    thread_info->pointer_snapshot = NULL;
++    free( block );
++    return 0;
++}
+diff --git a/dlls/win32u/main.c b/dlls/win32u/main.c
+index 38e7b0b215487482dd817e9d09a861fdeb4ad3af..98f4d01851375730a48e486b274d7c45435893a9 100644
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -2110,6 +2110,16 @@ BOOL SYSCALL_API NtUserRegisterTouchPadCapable( BOOL capable )
+     SYSCALL_FUNC( NtUserRegisterTouchPadCapable );
+ }
+ 
++NTSTATUS SYSCALL_API NtCreateCompositionInputSink( void *params, HANDLE *sink )
++{
++    SYSCALL_FUNC( NtCreateCompositionInputSink );
++}
++
++NTSTATUS SYSCALL_API NtCloseCompositionInputSink( HANDLE sink )
++{
++    SYSCALL_FUNC( NtCloseCompositionInputSink );
++}
++
+ ATOM SYSCALL_API NtUserRegisterWindowMessage( UNICODE_STRING *name )
+ {
+     SYSCALL_FUNC( NtUserRegisterWindowMessage );
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 5650d3da45666ba89e65aea812a232d7d5a444b5..7fa5d666718b1c13ba568320c1c9231b3612c604 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -41,6 +41,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(msg);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ WINE_DECLARE_DEBUG_CHANNEL(ptrdisp);
++WINE_DECLARE_DEBUG_CHANNEL(sinkinput);
+ 
+ #define QS_DRIVER       0x80000000
+ #define QS_HARDWARE     0x40000000
+@@ -2198,6 +2199,10 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+         return HandleToUlong( NtUserSetParent( hwnd, UlongToHandle(wparam) ));
+     case WM_WINE_SETWINDOWLONG:
+         return set_window_long( hwnd, (short)LOWORD(wparam), HIWORD(wparam), lparam, FALSE );
++    case WM_WINE_DELEGATED_INPUT:
++        return process_delegated_input( lparam );
++    case WM_WINE_SINK_POINTER:
++        return process_sink_pointer_message( hwnd, lparam );
+     case WM_WINE_SETSTYLE:
+         if (is_desktop_window( hwnd )) return 0;
+         return set_window_style_bits( hwnd, wparam, lparam );
+@@ -2638,6 +2643,7 @@ static void forward_pointer_to_independent_input( HWND hwnd, UINT message, WPARA
+ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, HWND hwnd_filter,
+                                    UINT first, UINT last, BOOL remove )
+ {
++    struct user_thread_info *thread_info = get_user_thread_info();
+     static MSG clk_msg;
+ 
+     POINT pt;
+@@ -2648,6 +2654,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+     MOUSEHOOKSTRUCTEX hook;
+     BOOL eat_msg;
+     WPARAM wparam;
++    HWND hwnd;
++    BOOL routed_to_sink = FALSE;
+ 
+     /* find the window to dispatch this mouse message to */
+ 
+@@ -2675,15 +2683,44 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+ 
+     if (!msg->hwnd || !is_current_thread_window( msg->hwnd ))
+     {
++        HWND prev = thread_info->pointer_hwnd;
++
++        /* the mouse pointer left every window of this thread */
++        if (prev && (extra_info & 0xffffff00) != 0xff515700 && is_mouse_in_pointer_enabled( prev ) &&
++            is_current_thread_window( prev ))
++        {
++            thread_info->pointer_hwnd = 0;
++            NtUserPostMessage( prev, WM_POINTERLEAVE, MAKELONG( 1, POINTER_MESSAGE_FLAG_PRIMARY ),
++                               MAKELONG( msg->pt.x, msg->pt.y ) );
++        }
+         accept_hardware_message( hw_id );
+         return FALSE;
+     }
++
++    /* A composition input sink window (WinUI 3's InputSiteWindowClass) is a 0x0
++     * child that receives the input hit-testing against its host's visual tree;
++     * we have no such hit testing, so the whole host routes to it. */
++    if (TRACE_ON(sinkinput) && (msg->message == WM_LBUTTONDOWN || msg->message == WM_LBUTTONUP || msg->message == WM_MOUSEMOVE || msg->message == WM_MOUSEWHEEL))
++        TRACE_(sinkinput)( "msg %#x wparam %#x hwnd %p capture %p sink %p target %p current_thread %d\n", msg->message, (unsigned int)msg->wParam, msg->hwnd,
++                           info.hwndCapture, get_composition_input_sink_window( msg->hwnd ),
++                           get_composition_input_sink_target( msg->hwnd ),
++                           get_composition_input_sink_window( msg->hwnd ) ? (int)is_current_thread_window( get_composition_input_sink_window( msg->hwnd ) ) : -1 );
++    if (!info.hwndCapture && (hwnd = get_composition_input_sink_window( msg->hwnd )) &&
++        is_current_thread_window( hwnd ))
++    {
++        TRACE( "routing mouse message %#x for %p to composition input sink window %p\n",
++               msg->message, msg->hwnd, hwnd );
++        msg->hwnd = hwnd;
++        hittest = HTCLIENT;
++        /* a composition input sink only understands pointer input */
++        routed_to_sink = TRUE;
++    }
+     update_current_mouse_window( msg->hwnd, hittest, msg->pt );
+ 
+     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
+     set_thread_dpi_awareness_context( get_window_dpi_awareness_context( msg->hwnd ));
+ 
+-    if ((extra_info & 0xffffff00) != 0xff515700 && is_mouse_in_pointer_enabled( msg->hwnd ))
++    if ((extra_info & 0xffffff00) != 0xff515700 && (routed_to_sink || is_mouse_in_pointer_enabled( msg->hwnd )))
+     {
+         WORD flags = POINTER_MESSAGE_FLAG_INRANGE, pointer_button_flags;
+         DWORD message = 0;
+@@ -2742,14 +2779,62 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+                 .pt = msg->pt,
+             };
+ 
++            /* WM_POINTERENTER / WM_POINTERLEAVE are generated by the system when the
++             * pointer moves from one window to another, no tracking is requested. */
++            if (thread_info->pointer_hwnd != msg->hwnd)
++            {
++                HWND prev = thread_info->pointer_hwnd;
++
++                thread_info->pointer_hwnd = msg->hwnd;
++                if (prev && is_current_thread_window( prev ))
++                {
++                    pointer_msg.message = WM_POINTERLEAVE;
++                    pointer_msg.hwnd = prev;
++                    update_pointer_from_msg( PT_MOUSE, &pointer_msg );
++                    send_message( prev, WM_POINTERLEAVE, pointer_msg.wParam, pointer_msg.lParam );
++                    pointer_msg.hwnd = msg->hwnd;
++                }
++                pointer_msg.message = WM_POINTERENTER;
++                update_pointer_from_msg( PT_MOUSE, &pointer_msg );
++                send_message( msg->hwnd, WM_POINTERENTER, pointer_msg.wParam, pointer_msg.lParam );
++                pointer_msg.message = message;
++            }
++
+             update_pointer_from_msg( PT_MOUSE, &pointer_msg );
+-            TRACE_(ptrdisp)( "sending %#x to %p at %d,%d, input at %u (now %u)\n", message, msg->hwnd,
+-                             (int)msg->pt.x, (int)msg->pt.y, (unsigned)msg->time, (unsigned)NtGetTickCount() );
+-            /* this is the thread's current message while it is handled (see note_retrieved_message); the mouse
+-             * message that follows replaces it when it is handed out */
+-            get_user_thread_info()->current_pointer_id = LOWORD( pointer_msg.wParam );
+-            send_message( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
+-            forward_pointer_to_independent_input( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
++            if (routed_to_sink)
++            {
++                /* The pointer input of a composition input sink is delivered to the
++                 * process' registered sink window (Microsoft.InputStateManager's, on
++                 * its input thread), which maps it back to the island from
++                 * POINTER_INFO.hwndTarget; the DelegateInput() thread gets the first
++                 * look at it when there is one. */
++                HWND target = get_composition_input_sink_target( msg->hwnd );
++                BOOL wheel = message == WM_POINTERWHEEL || message == WM_POINTERHWHEEL;
++                /* Wheels are not sink input: the focus window (the input site) gets them
++                 * and injects them itself. Queue them behind the pending pointer updates
++                 * on the sink's thread and let it forward them to the input site. */
++                if (target && post_sink_pointer_message( target, &pointer_msg, wheel ? msg->hwnd : NULL ) && wheel)
++                {
++                    /* The input site handles WM_POINTERWHEEL, so, as on Windows where the
++                     * legacy message only exists when DefWindowProc sees the pointer message
++                     * unhandled, WM_MOUSEWHEEL must not reach the window as well: WinUI's
++                     * window procedure would scroll for both and every notch counted twice. */
++                    accept_hardware_message( hw_id );
++                    return FALSE;
++                }
++                if (!forward_delegated_input( &pointer_msg ))
++                    send_message( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
++            }
++            else
++            {
++                TRACE_(ptrdisp)( "sending %#x to %p at %d,%d, input at %u (now %u)\n", message, msg->hwnd,
++                                 (int)msg->pt.x, (int)msg->pt.y, (unsigned)msg->time, (unsigned)NtGetTickCount() );
++                /* this is the thread's current message while it is handled (see note_retrieved_message); the mouse
++                 * message that follows replaces it when it is handed out */
++                get_user_thread_info()->current_pointer_id = LOWORD( pointer_msg.wParam );
++                send_message( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
++                forward_pointer_to_independent_input( msg->hwnd, message, pointer_msg.wParam, pointer_msg.lParam );
++            }
+         }
+     }
+ 
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index 59256e44b850ac8ce6323d5ed6aedbfde9e416aa..5d0047b0132d6ffde15e1847f1dc28b0b746abb6 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -139,6 +139,9 @@ struct user_thread_info
+     HANDLE                        coremsg_iocp;           /* our duplicate of CoreMessaging's completion port */
+     HWND                          coremsg_hwnd;           /* CoreMessaging's adapter window, which runs its work on 0x60 */
+     UINT32                        current_pointer_id;     /* pointer of the message last retrieved, 0 if not a pointer message */
++    BOOL                          mouse_in_pointer;       /* NtUserEnableMouseInPointerForThread() was called */
++    HWND                          pointer_hwnd;           /* window the mouse pointer is currently over */
++    void                         *pointer_snapshot;       /* pointer record of the sink pointer message being dispatched (input.c) */
+ };
+ 
+ extern struct user_thread_info *get_user_thread_info(void);
+diff --git a/dlls/win32u/win32syscalls.h b/dlls/win32u/win32syscalls.h
+index b63aac0521387208f7dd32a808164d4b6f7978b0..0df53ca20feece463dea4ffc9dea57a0df168a25 100644
+--- a/dlls/win32u/win32syscalls.h
++++ b/dlls/win32u/win32syscalls.h
+@@ -2,7 +2,7 @@
+ 
+ #define ALL_SYSCALLS32 \
+     SYSCALL_ENTRY( 0x1000, NtBindCompositionSurface, 0 ) \
+-    SYSCALL_ENTRY( 0x1001, NtCloseCompositionInputSink, 0 ) \
++    SYSCALL_ENTRY( 0x1001, NtCloseCompositionInputSink, 4 ) \
+     SYSCALL_ENTRY( 0x1002, NtCompositionInputThread, 0 ) \
+     SYSCALL_ENTRY( 0x1003, NtCompositionSetDropTarget, 0 ) \
+     SYSCALL_ENTRY( 0x1004, NtCompositorNotifyExitWindows, 0 ) \
+@@ -10,7 +10,7 @@
+     SYSCALL_ENTRY( 0x1006, NtCompositorUpdateLastInputTime, 0 ) \
+     SYSCALL_ENTRY( 0x1007, NtConfigureInputSpace, 0 ) \
+     SYSCALL_ENTRY( 0x1008, NtConfirmCompositionSurfaceIndependentFlipEntry, 0 ) \
+-    SYSCALL_ENTRY( 0x1009, NtCreateCompositionInputSink, 0 ) \
++    SYSCALL_ENTRY( 0x1009, NtCreateCompositionInputSink, 8 ) \
+     SYSCALL_ENTRY( 0x100a, NtCreateCompositionSurfaceHandle, 0 ) \
+     SYSCALL_ENTRY( 0x100b, NtCreateImplicitCompositionInputSink, 0 ) \
+     SYSCALL_ENTRY( 0x100c, NtDCompositionAddCrossDeviceVisualChild, 0 ) \
+@@ -1544,7 +1544,7 @@
+ #ifdef _WIN64
+ #define ALL_SYSCALLS \
+     SYSCALL_ENTRY( 0x1000, NtBindCompositionSurface, 0 ) \
+-    SYSCALL_ENTRY( 0x1001, NtCloseCompositionInputSink, 0 ) \
++    SYSCALL_ENTRY( 0x1001, NtCloseCompositionInputSink, 8 ) \
+     SYSCALL_ENTRY( 0x1002, NtCompositionInputThread, 0 ) \
+     SYSCALL_ENTRY( 0x1003, NtCompositionSetDropTarget, 0 ) \
+     SYSCALL_ENTRY( 0x1004, NtCompositorNotifyExitWindows, 0 ) \
+@@ -1552,7 +1552,7 @@
+     SYSCALL_ENTRY( 0x1006, NtCompositorUpdateLastInputTime, 0 ) \
+     SYSCALL_ENTRY( 0x1007, NtConfigureInputSpace, 0 ) \
+     SYSCALL_ENTRY( 0x1008, NtConfirmCompositionSurfaceIndependentFlipEntry, 0 ) \
+-    SYSCALL_ENTRY( 0x1009, NtCreateCompositionInputSink, 0 ) \
++    SYSCALL_ENTRY( 0x1009, NtCreateCompositionInputSink, 16 ) \
+     SYSCALL_ENTRY( 0x100a, NtCreateCompositionSurfaceHandle, 0 ) \
+     SYSCALL_ENTRY( 0x100b, NtCreateImplicitCompositionInputSink, 0 ) \
+     SYSCALL_ENTRY( 0x100c, NtDCompositionAddCrossDeviceVisualChild, 0 ) \
+@@ -3088,7 +3088,6 @@
+ #endif
+ #define ALL_SYSCALL_STUBS \
+     SYSCALL_STUB( NtBindCompositionSurface ) \
+-    SYSCALL_STUB( NtCloseCompositionInputSink ) \
+     SYSCALL_STUB( NtCompositionInputThread ) \
+     SYSCALL_STUB( NtCompositionSetDropTarget ) \
+     SYSCALL_STUB( NtCompositorNotifyExitWindows ) \
+@@ -3096,7 +3095,6 @@
+     SYSCALL_STUB( NtCompositorUpdateLastInputTime ) \
+     SYSCALL_STUB( NtConfigureInputSpace ) \
+     SYSCALL_STUB( NtConfirmCompositionSurfaceIndependentFlipEntry ) \
+-    SYSCALL_STUB( NtCreateCompositionInputSink ) \
+     SYSCALL_STUB( NtCreateCompositionSurfaceHandle ) \
+     SYSCALL_STUB( NtCreateImplicitCompositionInputSink ) \
+     SYSCALL_STUB( NtDCompositionAddCrossDeviceVisualChild ) \
+diff --git a/dlls/win32u/win32u.spec b/dlls/win32u/win32u.spec
+index 4dfb31d9d1f3fa35db312071e4b42b0d50d68485..bece78c3fdb698d835bfd5c4723c4213c0d35e39 100644
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -1,6 +1,6 @@
+ @ extern -arch=win32 Wow64Transition __wine_syscall_dispatcher
+ @ stub -syscall NtBindCompositionSurface
+-@ stub -syscall NtCloseCompositionInputSink
++@ stdcall -syscall NtCloseCompositionInputSink(ptr)
+ @ stub -syscall NtCompositionInputThread
+ @ stub -syscall NtCompositionSetDropTarget
+ @ stub -syscall NtCompositorNotifyExitWindows
+@@ -8,7 +8,7 @@
+ @ stub -syscall NtCompositorUpdateLastInputTime
+ @ stub -syscall NtConfigureInputSpace
+ @ stub -syscall NtConfirmCompositionSurfaceIndependentFlipEntry
+-@ stub -syscall NtCreateCompositionInputSink
++@ stdcall -syscall NtCreateCompositionInputSink(ptr ptr)
+ @ stub -syscall NtCreateCompositionSurfaceHandle
+ @ stub -syscall NtCreateImplicitCompositionInputSink
+ @ stub -syscall NtDCompositionAddCrossDeviceVisualChild
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 79c33c5d77d482c04364d5a2033f05f75c9fcf09..4c75736499c80acd768944b7a3386cae5d249d56 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -95,6 +95,15 @@ extern void unregister_imm_window( HWND hwnd );
+ extern BOOL grab_pointer;
+ extern BOOL grab_fullscreen;
+ extern BOOL is_mouse_in_pointer_enabled( HWND hwnd );
++extern HWND get_composition_input_sink_window( HWND hwnd );
++extern HWND get_composition_input_sink_target( HWND hwnd );
++extern BOOL delegate_input( HWND hwnd, const struct delegate_input_params *params );
++extern void undelegate_input(void);
++extern BOOL handle_delegated_input( HWND hwnd, const struct handle_delegated_input_params *params );
++extern BOOL forward_delegated_input( const MSG *msg );
++extern LRESULT process_delegated_input( LPARAM lparam );
++extern BOOL post_sink_pointer_message( HWND target, const MSG *msg, HWND forward_hwnd );
++extern LRESULT process_sink_pointer_message( HWND hwnd, LPARAM lparam );
+ extern HWND get_active_window(void);
+ extern HWND get_capture(void);
+ extern HWND get_focus(void);
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 11607910f886f2d07c930cced90852a1c0aa27d3..3ad6a8076e3ba897ce1ee23c45c2c5399d83b049 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -6518,6 +6518,16 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
+         return set_window_long_internal( hwnd, params->offset, params->size, params->value, FALSE, TRUE );
+     }
+ 
++    case NtUserCallHwndParam_DelegateInput:
++        return delegate_input( hwnd, (const struct delegate_input_params *)param );
++
++    case NtUserCallHwndParam_UndelegateInput:
++        undelegate_input();
++        return TRUE;
++
++    case NtUserCallHwndParam_HandleDelegatedInput:
++        return handle_delegated_input( hwnd, (const struct handle_delegated_input_params *)param );
++
+     default:
+         FIXME( "invalid code %u\n", code );
+         return 0;
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+index 3c2075bc304a82ef0117513faf9ad060d22ce2e8..d24d11d7affbfc855fca2e1980085058e42d7eeb 100644
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -540,6 +540,7 @@ static BOOL x11drv_egl_surface_create( struct client_surface *client, int format
+     if (!(gl->base.surface = funcs->p_eglCreateWindowSurface( egl->display, egl_config_for_format( format ),
+                                                               (void *)surface->window, NULL )))
+     {
++        WARN( "eglCreateWindowSurface failed for client window %lx, error %#x\n", surface->window, funcs->p_eglGetError() );
+         opengl_drawable_release( &gl->base );
+         return FALSE;
+     }
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index afd34063cafc1e12d0b7b450e6b3bc0099a38eaf..cf9b09f2e6e4f124fb78ae79be0bf65cf7b5b298 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3180,6 +3180,10 @@ done:
+ /***********************************************************************
+  *		WindowPosChanging   (X11DRV.@)
+  */
++/* dlls/dcomp marks windows that have a composition target (target.c create_target()) */
++static const WCHAR topmost_composed_prop[] = {'w','i','n','e','_','w','i','n','d','o','w','_','t','o','p','m','o','s','t','_','c','o','m','p','o','s','e','d',0};
++static const WCHAR non_topmost_composed_prop[] = {'w','i','n','e','_','w','i','n','d','o','w','_','n','o','n','_','t','o','p','m','o','s','t','_','c','o','m','p','o','s','e','d',0};
++
+ BOOL X11DRV_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects )
+ {
+     struct x11drv_win_data *data = get_win_data( hwnd );
+@@ -3302,6 +3306,18 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         new_style &= ~WS_VISIBLE;
+     }
+ 
++    /* A WS_EX_NOREDIRECTIONBITMAP window has no pixels of its own: DWM shows only its
++     * DirectComposition content.  Without a composition target in its process (dlls/dcomp marks
++     * those with a window property and re-runs this after creating one) there is nothing to show,
++     * and mapping it shows an unpainted X window - WebView2's browser keeps such a transparent
++     * popup over its host for input. */
++    if ((new_style & WS_VISIBLE) && (ex_style & WS_EX_NOREDIRECTIONBITMAP)
++        && !NtUserGetProp( hwnd, topmost_composed_prop ) && !NtUserGetProp( hwnd, non_topmost_composed_prop ))
++    {
++        WARN( "win %p/%lx has no redirection bitmap and no composition target, not mapping\n", hwnd, data->whole_window );
++        new_style &= ~WS_VISIBLE;
++    }
++
+     XFlush( gdi_display );  /* make sure painting is done before we move the window */
+ 
+     if (!data->whole_window)
+diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
+index 7c6f50c37be9bdc4328f3c0ab481f2a28e180991..ae5e6d6843742eb6e4706d169ba2974753c881e0 100644
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -208,6 +208,17 @@ static inline BOOL ignore_error( Display *display, XErrorEvent *event )
+         (event->error_code == BadMatch ||
+          event->error_code == BadWindow)) return TRUE;
+ 
++    /* A window destroyed by another thread's display connection: the map/unmap that was already
++     * queued for it fails with BadWindow, which is harmless (the beta's XAML host hides its
++     * hosting window from a second thread at start-up, killing the process ~1 run in 3). */
++    if ((event->request_code == X_UnmapWindow || event->request_code == X_MapWindow) &&
++        event->error_code == BadWindow)
++    {
++        WARN( "ignoring BadWindow for %s of window %#lx (destroyed meanwhile?)\n",
++              event->request_code == X_UnmapWindow ? "UnmapWindow" : "MapWindow", event->resourceid );
++        return TRUE;
++    }
++
+     /* the clipboard display interacts with external windows, ignore all errors */
+     if (display == clipboard_display) return TRUE;
+ 
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index 34a9eee57535003cfba6e602d6de8edbe5af124c..c2a5138fa59bd1e5213480b8798c6cbe87c0566b 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -624,6 +624,29 @@ static NTSTATUS WINAPI wow64_NtUserCallSendAsyncCallback( void *arg, ULONG size
+     return dispatch_callback( NtUserCallSendAsyncCallback, &params32, sizeof(params32) );
+ }
+ 
++static NTSTATUS WINAPI wow64_NtUserCallDelegatedInput( void *arg, ULONG size )
++{
++    struct delegated_input_params *params = arg;
++    struct
++    {
++        ULONG64 callback;
++        ULONG64 context;
++        MSG32 msg;
++    } params32;
++    void *ret_ptr;
++    ULONG ret_len;
++    NTSTATUS status;
++    LRESULT result = 0;
++
++    params32.callback = params->callback;
++    params32.context = params->context;
++    msg_64to32( &params->msg, &params32.msg );
++    status = Wow64KiUserCallbackDispatcher( NtUserCallDelegatedInput, &params32, sizeof(params32),
++                                            &ret_ptr, &ret_len );
++    if (ret_len >= sizeof(LONG)) result = *(LONG *)ret_ptr;
++    return NtCallbackReturn( &result, sizeof(result), status );
++}
++
+ static NTSTATUS WINAPI wow64_NtUserCallWinEventHook( void *arg, ULONG size )
+ {
+     struct win_event_hook_params *params = arg;
+@@ -4214,6 +4237,25 @@ NTSTATUS WINAPI wow64_NtUserRegisterTouchPadCapable( UINT *args )
+     return NtUserRegisterTouchPadCapable( capable );
+ }
+ 
++NTSTATUS WINAPI wow64_NtCreateCompositionInputSink( UINT *args )
++{
++    void *params = get_ptr( &args );
++    ULONG *sink32 = get_ptr( &args );
++    HANDLE sink;
++    NTSTATUS status;
++
++    status = NtCreateCompositionInputSink( params, &sink );
++    if (!status && sink32) *sink32 = HandleToUlong( sink );
++    return status;
++}
++
++NTSTATUS WINAPI wow64_NtCloseCompositionInputSink( UINT *args )
++{
++    HANDLE sink = get_handle( &args );
++
++    return NtCloseCompositionInputSink( sink );
++}
++
+ NTSTATUS WINAPI wow64_NtUserReleaseCapture( UINT *args )
+ {
+     return NtUserReleaseCapture();
+diff --git a/include/ntuser.h b/include/ntuser.h
+index 90e6634abe47f93180524b41968a717f8a520ad6..9fe524bd15e9d2d244dd1381144b0d514c96c7b7 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -95,7 +95,8 @@ struct user_entry
+     USER32_CALLBACK_ENTRY(DragDropLeave) \
+     USER32_CALLBACK_ENTRY(DragDropDrag) \
+     USER32_CALLBACK_ENTRY(DragDropDrop) \
+-    USER32_CALLBACK_ENTRY(DragDropPost)
++    USER32_CALLBACK_ENTRY(DragDropPost) \
++    USER32_CALLBACK_ENTRY(CallDelegatedInput)
+ 
+ enum
+ {
+@@ -162,6 +163,14 @@ struct send_async_params
+     LRESULT result;
+ };
+ 
++/* NtUserCallDelegatedInput params */
++struct delegated_input_params
++{
++    UINT64 callback;    /* the DelegateInput() callback: LRESULT WINAPI cb( MSG *msg, void *context ) */
++    UINT64 context;
++    MSG msg;
++};
++
+ /* NtUserCallWinEventHook params */
+ struct win_event_hook_params
+ {
+@@ -643,6 +652,8 @@ enum wine_internal_message
+     WM_WINE_SWAPCHAIN_PRESENT,
+     WM_WINE_SWAPCHAIN_DESTROY,
+     WM_WINE_SETPIXELFORMAT,
++    WM_WINE_DELEGATED_INPUT,
++    WM_WINE_SINK_POINTER,
+     WM_WINE_FIRST_DRIVER_MSG = 0x80001000,  /* range of messages reserved for the USER driver */
+     WM_WINE_CLIPCURSOR = 0x80001ff0, /* internal driver notification messages */
+     WM_WINE_SETCURSOR,
+@@ -962,6 +973,8 @@ W32KAPI ATOM    WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_
+ W32KAPI BOOL    WINAPI NtUserRegisterHotKey( HWND hwnd, INT id, UINT modifiers, UINT vk );
+ W32KAPI BOOL    WINAPI NtUserRegisterRawInputDevices( const RAWINPUTDEVICE *devices, UINT device_count, UINT size );
+ W32KAPI BOOL    WINAPI NtUserRegisterTouchPadCapable( BOOL capable );
++W32KAPI NTSTATUS WINAPI NtCreateCompositionInputSink( void *params, HANDLE *sink );
++W32KAPI NTSTATUS WINAPI NtCloseCompositionInputSink( HANDLE sink );
+ W32KAPI ATOM    WINAPI NtUserRegisterWindowMessage( UNICODE_STRING *name );
+ W32KAPI BOOL    WINAPI NtUserReleaseCapture(void);
+ W32KAPI INT     WINAPI NtUserReleaseDC( HWND hwnd, HDC hdc );
+@@ -1431,6 +1444,25 @@ enum
+     NtUserCallHwndParam_SetRawWindowPos,
+     NtUserCallHwndParam_GetPrivateData,
+     NtUserCallHwndParam_SetPrivateData,
++    NtUserCallHwndParam_DelegateInput,
++    NtUserCallHwndParam_UndelegateInput,
++    NtUserCallHwndParam_HandleDelegatedInput,
++};
++
++/* NtUserCallHwndParam_DelegateInput params (hwnd is the delegate's window) */
++struct delegate_input_params
++{
++    DWORD thread_id;
++    UINT64 callback;
++    UINT64 context;
++    DWORD flags;
++};
++
++/* NtUserCallHwndParam_HandleDelegatedInput params (hwnd is msg->hwnd) */
++struct handle_delegated_input_params
++{
++    const MSG *msg;
++    UINT option;
+ };
+ 
+ struct get_window_rects_params

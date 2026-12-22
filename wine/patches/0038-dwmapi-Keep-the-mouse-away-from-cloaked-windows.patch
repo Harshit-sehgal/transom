@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 11:38:16 +0530
+Subject: [PATCH] dwmapi: Keep the mouse away from cloaked windows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index e1d1ea1abb55eb2a427f21da104fb246518ff13b..9ce2daea2315ed41cdf284842e31add81deee81e 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -32,6 +32,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
+ 
++static const WCHAR cloakedW[] = L"__wine_dwm_cloaked";
++
+ 
+ /**********************************************************************
+  *           DwmIsCompositionEnabled         (DWMAPI.@)
+@@ -142,10 +144,24 @@ HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND hwnd)
+ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attribute, DWORD size)
+ {
+     static BOOL once;
++    DWORD pid;
+ 
+-    if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
++    TRACE("(%p, %lx, %p, %lx)\n", hwnd, attributenum, attribute, size);
+ 
+-    return S_OK;
++    switch (attributenum)
++    {
++    case DWMWA_CLOAK:
++        if (!attribute || size < sizeof(BOOL)) return E_INVALIDARG;
++        if (!GetWindowThreadProcessId(hwnd, &pid)) return E_HANDLE;
++        if (pid != GetCurrentProcessId()) return E_ACCESSDENIED;
++        /* the server keeps the mouse away from the window */
++        if (!SetPropW(hwnd, cloakedW, ULongToHandle(!!*(const BOOL *)attribute)))
++            return HRESULT_FROM_WIN32(GetLastError());
++        return S_OK;
++    default:
++        if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
++        return S_OK;
++    }
+ }
+ 
+ /**********************************************************************
+@@ -258,6 +274,20 @@ HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attribute, PVOID pv_attrib
+         SetThreadDpiAwarenessContext(context);
+         break;
+     }
++    case DWMWA_CLOAKED:
++    {
++        HWND parent = hwnd;
++
++        if (!pv_attribute)
++            return E_INVALIDARG;
++        if (size < sizeof(DWORD))
++            return E_NOT_SUFFICIENT_BUFFER;
++        *(DWORD *)pv_attribute = GetPropW(hwnd, cloakedW) ? DWM_CLOAKED_APP : 0;
++        while (!*(DWORD *)pv_attribute && (parent = GetAncestor(parent, GA_PARENT)))
++            if (GetPropW(parent, cloakedW)) *(DWORD *)pv_attribute = DWM_CLOAKED_INHERITED;
++        hr = S_OK;
++        break;
++    }
+     default:
+         FIXME("attribute %ld not implemented.\n", attribute);
+         hr = E_NOTIMPL;
+diff --git a/server/window.c b/server/window.c
+index 3cd82b0c3fd08ef0d3b9f917b3fdf5aca4f691db..f05f7d85b0719063a19e18206edfb7db32c1ea15 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -78,6 +78,7 @@ struct window
+     unsigned int     ex_style;        /* window extended style */
+     unsigned int     is_linked : 1;   /* is it linked into the parent z-order list? */
+     unsigned int     is_layered : 1;  /* has layered info been set? */
++    unsigned int     is_cloaked : 1;  /* has DWM been asked to hide the window? */
+     unsigned int     is_orphan : 1;   /* is window orphaned */
+     unsigned int     set_foreground : 1;/* has window been foreground once */
+     unsigned int     color_key;       /* color key for a layered window */
+@@ -671,6 +672,7 @@ static struct window *create_window( struct window *parent, struct window *owner
+     win->ex_style       = 0;
+     win->is_linked      = 0;
+     win->is_layered     = 0;
++    win->is_cloaked     = 0;
+     win->is_orphan      = 0;
+     win->set_foreground = 0;
+     win->text           = NULL;
+@@ -927,6 +929,7 @@ static int is_point_in_window( struct window *win, int *x, int *y, struct ratio
+         return 0;  /* disabled child */
+     if ((win->ex_style & (WS_EX_LAYERED|WS_EX_TRANSPARENT)) == (WS_EX_LAYERED|WS_EX_TRANSPARENT))
+         return 0;  /* transparent */
++    if (win->is_cloaked) return 0;  /* still visible for the API, but not to the user */
+     map_dpi_point( win, x, y, dpi, get_window_dpi( win ) );
+     if (!point_in_rect( &win->visible_rect, *x, *y ))
+         return 0;  /* not in window */
+@@ -3149,6 +3152,10 @@ DECL_HANDLER(redraw_window)
+ }
+ 
+ 
++/* property that dwmapi sets to cloak a window */
++static const WCHAR cloakedW[] = {'_','_','w','i','n','e','_','d','w','m','_','c','l','o','a','k','e','d'};
++static const struct unicode_str cloaked_str = { cloakedW, sizeof(cloakedW) };
++
+ /* set a window property */
+ DECL_HANDLER(set_window_property)
+ {
+@@ -3164,6 +3171,8 @@ DECL_HANDLER(set_window_property)
+         if (atom)
+         {
+             set_property( win, atom, req->data, PROP_TYPE_STRING );
++            if (name.len == cloaked_str.len && !memcmp( name.str, cloaked_str.str, name.len ))
++                win->is_cloaked = !!req->data;
+             release_atom( table, atom );
+         }
+     }

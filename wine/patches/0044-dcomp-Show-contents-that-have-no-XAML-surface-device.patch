@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 12:21:30 +0530
+Subject: [PATCH] dcomp: Show contents that have no XAML surface device.
+
+Chromium draws only with swapchains. Waiting for a XAML device left its windows and popups white.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 8752135d990ff7d120a7d5de4325d53e8ab9cc1a..8b338facb5b806543629c5eb0b72298807df1737 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -112,6 +112,7 @@ struct composition_target
+ 
+     /* GPU compositor state (gpu.c), NULL while the GDI path is used. */
+     struct dcomp_gpu *gpu;
++    DWORD device_wait_tick;      /* when do_composite_dxgi_surface() began to wait for a device */
+     HRESULT last_composite_hr;   /* TEMP DIAG */
+ };
+ 
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index fad0c51f6030ae9e3e1fd15863405085238a4241..fffa6467751577858c13b777c1f05a7a25ad8dd6 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -470,8 +470,21 @@ static void do_composite_dxgi_surface(const struct composition_target *target,
+             if (!preferred)
+             {
+                 /* no dcomp surface exists yet (XAML has not drawn): composing this layer now
+-                 * would bind the compositor to its device; wait for the next frame instead */
+-                TRACE("No surface rendering device yet, deferring the compositor of target %p.\n", target);
++                 * would bind the compositor to its device; wait for the next frame instead.
++                 * A browser or game without XAML has only swapchains and never gets a dcomp
++                 * surface, so do not wait for long; a layer that cannot be shared with the
++                 * device chosen here still moves the compositor to its own (dcomp_gpu_draw()). */
++                DWORD now = GetTickCount();
++
++                if (!target->device_wait_tick)
++                    ((struct composition_target *)target)->device_wait_tick = now | 1;
++                if (now - target->device_wait_tick < 250)
++                {
++                    TRACE("No surface rendering device yet, deferring the compositor of target %p.\n", target);
++                    goto done;
++                }
++                if (SUCCEEDED(dcomp_gpu_begin_frame((struct composition_target *)target, device, &target->back_size)))
++                    dcomp_gpu_draw((struct composition_target *)target, texture, subresource, &dst, clip, opacity);
+                 goto done;
+             }
+             hr = dcomp_gpu_begin_frame(target, preferred, &target->back_size);

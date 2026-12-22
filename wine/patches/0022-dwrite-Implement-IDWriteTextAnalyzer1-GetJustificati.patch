@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 06:06:10 +0530
+Subject: [PATCH] dwrite: Implement
+ IDWriteTextAnalyzer1::GetJustificationOpportunities().
+
+
+diff --git a/dlls/dwrite/analyzer.c b/dlls/dwrite/analyzer.c
+index c52226fe60f5791a365136e99b07a007ee5a3fc4..d9e1cec2e34459b01abccf907db2d7d2f231d162 100644
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -2202,13 +2202,51 @@ static HRESULT WINAPI dwritetextanalyzer1_GetTextComplexity(IDWriteTextAnalyzer2
+     return hr;
+ }
+ 
++/* Opportunities are on the last glyph of each cluster: blanks stretch first, then, for scripts
++ * whose letters don't join, the gaps between characters. The maximums are estimates, they have
++ * not been compared with Windows. */
+ static HRESULT WINAPI dwritetextanalyzer1_GetJustificationOpportunities(IDWriteTextAnalyzer2 *iface,
+     IDWriteFontFace *face, FLOAT font_em_size, DWRITE_SCRIPT_ANALYSIS sa, UINT32 length, UINT32 glyph_count,
+     const WCHAR *text, const UINT16 *clustermap, const DWRITE_SHAPING_GLYPH_PROPERTIES *prop, DWRITE_JUSTIFICATION_OPPORTUNITY *jo)
+ {
+-    FIXME("(%p %.2f %u %u %u %s %p %p %p): stub\n", face, font_em_size, sa.script, length, glyph_count,
++    BOOL joined;
++    UINT32 i, j;
++
++    TRACE("%p, %.2f, %u, %u, %u, %s, %p, %p, %p.\n", face, font_em_size, sa.script, length, glyph_count,
+         debugstr_wn(text, length), clustermap, prop, jo);
+-    return E_NOTIMPL;
++
++    if (sa.script > Script_LastId || (glyph_count && (!prop || !jo)))
++        return E_INVALIDARG;
++
++    joined = dwritescripts_properties[sa.script].props.isCursiveWriting;
++    memset(jo, 0, glyph_count * sizeof(*jo));
++
++    for (i = 0; i < glyph_count; i = j)
++    {
++        BOOL blank = FALSE, spacing = FALSE;
++
++        j = i;
++        do
++        {
++            blank |= prop[j].justification == SCRIPT_JUSTIFY_BLANK || prop[j].justification == SCRIPT_JUSTIFY_ARABIC_BLANK;
++            spacing |= !prop[j].isZeroWidthSpace;
++        } while (++j < glyph_count && !prop[j].isClusterStart);
++
++        if (!spacing || (joined && !blank)) continue;
++
++        jo[j - 1].applyToTrailingEdge = 1;
++        jo[j - 1].allowResidualExpansion = 1;
++        jo[j - 1].expansionPriority = blank ? 1 : 2;
++        jo[j - 1].expansionMaximum = font_em_size * (blank ? 0.5f : 0.25f);
++        if (blank)
++        {
++            jo[j - 1].allowResidualCompression = 1;
++            jo[j - 1].compressionPriority = 1;
++            jo[j - 1].compressionMaximum = font_em_size * 0.125f;
++        }
++    }
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI dwritetextanalyzer1_JustifyGlyphAdvances(IDWriteTextAnalyzer2 *iface,

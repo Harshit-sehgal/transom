@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 12:39:26 +0530
+Subject: [PATCH] wine.inf: Register the Windows Runtime classes that makedep
+ cannot.
+
+Dia stopped on its first start because Windows.Media.Core.MediaSource was implemented but not registered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.ui/classes.idl b/dlls/windows.ui/classes.idl
+index 2a5513dda3f0dd681d638978b94ab25276a53709..01be75bd1848bf895071786cc486132b8d3cb391 100644
+--- a/dlls/windows.ui/classes.idl
++++ b/dlls/windows.ui/classes.idl
+@@ -35,6 +35,7 @@ import "windows.ui.input.idl";
+ import "windows.ui.windowmanagement.idl";
+ import "windows.ui.viewmanagement.idl";
+ import "windows.ui.startscreen.idl";
++import "windows.ui.text.idl";
+ 
+ namespace Windows.Devices.Input {
+     runtimeclass KeyboardCapabilities;
+@@ -53,6 +54,10 @@ namespace Windows.UI.StartScreen {
+     runtimeclass JumpList;
+ }
+ 
++namespace Windows.UI.Text {
++    runtimeclass FontWeights;
++}
++
+ namespace Windows.UI.ViewManagement {
+     runtimeclass AccessibilitySettings;
+     runtimeclass UISettings;
+diff --git a/include/windows.ui.text.idl b/include/windows.ui.text.idl
+index 28d2ecf144eef3ee450abaee22bec134254b561e..f11490f46dabd741054aea71fd580b0fd9d7eefe 100644
+--- a/include/windows.ui.text.idl
++++ b/include/windows.ui.text.idl
+@@ -31,6 +31,12 @@ import "windows.globalization.idl";
+ namespace Windows.UI.Text
+ {
+     typedef enum UnderlineType UnderlineType;
++    typedef struct FontWeight FontWeight;
++
++    interface IFontWeights;
++    interface IFontWeightsStatics;
++
++    runtimeclass FontWeights;
+ 
+     declare
+     {
+@@ -61,4 +67,50 @@ namespace Windows.UI.Text
+         ThickDotted     = 18,
+         ThickLongDash   = 19
+     };
++
++    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    struct FontWeight
++    {
++        UINT16 Weight;
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.FontWeights),
++        uuid(7880a444-01ab-4997-8517-df822a0c45f1)
++    ]
++    interface IFontWeights : IInspectable
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.FontWeights),
++        uuid(b3b579d5-1ba9-48eb-9dad-c095e8c23ba3)
++    ]
++    interface IFontWeightsStatics : IInspectable
++    {
++        [propget] HRESULT Black([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT Bold([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT ExtraBlack([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT ExtraBold([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT ExtraLight([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT Light([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT Medium([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT Normal([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT SemiBold([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT SemiLight([out, retval] Windows.UI.Text.FontWeight *value);
++        [propget] HRESULT Thin([out, retval] Windows.UI.Text.FontWeight *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Text.IFontWeightsStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass FontWeights
++    {
++        [default] interface Windows.UI.Text.IFontWeights;
++    }
+ }
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 9288b580b6899a494f8c0229a1af4b13ba9a1083..db00517a8ab7dfb51853985d9b5f623fecaa3211 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -70,7 +70,8 @@ AddReg=\
+     Printing,\
+     Services, \
+     SessionMgr,\
+-    ThemeManager
++    ThemeManager,\
++    WinRTClasses
+ 
+ [DefaultInstall]
+ Needs=BaseInstall
+@@ -119,7 +120,8 @@ AddReg=\
+     LicenseInformation,\
+     MCI,\
+     Misc,\
+-    VersionInfo
++    VersionInfo,\
++    WinRTClasses
+ 
+ [Wow64Install.ntx86]
+ Needs=BaseWow64Install
+@@ -1357,3 +1359,25 @@ InfFiles  = 17
+ NlsFiles  = 11
+ SortFiles = 10,globalization\sorting
+ WinmdFiles = 11,winmetadata
++
++; Classes the DLLs serve, but whose IDL has no runtimeclass that makedep could register
++[WinRTClasses]
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Foundation.WwwFormUrlDecoder,"DllPath",,"%11%\iertutil.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.DataPackagePropertySet,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.DataPackagePropertySetView,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.DataPackageView,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.ShareProvider,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.ApplicationModel.DataTransfer.ShareUIOptions,"DllPath",,"%11%\windows.applicationmodel.dataexchange.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Globalization.NumberFormatting.DecimalFormatter,"DllPath",,"%11%\windows.globalization.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Media.Core.MediaBinder,"DllPath",,"%11%\windows.media.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Media.Core.MediaSource,"DllPath",,"%11%\windows.media.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Media.Core.TimedTextSource,"DllPath",,"%11%\windows.media.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Media.Playback.MediaPlaybackItem,"DllPath",,"%11%\windows.media.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Media.Streaming.Adaptive.AdaptiveMediaSource,"DllPath",,"%11%\windows.media.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Networking.NetworkOperators.MobileBroadbandModem,"DllPath",,"%11%\windows.networking.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Networking.Proximity.ProximityDevice,"DllPath",,"%11%\windows.networking.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.ApplicationDataCompositeValue,"DllPath",,"%11%\windows.storage.applicationdata.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.FileIO,"DllPath",,"%11%\windows.storage.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.Search.QueryOptions,"DllPath",,"%11%\windows.storage.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.Streams.RandomAccessStream,"DllPath",,"%11%\windows.storage.dll"
++HKLM,Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.UI.Notifications.ToastNotification,"DllPath",,"%11%\wpnapps.dll"

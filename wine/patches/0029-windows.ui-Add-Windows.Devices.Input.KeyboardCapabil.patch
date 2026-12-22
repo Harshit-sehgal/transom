@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 10:55:29 +0530
+Subject: [PATCH] windows.ui: Add Windows.Devices.Input.KeyboardCapabilities.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index 90a7ca0809c548924474bfe8bb6d6481b81bd298..9f1e7875b6c5fac8056ab49c25bb0dbac8c24c9c 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -8,6 +8,7 @@ SOURCES = \
+ 	fontweights.c \
+ 	inputpane.c \
+ 	jumplist.c \
++	keyboardcapabilities.c \
+ 	main.c \
+ 	uisettings.c \
+ 	uiviewsettings.c \
+diff --git a/dlls/windows.ui/classes.idl b/dlls/windows.ui/classes.idl
+index 7ef8840d85f58fadbc790a8718c06d415fbd2929..f5bf47c8ccd257255a796e55106c2b92bd25671f 100644
+--- a/dlls/windows.ui/classes.idl
++++ b/dlls/windows.ui/classes.idl
+@@ -36,6 +36,10 @@ import "windows.ui.windowmanagement.idl";
+ import "windows.ui.viewmanagement.idl";
+ import "windows.ui.startscreen.idl";
+ 
++namespace Windows.Devices.Input {
++    runtimeclass KeyboardCapabilities;
++}
++
+ namespace Windows.UI.Core {
+     runtimeclass CoreWindow;
+ }
+diff --git a/dlls/windows.ui/keyboardcapabilities.c b/dlls/windows.ui/keyboardcapabilities.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b7ab3fd742bf5284465b79c9ec5597e558e9f94
+--- /dev/null
++++ b/dlls/windows.ui/keyboardcapabilities.c
+@@ -0,0 +1,156 @@
++/* WinRT Windows.Devices.Input.KeyboardCapabilities Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++/* The object has no state, so one static instance serves as every object. */
++
++static HRESULT WINAPI keyboard_QueryInterface( IKeyboardCapabilities *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IKeyboardCapabilities ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI keyboard_AddRef( IKeyboardCapabilities *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI keyboard_Release( IKeyboardCapabilities *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI keyboard_GetIids( IKeyboardCapabilities *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI keyboard_GetRuntimeClassName( IKeyboardCapabilities *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_Devices_Input_KeyboardCapabilities,
++                                ARRAY_SIZE(RuntimeClass_Windows_Devices_Input_KeyboardCapabilities) - 1, class_name );
++}
++
++static HRESULT WINAPI keyboard_GetTrustLevel( IKeyboardCapabilities *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI keyboard_get_KeyboardPresent( IKeyboardCapabilities *iface, INT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = GetKeyboardType( 0 ) != 0;
++    return S_OK;
++}
++
++static const struct IKeyboardCapabilitiesVtbl keyboard_vtbl =
++{
++    keyboard_QueryInterface,
++    keyboard_AddRef,
++    keyboard_Release,
++    /* IInspectable methods */
++    keyboard_GetIids,
++    keyboard_GetRuntimeClassName,
++    keyboard_GetTrustLevel,
++    /* IKeyboardCapabilities methods */
++    keyboard_get_KeyboardPresent,
++};
++
++static IKeyboardCapabilities keyboard = { &keyboard_vtbl };
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    return keyboard_GetIids( &keyboard, iid_count, iids );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    return keyboard_GetRuntimeClassName( &keyboard, class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    return keyboard_GetTrustLevel( &keyboard, trust_level );
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    *instance = (IInspectable *)&keyboard;
++    return S_OK;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++static IActivationFactory factory = { &factory_vtbl };
++IActivationFactory *keyboardcapabilities_factory = &factory;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index 3cbd6c6ad9571659fe1f8d1a41e4341c61542432..62b7b4ccd12dde6626a79e2d647bf8e388fca35e 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -56,6 +56,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_StartScreen_JumpList ))
+         IActivationFactory_QueryInterface( jumplist_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Input_KeyboardCapabilities ))
++        IActivationFactory_QueryInterface( keyboardcapabilities_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (!wcscmp( buffer, L"Windows.UI.Text.FontWeights" ))
+         IActivationFactory_QueryInterface( fontweights_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index 57d26fda793f13dd3cb04d53eee988c8c47b1cab..6e386084cad9c84088f02b1058c380aba2df6b71 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -33,6 +33,8 @@
+ #include "windows.foundation.h"
+ #define WIDL_using_Windows_UI
+ #include "windows.ui.h"
++#define WIDL_using_Windows_Devices_Input
++#include "windows.devices.input.h"
+ #define WIDL_using_Windows_UI_Core
+ #include "windows.ui.core.h"
+ #define WIDL_using_Windows_UI_ViewManagement
+@@ -47,6 +49,7 @@ extern IActivationFactory *uiviewsettings_factory;
+ extern IActivationFactory *fontweights_factory;
+ extern IActivationFactory *inputpane_factory;
+ extern IActivationFactory *jumplist_factory;
++extern IActivationFactory *keyboardcapabilities_factory;
+ extern IActivationFactory *corewindow_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+diff --git a/include/windows.devices.input.idl b/include/windows.devices.input.idl
+index db390e5fff36ab880c9dba87b15463332ce354d4..115a12ea6bbb4102a8fecfe50f5f44382bcb069f 100644
+--- a/include/windows.devices.input.idl
++++ b/include/windows.devices.input.idl
+@@ -30,10 +30,12 @@ namespace Windows.Devices.Input {
+     typedef enum PointerDeviceType PointerDeviceType;
+     typedef struct PointerDeviceUsage PointerDeviceUsage;
+ 
++    interface IKeyboardCapabilities;
+     interface IPointerDevice;
+     interface IPointerDevice2;
+     interface IPointerDeviceStatics;
+ 
++    runtimeclass KeyboardCapabilities;
+     runtimeclass PointerDevice;
+ 
+     declare {
+@@ -112,4 +114,25 @@ namespace Windows.Devices.Input {
+         [default] interface Windows.Devices.Input.IPointerDevice;
+         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Input.IPointerDevice2;
+     }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Input.KeyboardCapabilities),
++        uuid(3a3f9b56-6798-4bbc-833e-0f34b17c65ff)
++    ]
++    interface IKeyboardCapabilities : IInspectable
++    {
++        [propget] HRESULT KeyboardPresent([out, retval] INT32 *value);
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass KeyboardCapabilities
++    {
++        [default] interface Windows.Devices.Input.IKeyboardCapabilities;
++    }
+ }

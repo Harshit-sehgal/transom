@@ -1,0 +1,650 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 06:00:37 +0530
+Subject: [PATCH] threadpoolwinrt: Add ThreadPoolTimer; don't write to missing
+ critical section debug info.
+
+From wine-ultimate.
+
+diff --git a/dlls/threadpoolwinrt/classes.idl b/dlls/threadpoolwinrt/classes.idl
+index 114580a7fe0dc5a098b21fb0e4816fe0e54165bb..ba7117abc3335bedf98f17db9b66aeb816a7dcb9 100644
+--- a/dlls/threadpoolwinrt/classes.idl
++++ b/dlls/threadpoolwinrt/classes.idl
+@@ -23,4 +23,5 @@ import "windows.system.threading.idl";
+ 
+ namespace Windows.System.Threading {
+     runtimeclass ThreadPool;
++    runtimeclass ThreadPoolTimer;
+ }
+diff --git a/dlls/threadpoolwinrt/main.c b/dlls/threadpoolwinrt/main.c
+index 5b26d6d0d9a7e95fad8338af46d59bedcc8e17e9..815c930a772f5543e130c6bf6340ce0ec97cefc6 100644
+--- a/dlls/threadpoolwinrt/main.c
++++ b/dlls/threadpoolwinrt/main.c
+@@ -129,7 +129,6 @@ static ULONG STDMETHODCALLTYPE async_action_Release(IAsyncAction *iface)
+     if (!refcount)
+     {
+         if (action->handler) IAsyncActionCompletedHandler_Release(action->handler);
+-        action->cs.DebugInfo->Spare[0] = 0;
+         DeleteCriticalSection(&action->cs);
+         free(action);
+     }
+@@ -376,7 +375,6 @@ static HRESULT async_action_create(IAsyncAction **ret)
+     object->refcount = 1;
+     object->status = Started;
+     InitializeCriticalSection(&object->cs);
+-    object->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": async_action.cs");
+     {
+         static LONG next_id;
+         object->id = InterlockedIncrement(&next_id);
+@@ -715,6 +713,490 @@ static struct threadpool_factory threadpool_factory =
+     .refcount = 1,
+ };
+ 
++/* Windows.System.Threading.ThreadPoolTimer
++ *
++ * A timer is backed by a Win32 thread pool timer (TP_TIMER) in the default pool, so the
++ * elapsed handler runs on a pool thread. The object keeps a reference to itself while
++ * the timer is armed; that reference is released by a finalizer work item which runs on
++ * a pool thread once the timer can no longer fire (after Cancel(), or after a one-shot
++ * timer elapsed), waits for in-flight callbacks, closes the TP_TIMER and invokes the
++ * TimerDestroyedHandler exactly once. Doing that on a separate pool thread rather than
++ * inline lets Cancel() be called from inside the elapsed handler without deadlocking on
++ * WaitForThreadpoolTimerCallbacks(). */
++
++enum timer_state
++{
++    TIMER_STATE_ARMED,
++    TIMER_STATE_DONE,
++};
++
++struct threadpool_timer
++{
++    IThreadPoolTimer IThreadPoolTimer_iface;
++    LONG refcount;
++
++    ITimerElapsedHandler *handler;
++    ITimerDestroyedHandler *destroyed;
++    TimeSpan delay;
++    TimeSpan period;
++    BOOL periodic;
++
++    TP_TIMER *tp_timer;
++    TP_WORK *finalizer;
++    LONG state;
++};
++
++static inline struct threadpool_timer *impl_from_IThreadPoolTimer(IThreadPoolTimer *iface)
++{
++    return CONTAINING_RECORD(iface, struct threadpool_timer, IThreadPoolTimer_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_QueryInterface(IThreadPoolTimer *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualIID(iid, &IID_IThreadPoolTimer)
++            || IsEqualIID(iid, &IID_IInspectable)
++            || IsEqualIID(iid, &IID_IAgileObject)
++            || IsEqualIID(iid, &IID_IUnknown))
++    {
++        *out = iface;
++        IUnknown_AddRef((IUnknown *)*out);
++        return S_OK;
++    }
++
++    *out = NULL;
++    WARN("Unsupported interface %s.\n", debugstr_guid(iid));
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE threadpool_timer_AddRef(IThreadPoolTimer *iface)
++{
++    struct threadpool_timer *timer = impl_from_IThreadPoolTimer(iface);
++    ULONG refcount = InterlockedIncrement(&timer->refcount);
++
++    TRACE("iface %p, refcount %lu.\n", iface, refcount);
++
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE threadpool_timer_Release(IThreadPoolTimer *iface)
++{
++    struct threadpool_timer *timer = impl_from_IThreadPoolTimer(iface);
++    ULONG refcount = InterlockedDecrement(&timer->refcount);
++
++    TRACE("iface %p, refcount %lu.\n", iface, refcount);
++
++    if (!refcount)
++    {
++        /* The finalizer has already closed the pool objects and released the handlers
++         * unless creation failed before the timer was armed. */
++        if (timer->tp_timer) CloseThreadpoolTimer(timer->tp_timer);
++        if (timer->finalizer) CloseThreadpoolWork(timer->finalizer);
++        if (timer->handler) ITimerElapsedHandler_Release(timer->handler);
++        if (timer->destroyed) ITimerDestroyedHandler_Release(timer->destroyed);
++        free(timer);
++    }
++
++    return refcount;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_GetIids(IThreadPoolTimer *iface, ULONG *iid_count, IID **iids)
++{
++    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_GetRuntimeClassName(IThreadPoolTimer *iface, HSTRING *class_name)
++{
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++
++    return WindowsCreateString(RuntimeClass_Windows_System_Threading_ThreadPoolTimer,
++            ARRAY_SIZE(RuntimeClass_Windows_System_Threading_ThreadPoolTimer) - 1, class_name);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_GetTrustLevel(IThreadPoolTimer *iface, TrustLevel *trust_level)
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_get_Period(IThreadPoolTimer *iface, TimeSpan *value)
++{
++    struct threadpool_timer *timer = impl_from_IThreadPoolTimer(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    *value = timer->period;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_get_Delay(IThreadPoolTimer *iface, TimeSpan *value)
++{
++    struct threadpool_timer *timer = impl_from_IThreadPoolTimer(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    *value = timer->delay;
++    return S_OK;
++}
++
++/* Called at most once per timer, from any thread. Disarms the TP timer and queues the
++ * finalizer, which owns the "armed" reference from now on. */
++static void threadpool_timer_finish(struct threadpool_timer *timer)
++{
++    if (InterlockedCompareExchange(&timer->state, TIMER_STATE_DONE, TIMER_STATE_ARMED) != TIMER_STATE_ARMED)
++        return;
++
++    SetThreadpoolTimer(timer->tp_timer, NULL, 0, 0);
++    SubmitThreadpoolWork(timer->finalizer);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_Cancel(IThreadPoolTimer *iface)
++{
++    struct threadpool_timer *timer = impl_from_IThreadPoolTimer(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    threadpool_timer_finish(timer);
++    return S_OK;
++}
++
++static const IThreadPoolTimerVtbl threadpool_timer_vtbl =
++{
++    threadpool_timer_QueryInterface,
++    threadpool_timer_AddRef,
++    threadpool_timer_Release,
++    /* IInspectable methods */
++    threadpool_timer_GetIids,
++    threadpool_timer_GetRuntimeClassName,
++    threadpool_timer_GetTrustLevel,
++    /* IThreadPoolTimer methods */
++    threadpool_timer_get_Period,
++    threadpool_timer_get_Delay,
++    threadpool_timer_Cancel,
++};
++
++static void CALLBACK threadpool_timer_callback(TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *tp_timer)
++{
++    struct threadpool_timer *timer = context;
++    HRESULT hr;
++
++    TRACE("timer %p, tp_timer %p.\n", timer, tp_timer);
++
++    if (timer->state != TIMER_STATE_ARMED)
++        return;
++
++    hr = ITimerElapsedHandler_Invoke(timer->handler, &timer->IThreadPoolTimer_iface);
++    if (FAILED(hr)) WARN("Elapsed handler for timer %p returned %#lx.\n", timer, hr);
++
++    if (!timer->periodic)
++        threadpool_timer_finish(timer);
++}
++
++static void CALLBACK threadpool_timer_finalize(TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work)
++{
++    struct threadpool_timer *timer = context;
++    HRESULT hr;
++
++    TRACE("timer %p, work %p.\n", timer, work);
++
++    /* Runs on its own pool thread, so waiting here is safe even when Cancel() was called
++     * from inside the elapsed handler. */
++    WaitForThreadpoolTimerCallbacks(timer->tp_timer, TRUE);
++    CloseThreadpoolTimer(timer->tp_timer);
++    timer->tp_timer = NULL;
++
++    ITimerElapsedHandler_Release(timer->handler);
++    timer->handler = NULL;
++
++    if (timer->destroyed)
++    {
++        hr = ITimerDestroyedHandler_Invoke(timer->destroyed, &timer->IThreadPoolTimer_iface);
++        if (FAILED(hr)) WARN("Destroyed handler for timer %p returned %#lx.\n", timer, hr);
++        ITimerDestroyedHandler_Release(timer->destroyed);
++        timer->destroyed = NULL;
++    }
++
++    /* Closing the work object from its own callback is allowed. */
++    CloseThreadpoolWork(work);
++    timer->finalizer = NULL;
++
++    IThreadPoolTimer_Release(&timer->IThreadPoolTimer_iface);
++}
++
++static HRESULT threadpool_timer_create(ITimerElapsedHandler *handler, TimeSpan interval, BOOL periodic,
++        ITimerDestroyedHandler *destroyed, IThreadPoolTimer **ret)
++{
++    struct threadpool_timer *timer;
++    LARGE_INTEGER due;
++    FILETIME due_time;
++    DWORD period_ms = 0;
++
++    *ret = NULL;
++
++    if (!handler)
++        return E_INVALIDARG;
++
++    if (periodic)
++    {
++        /* A period of zero would be a one-shot timer for SetThreadpoolTimer(). */
++        if (interval.Duration <= 0)
++            return E_INVALIDARG;
++        period_ms = (interval.Duration + 9999) / 10000;
++        if (!period_ms) period_ms = 1;
++    }
++    else if (interval.Duration < 0)
++    {
++        interval.Duration = 0;
++    }
++
++    if (!(timer = calloc(1, sizeof(*timer))))
++        return E_OUTOFMEMORY;
++
++    timer->IThreadPoolTimer_iface.lpVtbl = &threadpool_timer_vtbl;
++    timer->refcount = 1;
++    timer->periodic = periodic;
++    if (periodic)
++        timer->period = interval;
++    timer->delay = interval;
++    timer->state = TIMER_STATE_ARMED;
++
++    if (!(timer->tp_timer = CreateThreadpoolTimer(threadpool_timer_callback, timer, NULL))
++            || !(timer->finalizer = CreateThreadpoolWork(threadpool_timer_finalize, timer, NULL)))
++    {
++        WARN("Failed to create thread pool objects, error %lu.\n", GetLastError());
++        IThreadPoolTimer_Release(&timer->IThreadPoolTimer_iface);
++        return E_FAIL;
++    }
++
++    ITimerElapsedHandler_AddRef((timer->handler = handler));
++    if (destroyed)
++        ITimerDestroyedHandler_AddRef((timer->destroyed = destroyed));
++
++    /* Reference held while armed, released by the finalizer. */
++    IThreadPoolTimer_AddRef(&timer->IThreadPoolTimer_iface);
++    IThreadPoolTimer_AddRef((*ret = &timer->IThreadPoolTimer_iface));
++    IThreadPoolTimer_Release(&timer->IThreadPoolTimer_iface);
++
++    /* Negative due time is relative to now, in 100 ns units like TimeSpan. */
++    due.QuadPart = -interval.Duration;
++    due_time.dwLowDateTime = due.LowPart;
++    due_time.dwHighDateTime = due.HighPart;
++    SetThreadpoolTimer(timer->tp_timer, &due_time, period_ms, 0);
++
++    return S_OK;
++}
++
++struct threadpool_timer_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IThreadPoolTimerStatics IThreadPoolTimerStatics_iface;
++    LONG refcount;
++};
++
++static inline struct threadpool_timer_factory *impl_from_timer_IActivationFactory(IActivationFactory *iface)
++{
++    return CONTAINING_RECORD(iface, struct threadpool_timer_factory, IActivationFactory_iface);
++}
++
++static inline struct threadpool_timer_factory *impl_from_IThreadPoolTimerStatics(IThreadPoolTimerStatics *iface)
++{
++    return CONTAINING_RECORD(iface, struct threadpool_timer_factory, IThreadPoolTimerStatics_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_factory_QueryInterface(
++        IActivationFactory *iface, REFIID iid, void **out)
++{
++    struct threadpool_timer_factory *factory = impl_from_timer_IActivationFactory(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, &IID_IActivationFactory))
++    {
++        IUnknown_AddRef(iface);
++        *out = &factory->IActivationFactory_iface;
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, &IID_IThreadPoolTimerStatics))
++    {
++        IUnknown_AddRef(iface);
++        *out = &factory->IThreadPoolTimerStatics_iface;
++        return S_OK;
++    }
++
++    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE threadpool_timer_factory_AddRef(IActivationFactory *iface)
++{
++    struct threadpool_timer_factory *factory = impl_from_timer_IActivationFactory(iface);
++    ULONG refcount = InterlockedIncrement(&factory->refcount);
++
++    TRACE("iface %p, refcount %lu.\n", iface, refcount);
++
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE threadpool_timer_factory_Release(IActivationFactory *iface)
++{
++    struct threadpool_timer_factory *factory = impl_from_timer_IActivationFactory(iface);
++    ULONG refcount = InterlockedDecrement(&factory->refcount);
++
++    TRACE("iface %p, refcount %lu.\n", iface, refcount);
++
++    return refcount;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_factory_GetIids(
++        IActivationFactory *iface, ULONG *iid_count, IID **iids)
++{
++    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_factory_GetRuntimeClassName(
++        IActivationFactory *iface, HSTRING *class_name)
++{
++    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_factory_GetTrustLevel(
++        IActivationFactory *iface, TrustLevel *trust_level)
++{
++    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_factory_ActivateInstance(
++        IActivationFactory *iface, IInspectable **instance)
++{
++    FIXME("iface %p, instance %p stub!\n", iface, instance);
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl threadpool_timer_factory_vtbl =
++{
++    threadpool_timer_factory_QueryInterface,
++    threadpool_timer_factory_AddRef,
++    threadpool_timer_factory_Release,
++    /* IInspectable methods */
++    threadpool_timer_factory_GetIids,
++    threadpool_timer_factory_GetRuntimeClassName,
++    threadpool_timer_factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    threadpool_timer_factory_ActivateInstance,
++};
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_QueryInterface(
++        IThreadPoolTimerStatics *iface, REFIID iid, void **object)
++{
++    struct threadpool_timer_factory *factory = impl_from_IThreadPoolTimerStatics(iface);
++    return IActivationFactory_QueryInterface(&factory->IActivationFactory_iface, iid, object);
++}
++
++static ULONG STDMETHODCALLTYPE threadpool_timer_statics_AddRef(IThreadPoolTimerStatics *iface)
++{
++    struct threadpool_timer_factory *factory = impl_from_IThreadPoolTimerStatics(iface);
++    return IActivationFactory_AddRef(&factory->IActivationFactory_iface);
++}
++
++static ULONG STDMETHODCALLTYPE threadpool_timer_statics_Release(IThreadPoolTimerStatics *iface)
++{
++    struct threadpool_timer_factory *factory = impl_from_IThreadPoolTimerStatics(iface);
++    return IActivationFactory_Release(&factory->IActivationFactory_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_GetIids(
++        IThreadPoolTimerStatics *iface, ULONG *iid_count, IID **iids)
++{
++    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_GetRuntimeClassName(
++        IThreadPoolTimerStatics *iface, HSTRING *class_name)
++{
++    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_GetTrustLevel(
++        IThreadPoolTimerStatics *iface, TrustLevel *trust_level)
++{
++    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_CreatePeriodicTimer(
++        IThreadPoolTimerStatics *iface, ITimerElapsedHandler *handler, TimeSpan period, IThreadPoolTimer **timer)
++{
++    TRACE("iface %p, handler %p, period %I64d, timer %p.\n", iface, handler, period.Duration, timer);
++
++    return threadpool_timer_create(handler, period, TRUE, NULL, timer);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_CreateTimer(
++        IThreadPoolTimerStatics *iface, ITimerElapsedHandler *handler, TimeSpan delay, IThreadPoolTimer **timer)
++{
++    TRACE("iface %p, handler %p, delay %I64d, timer %p.\n", iface, handler, delay.Duration, timer);
++
++    return threadpool_timer_create(handler, delay, FALSE, NULL, timer);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_CreatePeriodicTimerWithCompletion(
++        IThreadPoolTimerStatics *iface, ITimerElapsedHandler *handler, TimeSpan period,
++        ITimerDestroyedHandler *destroyed, IThreadPoolTimer **timer)
++{
++    TRACE("iface %p, handler %p, period %I64d, destroyed %p, timer %p.\n", iface, handler, period.Duration,
++            destroyed, timer);
++
++    return threadpool_timer_create(handler, period, TRUE, destroyed, timer);
++}
++
++static HRESULT STDMETHODCALLTYPE threadpool_timer_statics_CreateTimerWithCompletion(
++        IThreadPoolTimerStatics *iface, ITimerElapsedHandler *handler, TimeSpan delay,
++        ITimerDestroyedHandler *destroyed, IThreadPoolTimer **timer)
++{
++    TRACE("iface %p, handler %p, delay %I64d, destroyed %p, timer %p.\n", iface, handler, delay.Duration,
++            destroyed, timer);
++
++    return threadpool_timer_create(handler, delay, FALSE, destroyed, timer);
++}
++
++static const struct IThreadPoolTimerStaticsVtbl threadpool_timer_statics_vtbl =
++{
++    threadpool_timer_statics_QueryInterface,
++    threadpool_timer_statics_AddRef,
++    threadpool_timer_statics_Release,
++    /* IInspectable methods */
++    threadpool_timer_statics_GetIids,
++    threadpool_timer_statics_GetRuntimeClassName,
++    threadpool_timer_statics_GetTrustLevel,
++    /* IThreadPoolTimerStatics methods */
++    threadpool_timer_statics_CreatePeriodicTimer,
++    threadpool_timer_statics_CreateTimer,
++    threadpool_timer_statics_CreatePeriodicTimerWithCompletion,
++    threadpool_timer_statics_CreateTimerWithCompletion,
++};
++
++static struct threadpool_timer_factory threadpool_timer_factory =
++{
++    .IActivationFactory_iface.lpVtbl = &threadpool_timer_factory_vtbl,
++    .IThreadPoolTimerStatics_iface.lpVtbl = &threadpool_timer_statics_vtbl,
++    .refcount = 1,
++};
++
+ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
+ {
+     FIXME("clsid %s, riid %s, out %p stub!\n", debugstr_guid(clsid), debugstr_guid(riid), out);
+@@ -734,6 +1216,11 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+         *factory = &threadpool_factory.IActivationFactory_iface;
+         IUnknown_AddRef(*factory);
+     }
++    else if (!wcscmp(name, RuntimeClass_Windows_System_Threading_ThreadPoolTimer))
++    {
++        *factory = &threadpool_timer_factory.IActivationFactory_iface;
++        IUnknown_AddRef(*factory);
++    }
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/windows.media/mediasource.c b/dlls/windows.media/mediasource.c
+index 7d1dc2d7ec86eaf83b15bc9f8abbd6c9ce35ef67..88dc5c68ff9d46c061939716f31fdedacee03658 100644
+--- a/dlls/windows.media/mediasource.c
++++ b/dlls/windows.media/mediasource.c
+@@ -702,7 +702,6 @@ static ULONG WINAPI binder_Release( IMediaBinderInternal *iface )
+         if (impl->handler) impl->handler->lpVtbl->Release( impl->handler );
+         WindowsDeleteString( impl->path );
+         WindowsDeleteString( impl->token );
+-        impl->cs.DebugInfo->Spare[0] = 0;
+         DeleteCriticalSection( &impl->cs );
+         free( impl );
+     }
+diff --git a/include/windows.system.threading.idl b/include/windows.system.threading.idl
+index f1c3ade103324343bdd30f756fe0d7c63b57d3a4..a1f3a12b1859ff861a0741bfa5c4f75f1f3a63ec 100644
+--- a/include/windows.system.threading.idl
++++ b/include/windows.system.threading.idl
+@@ -30,7 +30,11 @@ namespace Windows.System.Threading
+     typedef enum WorkItemPriority WorkItemPriority;
+     typedef enum WorkItemOptions WorkItemOptions;
+ 
++    interface IThreadPoolTimer;
++    interface IThreadPoolTimerStatics;
++
+     runtimeclass ThreadPool;
++    runtimeclass ThreadPoolTimer;
+ 
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0)
+@@ -58,6 +62,64 @@ namespace Windows.System.Threading
+     ]
+     delegate HRESULT WorkItemHandler([in] Windows.Foundation.IAsyncAction *operation);
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(34ed19fa-8384-4eb9-8209-fb5094eeec35)
++    ]
++    delegate HRESULT TimerDestroyedHandler([in] Windows.System.Threading.ThreadPoolTimer *timer);
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(faaea667-fbeb-49cb-adb2-71184c556e43)
++    ]
++    delegate HRESULT TimerElapsedHandler([in] Windows.System.Threading.ThreadPoolTimer *timer);
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.ThreadPoolTimer),
++        uuid(594ebe78-55ea-4a88-a50d-3402ae1f9cf2)
++    ]
++    interface IThreadPoolTimer : IInspectable
++    {
++        [propget] HRESULT Period([out, retval] Windows.Foundation.TimeSpan *value);
++        [propget] HRESULT Delay([out, retval] Windows.Foundation.TimeSpan *value);
++        HRESULT Cancel();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.ThreadPoolTimer),
++        uuid(1a8a9d02-e482-461b-b8c7-8efad1cce590)
++    ]
++    interface IThreadPoolTimerStatics : IInspectable
++    {
++        [overload("CreatePeriodicTimer")] HRESULT CreatePeriodicTimer(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan period,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++
++        [overload("CreateTimer")] HRESULT CreateTimer(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan delay,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++
++        [overload("CreatePeriodicTimer")] HRESULT CreatePeriodicTimerWithCompletion(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan period,
++                [in] Windows.System.Threading.TimerDestroyedHandler *destroyed,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++
++        [overload("CreateTimer")] HRESULT CreateTimerWithCompletion(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan delay,
++                [in] Windows.System.Threading.TimerDestroyedHandler *destroyed,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.System.Threading.ThreadPool),
+@@ -93,4 +155,15 @@ namespace Windows.System.Threading
+     runtimeclass ThreadPool
+     {
+     }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.System.Threading.IThreadPoolTimerStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass ThreadPoolTimer
++    {
++        [default] interface Windows.System.Threading.IThreadPoolTimer;
++    }
+ }

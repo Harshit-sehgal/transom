@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 15:07:08 +0530
+Subject: [PATCH] ntdll: Free the memory of killed threads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index fd0eafd7e2cfe141a6ac56270f958785a8d29d11..ff5b104855640ad4c2779d56c0d0b8bc91c8aae6 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1353,6 +1353,32 @@ static NTSTATUS spawn_thread( struct thread_data *data )
+ }
+ 
+ 
++/* threads that got killed, and whose memory has to be freed by another thread */
++static struct thread_data *aborted_threads;
++
++/***********************************************************************
++ *           free_aborted_threads
++ *
++ * An aborted thread may be anywhere, so it only queues itself; the next thread creation frees it.
++ */
++static void free_aborted_threads(void)
++{
++    struct thread_data *data, *next;
++    sigset_t sigset;
++
++    if (!ReadPointerAcquire( (void **)&aborted_threads )) return;
++
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    for (data = InterlockedExchangePointer( (void **)&aborted_threads, NULL ); data; data = next)
++    {
++        next = data->next_aborted;
++        pthread_join( data->pthread_id, NULL );
++        virtual_free_thread_data( data );
++    }
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++}
++
++
+ /***********************************************************************
+  *           update_attr_list
+  *
+@@ -1458,6 +1484,8 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
+ 
+     if (!access) access = THREAD_ALL_ACCESS;
+ 
++    free_aborted_threads();
++
+     if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, FALSE )))
+         return status;
+ 
+@@ -1520,10 +1548,18 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
+  */
+ void abort_thread( int status )
+ {
++    struct thread_data *data = get_thread_data();
++
+     if (getenv( "WINE_UWP_TRACE_THREAD_EXIT" ))
+         ERR( "abort_thread( %d ) on thread %04x\n", status, (int)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) );
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
++    if (data->pthread_id)
++    {
++        do data->next_aborted = aborted_threads;
++        while (InterlockedCompareExchangePointer( (void **)&aborted_threads, data,
++                                                  data->next_aborted ) != data->next_aborted);
++    }
+     pthread_exit_wrapper( status );
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 829db1e3e224674ca8cec8ceecea4b87b1baadfe..7ee0f34f4acf8cb5fa2a367fd6a25f6a801c46ea 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -126,6 +126,7 @@ struct thread_data
+     void        *start;             /* thread entry point */
+     void        *param;             /* thread entry point parameter */
+     struct list  entry;             /* entry in TEB list */
++    struct thread_data *next_aborted; /* next thread in aborted threads list */
+     char         debug_info[0x800]; /* debug_info structure */
+     char         signal_stack[];    /* signal stack */
+     /* char kernel_stack[] */

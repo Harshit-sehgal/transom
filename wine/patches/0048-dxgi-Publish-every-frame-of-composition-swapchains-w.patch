@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 14:46:54 +0530
+Subject: [PATCH] dxgi: Publish every frame of composition swapchains without a
+ XAML window.
+
+They were not marked, so the compositor got no event and read the previous back buffer: the last change of a page stayed hidden until the next one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
+index fb02de94bad9e28d369805e5c6cc9be5a61ce27a..18ffad86eebc63f5987ac5bf6aa2c00e919f28a8 100644
+--- a/dlls/dxgi/dxgi_private.h
++++ b/dlls/dxgi/dxgi_private.h
+@@ -187,6 +187,7 @@ struct d3d11_swapchain
+     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc;
+     IDXGIOutput *target;
+     LONG present_count;
++    BOOL rotated; /* the last present rotated the back buffers */
+     LONG in_set_fullscreen_state;
+ 
+     /* Composition swapchain scale/translate transform (IDXGISwapChain2::SetMatrixTransform()).
+diff --git a/dlls/dxgi/factory.c b/dlls/dxgi/factory.c
+index 251ad35240a47d5568fd6ea3690e4ca2a80a4b26..924c987af7c6f93538c38e21d497eeeefe934e5f 100644
+--- a/dlls/dxgi/factory.c
++++ b/dlls/dxgi/factory.c
+@@ -479,7 +479,10 @@ static HWND dxgi_create_composition_window(const DXGI_SWAP_CHAIN_DESC1 *desc)
+     if (!bridge || !(parent = GetParent(bridge)))
+     {
+         FIXME("No XAML island content bridge found; composition swapchain will not be visible.\n");
+-        return CreateWindowA("static", NULL, WS_POPUP, 0, 0, desc->Width, desc->Height, 0, 0, 0, NULL);
++        hwnd = CreateWindowA("static", NULL, WS_POPUP, 0, 0, desc->Width, desc->Height, 0, 0, 0, NULL);
++        /* no __wine_dxgi_bridge: d3d11_swapchain_is_composition_bound() */
++        if (hwnd) SetPropW(hwnd, L"__wine_dxgi_composition", (HANDLE)1);
++        return hwnd;
+     }
+ 
+     if (!class_registered)
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+index 9b0244d253867fab1d246f711bb2b62c175edd76..76d37a6a0518c3177ec6b17f4f11fb1bc4d93d1a 100644
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -305,7 +305,7 @@ static BOOL d3d11_swapchain_is_composition_bound(struct d3d11_swapchain *swapcha
+ }
+ 
+ /* Present1() with dirty rectangles: everything outside of them is as in the previous frame. That
+- * frame is in the last back buffer, because the buffers rotate on every present. */
++ * frame is in the last back buffer if the present rotated the buffers, else still in this one. */
+ static void d3d11_swapchain_keep_clean_area(struct d3d11_swapchain *swapchain, const DXGI_PRESENT_PARAMETERS *params)
+ {
+     ID3D11Texture2D *current = NULL, *previous = NULL;
+@@ -320,7 +320,7 @@ static void d3d11_swapchain_keep_clean_area(struct d3d11_swapchain *swapchain, c
+ 
+     if (params->pScrollRect)
+         FIXME("Ignoring scroll rectangle %s.\n", wine_dbgstr_rect(params->pScrollRect));
+-    if (!params->DirtyRectsCount || !params->pDirtyRects || !swapchain->present_count)
++    if (!params->DirtyRectsCount || !params->pDirtyRects || !swapchain->rotated)
+         return;
+ 
+     wined3d_mutex_lock();
+@@ -828,7 +828,10 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+         d3d11_swapchain_update_presented_surface(swapchain);
+     if (SUCCEEDED(hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, NULL, NULL, NULL, sync_interval,
+             composition_bound ? WINED3D_PRESENT_NO_DRAW : 0)))
++    {
+         InterlockedIncrement(&swapchain->present_count);
++        swapchain->rotated = !composition_bound;
++    }
+     if (composition_bound)
+         dxgi_wake_compositor(swapchain);
+     return hr;

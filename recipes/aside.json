@@ -1,0 +1,19 @@
+{
+  "id": "aside",
+  "title": "Aside",
+  "homepage": "https://aside.com",
+  "omaha": {
+    "url": "https://browser-omaha.aside.com",
+    "appid": "{822e45a2-1677-4f9e-8052-23cf82713869}",
+    "publisher_keys": [
+      "3396f02f204d2ded92cafc8ae6744abca3f7ef3ebf36d2ff1bbf962b5698c327"
+    ]
+  },
+  "hosts": [
+    "releases.aside.com"
+  ],
+  "version_dir": "AppData/Local/Aside/Application",
+  "browser": true,
+  "microphone": true,
+  "window_class": "aside.exe"
+}

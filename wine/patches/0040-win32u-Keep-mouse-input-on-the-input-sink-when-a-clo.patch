@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 11:54:00 +0530
+Subject: [PATCH] win32u: Keep mouse input on the input sink when a cloaked
+ window has capture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 7fa5d666718b1c13ba568320c1c9231b3612c604..29aa03e7e66058f3abb48f3c639749eed16bacf7 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2635,6 +2635,18 @@ static void forward_pointer_to_independent_input( HWND hwnd, UINT message, WPARA
+     NtUserPostMessage( target, message, wparam, lparam );
+ }
+ 
++/* is the window, or the window it is in, hidden by DWM (DWMWA_CLOAK)? */
++static BOOL is_window_cloaked( HWND hwnd )
++{
++    static const WCHAR cloakedW[] =
++        {'_','_','w','i','n','e','_','d','w','m','_','c','l','o','a','k','e','d',0};
++    HWND desktop = get_desktop_window();
++
++    for (; hwnd && hwnd != desktop; hwnd = NtUserGetAncestor( hwnd, GA_PARENT ))
++        if (NtUserGetProp( hwnd, cloakedW )) return TRUE;
++    return FALSE;
++}
++
+ /***********************************************************************
+  *          process_mouse_message
+  *
+@@ -2661,7 +2673,22 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+ 
+     info.cbSize = sizeof(info);
+     NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info );
+-    if (info.hwndCapture)
++    if (info.hwndCapture && (hwnd = thread_info->pointer_hwnd) && is_current_thread_window( hwnd ) &&
++        get_composition_input_sink_window( NtUserGetAncestor( hwnd, GA_PARENT )) == hwnd &&
++        is_window_cloaked( info.hwndCapture ))
++    {
++        /* A cloaked window whose content is shown in a composition visual gets its input from the
++         * host of that visual. Its capture must not take the input away from the composition input
++         * sink: the host would never see the button go up. A drag stays with the sink it began on. */
++        hittest = HTCLIENT;
++        if (msg->message == WM_LBUTTONUP || msg->message == WM_RBUTTONUP || msg->message == WM_MBUTTONUP ||
++            msg->message == WM_XBUTTONUP || pointer_buttons_from_mouse_buttons( LOWORD( msg->wParam )))
++            msg->hwnd = NtUserGetAncestor( hwnd, GA_PARENT );
++        else
++            msg->hwnd = window_from_point( NtUserGetAncestor( hwnd, GA_ROOT ), msg->pt, &hittest, TRUE );
++        info.hwndCapture = 0;
++    }
++    else if (info.hwndCapture)
+     {
+         hittest = HTCLIENT;
+         msg->hwnd = info.hwndCapture;

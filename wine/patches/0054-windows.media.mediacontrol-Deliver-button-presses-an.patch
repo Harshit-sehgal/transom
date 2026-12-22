@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 17:08:05 +0530
+Subject: [PATCH] windows.media.mediacontrol: Deliver button presses and
+ publish what plays.
+
+The launcher reads %WINAPP_MEDIA% and runs WineMediaButton through rundll32, so desktop media keys reach the app. A handler that is not agile is called on the apartment that added it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.media.mediacontrol/Makefile.in b/dlls/windows.media.mediacontrol/Makefile.in
+index 83543c74f0ac8c1a750c27ae91096fdfbc2b63ea..4536339e61d8f9e2f58e1c68ce34e15b01645308 100644
+--- a/dlls/windows.media.mediacontrol/Makefile.in
++++ b/dlls/windows.media.mediacontrol/Makefile.in
+@@ -1,7 +1,8 @@
+ MODULE  = windows.media.mediacontrol.dll
+-IMPORTS = combase
++IMPORTS = combase user32
+ 
+ SOURCES = \
+ 	classes.idl \
+ 	main.c \
++	nowplaying.c \
+ 	weakref.c
+diff --git a/dlls/windows.media.mediacontrol/main.c b/dlls/windows.media.mediacontrol/main.c
+index ef0e02995a4be6865bffc4fa55c607a0bae9b978..9262f32e0e18e9e57a1babe4f3cc352242db0032 100644
+--- a/dlls/windows.media.mediacontrol/main.c
++++ b/dlls/windows.media.mediacontrol/main.c
+@@ -20,6 +20,8 @@
+ #include "initguid.h"
+ #include "private.h"
+ #include "weakref.h"
++#include "winuser.h"
++#include "roapi.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -219,6 +221,7 @@ static HRESULT WINAPI music_properties_put_Title( IMusicDisplayProperties *iface
+     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
+     TRACE( "iface %p, value %p\n", iface, value );
+     WindowsDeleteString( impl->title );
++    media_set_text( MEDIA_TITLE, value );
+     return WindowsDuplicateString( value, &impl->title );
+ }
+ 
+@@ -246,6 +249,7 @@ static HRESULT WINAPI music_properties_put_Artist( IMusicDisplayProperties *ifac
+     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
+     TRACE( "iface %p, value %p\n", iface, value );
+     WindowsDeleteString( impl->artist );
++    media_set_text( MEDIA_ARTIST, value );
+     return WindowsDuplicateString( value, &impl->artist );
+ }
+ 
+@@ -281,6 +285,7 @@ static HRESULT STDMETHODCALLTYPE music_properties2_put_AlbumTitle( IMusicDisplay
+     struct music_properties *impl = impl_from_IMusicDisplayProperties2( iface );
+     TRACE( "iface %p, value %p\n", iface, value );
+     WindowsDeleteString( impl->album_title );
++    media_set_text( MEDIA_ALBUM, value );
+     return WindowsDuplicateString( value, &impl->album_title );
+ }
+ 
+@@ -475,13 +480,18 @@ static HRESULT WINAPI display_updater_CopyFromFileAsync( ISystemMediaTransportCo
+ 
+ static HRESULT WINAPI display_updater_ClearAll( ISystemMediaTransportControlsDisplayUpdater *iface )
+ {
+-    FIXME( "iface %p stub!\n", iface );
++    TRACE( "iface %p\n", iface );
++    media_set_text( MEDIA_TITLE, NULL );
++    media_set_text( MEDIA_ARTIST, NULL );
++    media_set_text( MEDIA_ALBUM, NULL );
++    media_publish( -1 );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI display_updater_Update( ISystemMediaTransportControlsDisplayUpdater *iface )
+ {
+-    FIXME( "iface %p stub!\n", iface );
++    TRACE( "iface %p\n", iface );
++    media_publish( -1 );
+     return S_OK;
+ }
+ 
+@@ -535,7 +545,9 @@ struct media_control
+     const void **sink_vtbl;         /* IWineMediaControlDataSourceSink */
+     struct weak_reference_source weak_reference_source;
+     IUnknown *data_source;
+-    SRWLOCK lock;
++    ITypedEventHandler_SystemMediaTransportControls_SystemMediaTransportControlsButtonPressedEventArgs *button_handler;
++    BOOL has_button_window;
++    SRWLOCK lock;   /* data_source, button_handler, has_button_window */
+ 
+     HWND window;
+     MediaPlaybackStatus media_playback_status;
+@@ -668,6 +680,7 @@ static HRESULT WINAPI media_control_put_PlaybackStatus( ISystemMediaTransportCon
+ 
+     if (value < MediaPlaybackStatus_Closed || value > MediaPlaybackStatus_Paused) return E_INVALIDARG;
+     impl->media_playback_status = value;
++    media_publish( value );
+     return S_OK;
+ }
+ 
+@@ -913,17 +926,201 @@ static HRESULT WINAPI media_control_put_IsChannelDownEnabled( ISystemMediaTransp
+     return S_OK;
+ }
+ 
++struct button_args
++{
++    ISystemMediaTransportControlsButtonPressedEventArgs ISystemMediaTransportControlsButtonPressedEventArgs_iface;
++    LONG ref;
++    SystemMediaTransportControlsButton button;
++};
++
++static struct button_args *impl_from_button_args( ISystemMediaTransportControlsButtonPressedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct button_args, ISystemMediaTransportControlsButtonPressedEventArgs_iface );
++}
++
++static HRESULT WINAPI button_args_QueryInterface( ISystemMediaTransportControlsButtonPressedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ISystemMediaTransportControlsButtonPressedEventArgs ))
++    {
++        *out = iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI button_args_AddRef( ISystemMediaTransportControlsButtonPressedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_button_args( iface )->ref );
++}
++
++static ULONG WINAPI button_args_Release( ISystemMediaTransportControlsButtonPressedEventArgs *iface )
++{
++    struct button_args *impl = impl_from_button_args( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI button_args_GetIids( ISystemMediaTransportControlsButtonPressedEventArgs *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI button_args_GetRuntimeClassName( ISystemMediaTransportControlsButtonPressedEventArgs *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.Media.SystemMediaTransportControlsButtonPressedEventArgs";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
++}
++
++static HRESULT WINAPI button_args_GetTrustLevel( ISystemMediaTransportControlsButtonPressedEventArgs *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI button_args_get_Button( ISystemMediaTransportControlsButtonPressedEventArgs *iface, SystemMediaTransportControlsButton *value )
++{
++    *value = impl_from_button_args( iface )->button;
++    return S_OK;
++}
++
++static const struct ISystemMediaTransportControlsButtonPressedEventArgsVtbl button_args_vtbl =
++{
++    button_args_QueryInterface,
++    button_args_AddRef,
++    button_args_Release,
++    /* IInspectable methods */
++    button_args_GetIids,
++    button_args_GetRuntimeClassName,
++    button_args_GetTrustLevel,
++    /* ISystemMediaTransportControlsButtonPressedEventArgs methods */
++    button_args_get_Button,
++};
++
++static void media_control_press( struct media_control *impl, SystemMediaTransportControlsButton button )
++{
++    ITypedEventHandler_SystemMediaTransportControls_SystemMediaTransportControlsButtonPressedEventArgs *handler;
++    struct button_args *args;
++
++    AcquireSRWLockShared( &impl->lock );
++    if ((handler = impl->button_handler)) IUnknown_AddRef( (IUnknown *)handler );
++    ReleaseSRWLockShared( &impl->lock );
++
++    TRACE( "impl %p, button %d, handler %p.\n", impl, button, handler );
++
++    if (!handler) return;
++    if (impl->is_enabled && (args = calloc( 1, sizeof(*args) )))
++    {
++        args->ISystemMediaTransportControlsButtonPressedEventArgs_iface.lpVtbl = &button_args_vtbl;
++        args->ref = 1;
++        args->button = button;
++        ITypedEventHandler_SystemMediaTransportControls_SystemMediaTransportControlsButtonPressedEventArgs_Invoke( handler,
++                &impl->ISystemMediaTransportControls_iface, &args->ISystemMediaTransportControlsButtonPressedEventArgs_iface );
++        button_args_Release( &args->ISystemMediaTransportControlsButtonPressedEventArgs_iface );
++    }
++    IUnknown_Release( (IUnknown *)handler );
++}
++
++/* Receives what WineMediaButton() posts. The control is never freed, so the window needs no reference. */
++static LRESULT CALLBACK button_window_proc( HWND window, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    if (msg == WM_MEDIA_BUTTON && wparam <= SystemMediaTransportControlsButton_ChannelDown)
++    {
++        media_control_press( (struct media_control *)GetWindowLongPtrW( window, GWLP_USERDATA ), wparam );
++        return 0;
++    }
++    return DefWindowProcW( window, msg, wparam, lparam );
++}
++
++static HWND create_button_window( struct media_control *impl )
++{
++    WNDCLASSW class = { .lpfnWndProc = button_window_proc, .lpszClassName = MEDIA_WINDOW_CLASS };
++    HWND window;
++
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (const WCHAR *)button_window_proc, &class.hInstance );
++    RegisterClassW( &class );
++    if ((window = CreateWindowExW( 0, MEDIA_WINDOW_CLASS, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, class.hInstance, NULL )))
++        SetWindowLongPtrW( window, GWLP_USERDATA, (LONG_PTR)impl );
++    return window;
++}
++
++static DWORD WINAPI button_thread_proc( void *arg )
++{
++    MSG msg;
++
++    RoInitialize( RO_INIT_MULTITHREADED );
++    if (create_button_window( arg ))
++        while (GetMessageW( &msg, NULL, 0, 0 ) > 0) DispatchMessageW( &msg );
++    RoUninitialize();
++    return 0;
++}
++
++/* A handler that is not agile belongs to the single-threaded apartment that adds it: call it there. */
++static BOOL handler_needs_this_thread( IUnknown *handler )
++{
++    APTTYPEQUALIFIER qualifier;
++    IUnknown *agile;
++    APTTYPE type;
++
++    if (SUCCEEDED(IUnknown_QueryInterface( handler, &IID_IAgileObject, (void **)&agile )))
++    {
++        IUnknown_Release( agile );
++        return FALSE;
++    }
++    return SUCCEEDED(CoGetApartmentType( &type, &qualifier )) && (type == APTTYPE_STA || type == APTTYPE_MAINSTA);
++}
++
+ static HRESULT WINAPI media_control_add_ButtonPressed( ISystemMediaTransportControls *iface,
+     ITypedEventHandler_SystemMediaTransportControls_SystemMediaTransportControlsButtonPressedEventArgs *handler, EventRegistrationToken *token )
+ {
+-    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
+-    *token = dummy_token;
++    struct media_control *impl = impl_from_ISystemMediaTransportControls( iface );
++    BOOL create;
++    IUnknown *old;
++
++    TRACE( "iface %p, handler %p, token %p\n", iface, handler, token );
++
++    if (!handler) return E_POINTER;
++    IUnknown_AddRef( (IUnknown *)handler );
++    AcquireSRWLockExclusive( &impl->lock );
++    /* ponytail: the last handler wins; keep a list if an app ever adds two. */
++    old = (IUnknown *)impl->button_handler;
++    impl->button_handler = handler;
++    create = !impl->has_button_window;
++    impl->has_button_window = TRUE;
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (create)
++    {
++        if (handler_needs_this_thread( (IUnknown *)handler )) create_button_window( impl );
++        else CloseHandle( CreateThread( NULL, 0, button_thread_proc, impl, 0, NULL ) );
++    }
++    if (old) IUnknown_Release( old );
++    token->value = (INT64)(INT_PTR)handler;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_control_remove_ButtonPressed( ISystemMediaTransportControls *iface, EventRegistrationToken token )
+ {
+-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
++    struct media_control *impl = impl_from_ISystemMediaTransportControls( iface );
++    IUnknown *old = NULL;
++
++    TRACE( "iface %p, token %#I64x\n", iface, token.value );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    if (impl->button_handler && (INT64)(INT_PTR)impl->button_handler == token.value)
++    {
++        old = (IUnknown *)impl->button_handler;
++        impl->button_handler = NULL;
++    }
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (old) IUnknown_Release( old );
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.media.mediacontrol/nowplaying.c b/dlls/windows.media.mediacontrol/nowplaying.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..76a0899408cc00898b2ab771f7f25ec4e4e86b4f
+--- /dev/null
++++ b/dlls/windows.media.mediacontrol/nowplaying.c
+@@ -0,0 +1,79 @@
++/* What the media controls show, and button presses from the launcher
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Windows shows SystemMediaTransportControls in its own media overlay and sends media keys to them. Here the launcher
++ * does that: it reads the file named by %WINAPP_MEDIA% and runs "rundll32 windows.media.mediacontrol.dll,WineMediaButton N"
++ * (N is a SystemMediaTransportControlsButton). */
++
++#include "private.h"
++#include "winuser.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mediacontrol);
++
++/* ponytail: one set of values for the process; give each control its own if an app ever shows two players. */
++static SRWLOCK media_lock = SRWLOCK_INIT;
++static char media_text[MEDIA_TEXT_COUNT][512];
++static int media_status;
++
++void media_set_text( enum media_text which, HSTRING value )
++{
++    UINT32 len;
++    const WCHAR *str = WindowsGetStringRawBuffer( value, &len );
++    char *p;
++
++    AcquireSRWLockExclusive( &media_lock );
++    /* 170 characters never need more than 510 bytes */
++    len = WideCharToMultiByte( CP_UTF8, 0, str, min( len, 170 ), media_text[which], sizeof(media_text[which]) - 1, NULL, NULL );
++    media_text[which][len] = 0;
++    for (p = media_text[which]; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
++    ReleaseSRWLockExclusive( &media_lock );
++}
++
++void media_publish( int status )
++{
++    WCHAR path[MAX_PATH], tmp[MAX_PATH + 4];
++    char buffer[sizeof(media_text) + 16];
++    DWORD len, written;
++    HANDLE file;
++
++    len = GetEnvironmentVariableW( L"WINAPP_MEDIA", path, ARRAY_SIZE(path) );
++    if (!len || len >= ARRAY_SIZE(path)) return;
++    swprintf( tmp, ARRAY_SIZE(tmp), L"%s.new", path );
++
++    AcquireSRWLockExclusive( &media_lock );
++    if (status >= 0) media_status = status;
++    len = sprintf( buffer, "%d\n%s\n%s\n%s\n", media_status, media_text[MEDIA_TITLE], media_text[MEDIA_ARTIST], media_text[MEDIA_ALBUM] );
++    file = CreateFileW( tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
++    if (file != INVALID_HANDLE_VALUE)
++    {
++        BOOL ok = WriteFile( file, buffer, len, &written, NULL );
++        CloseHandle( file );
++        if (!ok || !MoveFileExW( tmp, path, MOVEFILE_REPLACE_EXISTING )) WARN( "cannot write %s.\n", debugstr_w(path) );
++    }
++    else WARN( "cannot create %s, error %lu.\n", debugstr_w(tmp), GetLastError() );
++    ReleaseSRWLockExclusive( &media_lock );
++}
++
++void CALLBACK WineMediaButton( HWND hwnd, HINSTANCE instance, const char *args, int show )
++{
++    HWND window = NULL;
++
++    while ((window = FindWindowExW( HWND_MESSAGE, window, MEDIA_WINDOW_CLASS, NULL )))
++        PostMessageW( window, WM_MEDIA_BUTTON, atoi( args ), 0 );
++}
+diff --git a/dlls/windows.media.mediacontrol/private.h b/dlls/windows.media.mediacontrol/private.h
+index 4291ab4206176d97a5ca4b72937d4965e011668d..dee9db971f8cdbc880b1819e233ee11785bc7d13 100644
+--- a/dlls/windows.media.mediacontrol/private.h
++++ b/dlls/windows.media.mediacontrol/private.h
+@@ -21,6 +21,9 @@
+ #define __WINE_WINDOWS_MEDIA_MEDIACONTROL_PRIVATE_H
+ 
+ #include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <wchar.h>
+ 
+ #define COBJMACROS
+ #include "windef.h"
+@@ -38,6 +41,13 @@
+ #include "windows.media.h"
+ #include "systemmediatransportcontrolsinterop.h"
+ 
++#define MEDIA_WINDOW_CLASS L"WineMediaControl"
++#define WM_MEDIA_BUTTON (WM_USER + 1)
++enum media_text { MEDIA_TITLE, MEDIA_ARTIST, MEDIA_ALBUM, MEDIA_TEXT_COUNT };
++extern void media_set_text( enum media_text which, HSTRING value );
++/* Write the state for the launcher; status is a MediaPlaybackStatus, or -1 to keep the last one */
++extern void media_publish( int status );
++
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+     {                                                                                              \
+diff --git a/dlls/windows.media.mediacontrol/windows.media.mediacontrol.spec b/dlls/windows.media.mediacontrol/windows.media.mediacontrol.spec
+index daa9b156f62a137dd964d278c0b49b45079bf133..6c2caa8c2fafe00a958d7025ed98049e7f8169fc 100644
+--- a/dlls/windows.media.mediacontrol/windows.media.mediacontrol.spec
++++ b/dlls/windows.media.mediacontrol/windows.media.mediacontrol.spec
+@@ -9,3 +9,4 @@
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall WineMediaButton(ptr ptr str long)

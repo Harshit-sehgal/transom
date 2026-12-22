@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 22:32:22 +0530
+Subject: [PATCH] ole32: Marshal the arguments an app is started with.
+
+A second start hands them to the running instance; without proxies Dia got an object it could not use and aborted.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ole32/Makefile.in b/dlls/ole32/Makefile.in
+index f9f2caf693534b47362fef6d9d9d17594f803b47..67b50bb372f0c75995b5afd41ed9f7736d83d159 100644
+--- a/dlls/ole32/Makefile.in
++++ b/dlls/ole32/Makefile.in
+@@ -33,6 +33,7 @@ SOURCES = \
+ 	nodrop.svg \
+ 	ole2.c \
+ 	ole2stubs.c \
++	ole32_activatedargs.idl \
+ 	ole32_activation.idl \
+ 	ole32_inspectable.idl \
+ 	ole32_main.c \
+diff --git a/dlls/ole32/inspectable_guid.c b/dlls/ole32/inspectable_guid.c
+index 5073edbeb9630f22e2f4330661134534f2c6b41a..bd5accd2714f45d5676f9ee07d2f88e112057d4a 100644
+--- a/dlls/ole32/inspectable_guid.c
++++ b/dlls/ole32/inspectable_guid.c
+@@ -21,3 +21,10 @@ const GUID IID_IInspectable = { 0xaf86e2e0, 0xb12d, 0x4c6a, { 0x9c, 0x5a, 0xd7,
+ const GUID IID_IActivationFactory = { 0x00000035, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+ const GUID IID_IWeakReference = { 0x00000037, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+ const GUID IID_IWeakReferenceSource = { 0x00000038, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
++const GUID IID___wine_IActivatedEventArgs = { 0xcf651713, 0xcd08, 0x4fd8, { 0xb6, 0x97, 0xa2, 0x81, 0xb6, 0x54, 0x4e, 0x2e } };
++const GUID IID___wine_ILaunchActivatedEventArgs = { 0xfbc93e26, 0xa14a, 0x4b4f, { 0x82, 0xb0, 0x33, 0xbe, 0xd9, 0x20, 0xaf, 0x52 } };
++const GUID IID___wine_ILaunchActivatedEventArgs2 = { 0x0fd37ebc, 0x9dc9, 0x46b5, { 0x9a, 0xce, 0xbd, 0x95, 0xd4, 0x56, 0x53, 0x45 } };
++const GUID IID___wine_IPrelaunchActivatedEventArgs = { 0x0c44717b, 0x19f7, 0x48d6, { 0xb0, 0x46, 0xcf, 0x22, 0x82, 0x6e, 0xaa, 0x74 } };
++const GUID IID___wine_IApplicationViewActivatedEventArgs = { 0x930cef4b, 0xb829, 0x40fc, { 0x88, 0xf4, 0x85, 0x13, 0xe8, 0xa6, 0x47, 0x38 } };
++const GUID IID___wine_IActivatedEventArgsWithUser = { 0x1cf09b9e, 0x9962, 0x4936, { 0x80, 0xff, 0xaf, 0xc8, 0xe8, 0xae, 0x5c, 0x8c } };
++const GUID IID___wine_IViewSwitcherProvider = { 0x33f288a6, 0x5c2c, 0x4d27, { 0xba, 0xc7, 0x75, 0x36, 0x08, 0x8f, 0x12, 0x19 } };
+diff --git a/dlls/ole32/ole32_activatedargs.idl b/dlls/ole32/ole32_activatedargs.idl
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0739b722fd15365340e00320e6811995ce1db60
+--- /dev/null
++++ b/dlls/ole32/ole32_activatedargs.idl
+@@ -0,0 +1,72 @@
++/*
++ * Proxies/stubs for the arguments an app is started with (Windows.ApplicationModel.Activation). A second start of an
++ * app hands them to the instance that is already running: Windows App SDK's AppInstance.RedirectActivationToAsync
++ * marshals them to the other process.
++ *
++ * The objects here are the ones wineappmodel hands out, whose splash screen, tile info, user and view switcher are
++ * always NULL: those are declared as IInspectable.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#pragma makedep proxy
++#pragma makedep register
++
++import "inspectable.idl";
++
++[object, uuid(cf651713-cd08-4fd8-b697-a281b6544e2e), pointer_default(unique)]
++interface __wine_IActivatedEventArgs : IInspectable
++{
++    HRESULT get_Kind([out] INT32 *value);
++    HRESULT get_PreviousExecutionState([out] INT32 *value);
++    HRESULT get_SplashScreen([out] IInspectable **value);
++}
++
++[object, uuid(fbc93e26-a14a-4b4f-82b0-33bed920af52), pointer_default(unique)]
++interface __wine_ILaunchActivatedEventArgs : IInspectable
++{
++    HRESULT get_Arguments([out] HSTRING *value);
++    HRESULT get_TileId([out] HSTRING *value);
++}
++
++[object, uuid(0fd37ebc-9dc9-46b5-9ace-bd95d4565345), pointer_default(unique)]
++interface __wine_ILaunchActivatedEventArgs2 : IInspectable
++{
++    HRESULT get_TileActivatedInfo([out] IInspectable **value);
++}
++
++[object, uuid(0c44717b-19f7-48d6-b046-cf22826eaa74), pointer_default(unique)]
++interface __wine_IPrelaunchActivatedEventArgs : IInspectable
++{
++    HRESULT get_PrelaunchActivated([out] boolean *value);
++}
++
++[object, uuid(930cef4b-b829-40fc-88f4-8513e8a64738), pointer_default(unique)]
++interface __wine_IApplicationViewActivatedEventArgs : IInspectable
++{
++    HRESULT get_CurrentlyShownApplicationViewId([out] INT32 *value);
++}
++
++[object, uuid(1cf09b9e-9962-4936-80ff-afc8e8ae5c8c), pointer_default(unique)]
++interface __wine_IActivatedEventArgsWithUser : IInspectable
++{
++    HRESULT get_User([out] IInspectable **value);
++}
++
++[object, uuid(33f288a6-5c2c-4d27-bac7-7536088f1219), pointer_default(unique)]
++interface __wine_IViewSwitcherProvider : IInspectable
++{
++    HRESULT get_ViewSwitcher([out] IInspectable **value);
++}
++
++/* widl registers interfaces only for a file that names their proxy/stub factory */
++[
++    threading(both),
++    uuid(00000320-0000-0000-c000-000000000046)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }

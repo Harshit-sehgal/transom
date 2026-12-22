@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# build-wine: build the patched Wine in the docker image (wine/Dockerfile) into a runtime folder:
+#   bin/ lib/ share/ (with Wine Mono in share/wine/mono) shim/ and BUILD-INFO
+#   --work DIR     build folder (default ~/code/transom-build): src/ build/ ccache/ stage/ logs/
+#   --out DIR      runtime folder to create (default WORK/runtime); it is replaced
+#   --cpus N / --mem SIZE   limits for the container (default 8 and 6g)
+#   --keep-debug   do not strip debug info (about 3x larger)
+# The container has no network: the source (scripts/fetch-wine) and Wine Mono are fetched here, hash-checked.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=../wine/upstream.env disable=SC1091
+. "$here/wine/upstream.env"
+work=$HOME/code/transom-build out='' cpus=8 mem=6g strip=1
+while [ $# -gt 0 ]; do
+  case $1 in
+    --work) work=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    --cpus) cpus=$2; shift 2 ;;
+    --mem) mem=$2; shift 2 ;;
+    --keep-debug) strip=0; shift ;;
+    *) echo "build-wine: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+out=${out:-$work/runtime}
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/transom
+image=transom-wine-build
+mkdir -p "$work"/{build,ccache,logs} "$cache"
+work=$(cd "$work" && pwd)
+t0=$(date +%s)
+
+docker build -q -t "$image" -f "$here/wine/Dockerfile" "$here/wine" >/dev/null
+# a new image (new libraries) needs a new configure run
+id=$(docker image inspect -f '{{.Id}}' "$image")
+if [ "$(cat "$work/image.stamp" 2>/dev/null)" != "$id" ]; then rm -rf "$work/build"; mkdir "$work/build"; echo "$id" > "$work/image.stamp"; fi
+
+# 1. source: unpacked and patched once; a stamp says which patch series it holds
+want=$(cat "$here/wine/patches/TREE")
+if [ "$(cat "$work/src.stamp" 2>/dev/null)" != "$want" ]; then
+  rm -rf "$work/src" "$work/build"; mkdir "$work/build"
+  "$here/scripts/fetch-wine" --check --cache "$cache" "$work/src"
+  echo "$want" > "$work/src.stamp"
+  rm -f "$work/autoreconf.stamp"
+fi
+
+# 2. Wine Mono, and a check that the source still pins the same .msi
+grep -q "WINE_MONO_VERSION \"$MONO_VERSION\"" "$work/src/dlls/mscoree/mscoree_private.h" ||
+  { echo "build-wine: the source asks for another Wine Mono than $MONO_VERSION" >&2; exit 1; }
+grep -q "MONO_SHA \"$MONO_MSI_SHA256\"" "$work/src/dlls/appwiz.cpl/addons.c" ||
+  { echo "build-wine: the source pins another Wine Mono .msi hash" >&2; exit 1; }
+mono=$cache/$(basename "$MONO_URL")
+[ -f "$mono" ] || { curl -fL --retry 3 -o "$mono.part" "$MONO_URL" && mv "$mono.part" "$mono"; }
+echo "$MONO_SHA256  $mono" | sha256sum -c - >&2
+
+# 3. compile and install into stage/ (as the unprivileged user of the host, with ccache)
+rm -rf "$work/stage" "$out"
+run() {
+  docker run --rm --network none --cpus "$cpus" --memory "$mem" --memory-swap "$mem" -u "$(id -u):$(id -g)" \
+    -e HOME=/w/ccache -e CCACHE_DIR=/w/ccache -e SOURCE_DATE_EPOCH=0 -v "$work:/w" -v "$here:/repo:ro" -w /w/build "$image" "$@"
+}
+# The committed configure and include/config.h.in come from the Wine tarball (autoconf 2.73) and do not know the DLLs
+# that the patches add. Wine's documented step after adding modules is autoreconf; the image has autoconf 2.71.
+if [ ! -f "$work/autoreconf.stamp" ]; then
+  rm -rf "$work/build"; mkdir "$work/build"
+  docker run --rm --network none -u "$(id -u):$(id -g)" -v "$work:/w" -w /w/src "$image" autoreconf -f 2>&1 | tail -n 3
+  touch "$work/autoreconf.stamp"
+fi
+{
+  [ -f "$work/build/Makefile" ] ||
+    run ../src/configure --prefix=/opt/transom --enable-archs=x86_64,i386 --disable-tests \
+      'CC=ccache gcc' 'x86_64_CC=ccache x86_64-w64-mingw32-gcc' 'i386_CC=ccache i686-w64-mingw32-gcc'
+  run make -j"$cpus"
+  run make install DESTDIR=/w/stage
+} 2>&1 | tee "$work/logs/build.log" | tail -n 5
+rt=$work/stage/opt/transom
+# development files (compilers, import libraries, headers, man pages) are not part of the runtime
+rm -rf "$rt/include" "$rt/share/man" "$rt/share/applications" "$rt"/lib/wine/*/*.a
+(cd "$rt/bin" && rm -f function_grep.pl widl winebuild winecpp winedump wineg++ winegcc winemaker wmc wrc)
+du -sb "$rt" | awk '{print "build-wine: installed " $1 " bytes before stripping"}'
+
+# 4. strip: ELF files fully, PE files of both architectures down to their code (names of exports stay in the file)
+if [ "$strip" = 1 ]; then
+  cat > "$work/strip.sh" <<'SH'
+r=/w/stage/opt/transom
+for f in "$r"/bin/wine "$r"/bin/wineserver "$r"/bin/wine-preloader "$r"/lib/wine/x86_64-unix/*; do
+  if [ -f "$f" ] && [ ! -L "$f" ]; then strip --strip-unneeded "$f"; fi
+done
+find "$r"/lib/wine/x86_64-windows -type f -exec sh -c 'for f; do x86_64-w64-mingw32-strip --strip-debug "$f"; done' _ {} +
+find "$r"/lib/wine/i386-windows -type f -exec sh -c 'for f; do i686-w64-mingw32-strip --strip-debug "$f"; done' _ {} +
+SH
+  run bash /w/strip.sh
+fi
+
+# 5. Wine Mono, shim, build info
+mkdir -p "$rt/share/wine/mono" "$rt/shim"
+tar -xJf "$mono" -C "$rt/share/wine/mono" --no-same-owner
+src_xdg=$here/shim/xdg-open; [ -f "$src_xdg" ] || src_xdg=$here/xdg-open
+src_hw=$here/shim/hangwatch.c; [ -f "$src_hw" ] || src_hw=$here/hangwatch.c
+mkdir -p "$rt/share/licenses"
+cp "$work/src/COPYING.LIB" "$work/src/LICENSE" "$work/src/AUTHORS" "$work/src/NOTICES.md" "$here/NOTICE.md" "$rt/share/licenses/"
+# the build as a whole is LGPL-3.0-or-later (NOTICE.md): its text, and the GPL it incorporates, must travel with it
+for f in COPYING COPYING.LESSER; do
+  [ -f "$here/$f" ] && cp "$here/$f" "$rt/share/licenses/" || echo "build-wine: warning: $f is missing in the repository" >&2
+done
+install -m 755 "$src_xdg" "$rt/shim/xdg-open"
+cp "$src_hw" "$work/hangwatch.c"
+run x86_64-w64-mingw32-gcc -O2 -s -o /w/stage/opt/transom/shim/hangwatch.exe /w/hangwatch.c
+
+glibc=$(run bash -c 'for f in /w/stage/opt/transom/bin/* /w/stage/opt/transom/lib/wine/x86_64-unix/*.so; do
+    [ -L "$f" ] || objdump -T "$f" 2>/dev/null; done | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -n 1' | sed 's/GLIBC_//')
+{
+  echo "wine_version=$WINE_VERSION"
+  echo "patches=$(find "$here/wine/patches" -name '0*.patch*' | wc -l)"
+  echo "source_tree=$want"
+  echo "mono_version=$MONO_VERSION"
+  echo "glibc_min=$glibc"
+  echo "arch=x86_64"
+} > "$rt/BUILD-INFO"
+
+mv "$rt" "$out"
+rm -rf "$work/stage"
+du -sb "$out" | awk '{print "build-wine: runtime " $1 " bytes"}'
+echo "build-wine: done in $(($(date +%s) - t0)) s: $out"

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 10:55:29 +0530
+Subject: [PATCH] windows.applicationmodel: Report that design mode is off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.applicationmodel/designmode.c b/dlls/windows.applicationmodel/designmode.c
+index fc1da5d05f75cc345d813f25f019f8c8aa4df1d0..67080a39a18f964609480c6b87904b31f125be0b 100644
+--- a/dlls/windows.applicationmodel/designmode.c
++++ b/dlls/windows.applicationmodel/designmode.c
+@@ -125,9 +125,10 @@ DEFINE_IINSPECTABLE(design_mode_statics, IDesignModeStatics, struct design_mode_
+ 
+ static HRESULT WINAPI design_mode_statics_DesignModeEnabled(IDesignModeStatics *iface, boolean *value)
+ {
+-    FIXME("iface %p, value %p.\n", iface, value);
++    TRACE("iface %p, value %p.\n", iface, value);
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static const struct IDesignModeStaticsVtbl design_mode_statics_vtbl =
+@@ -147,9 +148,10 @@ DEFINE_IINSPECTABLE(design_mode_statics2, IDesignModeStatics2, struct design_mod
+ 
+ static HRESULT WINAPI design_mode_statics2_DesignMode2Enabled(IDesignModeStatics2 *iface, boolean *value)
+ {
+-    FIXME("iface %p, value %p.\n", iface, value);
++    TRACE("iface %p, value %p.\n", iface, value);
+ 
+-    return E_NOTIMPL;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static const struct IDesignModeStatics2Vtbl design_mode_statics2_vtbl =

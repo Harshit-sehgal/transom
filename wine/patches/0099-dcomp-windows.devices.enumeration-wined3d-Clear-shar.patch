@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Sat, 19 Dec 2026 01:13:13 +0530
+Subject: [PATCH] dcomp, windows.devices.enumeration, wined3d: Clear shared
+ visual root on target release, add FTM to DeviceInformation statics, log blit
+ failures.
+
+
+diff --git a/dlls/dcomp/remote.c b/dlls/dcomp/remote.c
+index f1789543cfc4fd9fd28c1bd24e23cf476deb2764..d31bf395fd156715f2b7cc6a7ee81437a867e026 100644
+--- a/dlls/dcomp/remote.c
++++ b/dlls/dcomp/remote.c
+@@ -82,7 +82,11 @@ struct dcomp_remote_frames
+ static void remote_frames_free(struct dcomp_remote_frames *frames)
+ {
+     if (!frames) return;
+-    if (frames->header) UnmapViewOfFile(frames->header);
++    if (frames->header)
++    {
++        InterlockedIncrement(&frames->header->seq);
++        UnmapViewOfFile(frames->header);
++    }
+     if (frames->section) CloseHandle(frames->section);
+     free(frames);
+ }
+@@ -311,7 +315,8 @@ struct composition_visual *dcomp_shared_visual_resolve(struct composition_visual
+ 
+     if (status)
+     {
+-        ERR("dcomp_get_shared_visual_info failed, status %#lx.\n", status);
++        ERR("dcomp_get_shared_visual_info failed, visual %p handle %p status %#lx.\n",
++                visual, visual->shared_visual_handle, status);
+         return NULL;
+     }
+     if (root)
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index 3b66adcd9a6a14c72b956778159a2c397655862d..9f36bee9bcd4b2d1c34bac48bab124581009c1a1 100644
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -199,6 +199,23 @@ static ULONG STDMETHODCALLTYPE target_AddRef(IDCompositionTarget *iface)
+     return ref;
+ }
+ 
++static void shared_visual_target_set_root(HANDLE shared_visual_handle, IDCompositionVisual *root)
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ(dcomp_set_shared_visual_info)
++    {
++        req->handle = wine_server_obj_handle(shared_visual_handle);
++        req->target_root = wine_server_client_ptr(root);
++        req->section = 0;
++        status = wine_server_call(req);
++    }
++    SERVER_END_REQ;
++
++    if (status)
++        ERR("dcomp_set_shared_visual_info failed, status %#lx.\n", status);
++}
++
+ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+ {
+     struct composition_target *target = impl_from_IDCompositionTarget(iface);
+@@ -211,9 +228,12 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+     if (!ref)
+     {
+         prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
+-        RemovePropW(target->hwnd, prop);
++        if (target->hwnd)
++            RemovePropW(target->hwnd, prop);
+ 
+         dcomp_lock();
++        if (target->shared_visual_handle && (target->root || target->frames))
++            shared_visual_target_set_root(target->shared_visual_handle, NULL);
+         list_remove(&target->entry);
+         dcomp_unlock();
+         IDCompositionDevice_Release(target->device);
+@@ -223,10 +243,10 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+             root_visual->is_root = FALSE;
+             IDCompositionVisual_Release(target->root);
+         }
+-        if (target->shared_visual_handle)
+-            CloseHandle(target->shared_visual_handle);
+         dcomp_target_release_back_buffer(target);
+         dcomp_remote_frames_release(target);
++        if (target->shared_visual_handle)
++            CloseHandle(target->shared_visual_handle);
+         dcomp_gpu_release(target);
+         free(target);
+     }
+@@ -234,23 +254,6 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+     return ref;
+ }
+ 
+-static void shared_visual_target_set_root(HANDLE shared_visual_handle, IDCompositionVisual *root)
+-{
+-    NTSTATUS status;
+-
+-    SERVER_START_REQ(dcomp_set_shared_visual_info)
+-    {
+-        req->handle = wine_server_obj_handle(shared_visual_handle);
+-        req->target_root = wine_server_client_ptr(root);
+-        req->section = 0;
+-        status = wine_server_call(req);
+-    }
+-    SERVER_END_REQ;
+-
+-    if (status)
+-        ERR("dcomp_set_shared_visual_info failed, status %#lx.\n", status);
+-}
+-
+ static HRESULT STDMETHODCALLTYPE target_SetRoot(IDCompositionTarget *iface,
+         IDCompositionVisual *visual)
+ {
+@@ -375,10 +378,23 @@ void dcomp_target_link_hwnd(struct composition_target *target)
+     }
+     if (!handle) return;
+ 
+-    FIXME("Target %p on window %p: window %p is visual content elsewhere, publishing frames through shared visual %p.\n",
+-          target, target->hwnd, hwnd, handle);
+     target->shared_visual_handle = handle;
+     target->remote = TRUE;
++    SERVER_START_REQ(dcomp_get_shared_visual_info)
++    {
++        req->handle = wine_server_obj_handle(handle);
++        req->generation = 0;
++        if (!wine_server_call(req))
++        {
++            target->remote = !reply->owner;
++            if (reply->section) CloseHandle(wine_server_ptr_handle(reply->section));
++        }
++    }
++    SERVER_END_REQ;
++    if (!target->remote && target->root)
++        shared_visual_target_set_root(target->shared_visual_handle, target->root);
++    FIXME("Target %p on window %p: window %p is visual content elsewhere, shared visual %p, owner process %s.\n",
++          target, target->hwnd, hwnd, handle, target->remote ? "other" : "this");
+ }
+ 
+ HRESULT create_target_from_shared_visual_handle(struct composition_device *device, HANDLE shared_visual_handle, void **new_target)
+diff --git a/dlls/dcomp/visual.c b/dlls/dcomp/visual.c
+index f93ea27a8c9430cb2e252adedd38d8b5246756d9..ea4af02780c2b3841d33286520e6a4a39272a0f9 100644
+--- a/dlls/dcomp/visual.c
++++ b/dlls/dcomp/visual.c
+@@ -426,6 +426,17 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisualUnknown *i
+     old_content = visual->content;
+     visual->content = NULL;
+ 
++    if (old_content && IsEqualGUID(&visual->content_iid, &IID_IWineDCompHwndSurface)
++            && (!iid || !IsEqualGUID(iid, &IID_IWineDCompHwndSurface)))
++    {
++        if (visual->shared_visual_handle)
++        {
++            CloseHandle(visual->shared_visual_handle);
++            visual->shared_visual_handle = NULL;
++        }
++        dcomp_remote_view_release(visual);
++    }
++
+     if (content)
+     {
+         IUnknown_AddRef(content);
+diff --git a/dlls/windows.devices.enumeration/main.c b/dlls/windows.devices.enumeration/main.c
+index 305478e7d782cb494d768f7829f4e2ed96d9ea0d..a373f94c0e49d858ceeffa635428c2b995ffa038 100644
+--- a/dlls/windows.devices.enumeration/main.c
++++ b/dlls/windows.devices.enumeration/main.c
+@@ -619,6 +619,7 @@ struct device_information_statics
+     IActivationFactory IActivationFactory_iface;
+     IDeviceInformationStatics IDeviceInformationStatics_iface;
+     IDeviceInformationStatics2 IDeviceInformationStatics2_iface;
++    IUnknown *ftm;
+     LONG ref;
+ };
+ 
+@@ -653,6 +654,20 @@ static HRESULT WINAPI activation_factory_QueryInterface( IActivationFactory *ifa
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID( iid, &IID_IMarshal ))
++    {
++        if (!impl->ftm)
++        {
++            IUnknown *ftm = NULL;
++            if (SUCCEEDED( CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IActivationFactory_iface, &ftm ) ) && ftm)
++            {
++                if (InterlockedCompareExchangePointer( (void **)&impl->ftm, ftm, NULL ) != NULL)
++                    IUnknown_Release( ftm );
++            }
++        }
++        if (impl->ftm) return IUnknown_QueryInterface( impl->ftm, iid, out );
++    }
++
+     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -1173,6 +1188,7 @@ static struct device_information_statics device_information_statics =
+     {&activation_factory_vtbl},
+     {&device_statics_vtbl},
+     {&device_statics2_vtbl},
++    NULL,
+     1
+ };
+ 
+diff --git a/dlls/wined3d/swapchain.c b/dlls/wined3d/swapchain.c
+index 56681c0a5ebf9d3e935dab3be231a273af6be165..3e3c3978535b623ec21dc7afdfee0c72c82078d3 100644
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -458,6 +458,12 @@ static void swapchain_blit_gdi(struct wined3d_swapchain *swapchain,
+     if (!once++)
+         FIXME("Using GDI present.\n");
+ 
++    if (!swapchain->dc)
++    {
++        WARN("Swapchain %p (window %p) has no DC, skipping GDI blit.\n", swapchain, swapchain->win_handle);
++        return;
++    }
++
+     format = back_buffer->resource.format;
+     if (!format->ddi_format)
+     {
+@@ -492,7 +498,9 @@ static void swapchain_blit_gdi(struct wined3d_swapchain *swapchain,
+     if (!StretchBlt(swapchain->dc, dst_rect->left, dst_rect->top, dst_rect->right - dst_rect->left,
+             dst_rect->bottom - dst_rect->top, src_dc, src_rect->left, src_rect->top,
+             src_rect->right - src_rect->left, src_rect->bottom - src_rect->top, SRCCOPY))
+-        ERR("Failed to blit.\n");
++        ERR("Failed to blit (dc %p, window %p, src %s, dst %s, err %lu).\n",
++                swapchain->dc, swapchain->win_handle, wine_dbgstr_rect(src_rect),
++                wine_dbgstr_rect(dst_rect), GetLastError());
+ 
+     destroy_desc.hDc = src_dc;
+     destroy_desc.hBitmap = bitmap;

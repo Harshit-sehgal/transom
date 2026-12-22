@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# fetch-wine DEST: download the pinned Wine source, check its sha256, unpack it into DEST and apply wine/patches.
+#   --cache DIR     where the tarball is kept (default ~/.cache/transom)
+#   --tarball FILE  use this file instead of downloading (its sha256 is still checked)
+#   --no-patches    stop after unpacking (used by export-patches)
+#   --check         after patching, compare the git tree id of DEST with wine/patches/TREE (needs git)
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=../wine/upstream.env disable=SC1091
+. "$here/wine/upstream.env"
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/transom
+tarball='' patches=1 check=0 dest=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --cache) cache=$2; shift 2 ;;
+    --tarball) tarball=$2; shift 2 ;;
+    --no-patches) patches=0; shift ;;
+    --check) check=1; shift ;;
+    -*) echo "fetch-wine: unknown option $1" >&2; exit 2 ;;
+    *) dest=$1; shift ;;
+  esac
+done
+[ -n "$dest" ] || { sed -n '2,6p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+if [ -e "$dest" ] && [ -n "$(ls -A "$dest")" ]; then echo "fetch-wine: $dest is not empty" >&2; exit 1; fi
+
+if [ -z "$tarball" ]; then
+  tarball=$cache/wine-$WINE_VERSION.tar.xz
+  if [ ! -f "$tarball" ]; then
+    mkdir -p "$cache"
+    echo "fetch-wine: downloading $WINE_URL"
+    curl -fL --retry 3 -o "$tarball.part" "$WINE_URL"
+    mv "$tarball.part" "$tarball"
+  fi
+fi
+echo "$WINE_SHA256  $tarball" | sha256sum -c - >&2 || { echo "fetch-wine: sha256 mismatch for $tarball" >&2; exit 1; }
+
+mkdir -p "$dest"
+tar -xJf "$tarball" -C "$dest" --strip-components=1 --no-same-owner
+[ "$patches" = 1 ] || exit 0
+
+# Patches are plain "git diff" output, so git apply (also used outside a repository) handles binary files and modes.
+# The ceiling keeps git from finding a repository above DEST and then skipping the files outside the current folder.
+GIT_CEILING_DIRECTORIES=$(dirname "$(cd "$dest" && pwd)")
+export GIT_CEILING_DIRECTORIES
+cd "$dest"
+n=0
+for p in "$here"/wine/patches/0*.patch*; do
+  [ -e "$p" ] || continue
+  case $p in
+    *.xz) xz -dc "$p" ;;
+    *) cat "$p" ;;
+  esac > ../.fetch-wine-patch.$$
+  # a commit that changed nothing has no diff
+  if grep -q '^diff --git ' ../.fetch-wine-patch.$$; then
+    git apply --whitespace=nowarn ../.fetch-wine-patch.$$ || { echo "fetch-wine: $(basename "$p") does not apply" >&2; rm -f ../.fetch-wine-patch.$$; exit 1; }
+  fi
+  n=$((n + 1))
+done
+rm -f ../.fetch-wine-patch.$$
+echo "fetch-wine: applied $n patches to Wine $WINE_VERSION in $dest"
+
+if [ "$check" = 1 ]; then
+  want=$(cat "$here/wine/patches/TREE")
+  idx=$(mktemp -u) gd=$(mktemp -d)
+  git init -q --bare "$gd"
+  got=$(GIT_DIR=$gd GIT_INDEX_FILE=$idx GIT_WORK_TREE=$PWD bash -c 'git add -A -f . && git write-tree')
+  rm -rf "$gd" "$idx"
+  if [ "$got" = "$want" ]; then echo "fetch-wine: tree $got matches wine/patches/TREE"
+  else echo "fetch-wine: tree $got differs from wine/patches/TREE $want" >&2; exit 1; fi
+fi

@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 08:30:39 +0530
+Subject: [PATCH] d2d1: Render Shadow, Gaussian blur and 2D affine transform
+ effects in DrawImage.
+
+They drew their source bitmap unchanged, so XAML's dialog and flyout shadows showed as hard opaque black shapes.
+The pixels are computed on the CPU; the compositor draws its shadow templates once and caches them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 914aca718bc9eac0bee60d1612e4fc8f0705c9f7..cd733093d120e0af230bdc1cae2767996ea816e5 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -938,6 +938,15 @@ struct d2d_effect
+ HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effect_id,
+         ID2D1Effect **effect);
+ ID2D1Bitmap *d2d_effect_get_source_bitmap(ID2D1Image *image, float *opacity, struct d2d_chroma_key *chroma);
++
++/* An image computed on the CPU: premultiplied RGBA floats, its top left corner at (x, y) in image pixels. */
++struct d2d_cpu_image
++{
++    float *px;
++    int x, y, w, h;
++};
++typedef BOOL (*d2d_read_bitmap_func)(void *ctx, ID2D1Bitmap *bitmap, struct d2d_cpu_image *out);
++BOOL d2d_effect_render_cpu(ID2D1Image *image, d2d_read_bitmap_func read, void *ctx, struct d2d_cpu_image *out);
+ void d2d_effect_init_properties(struct d2d_effect *effect, struct d2d_effect_properties *properties);
+ HRESULT d2d_effect_properties_add(struct d2d_effect_properties *props, const WCHAR *name,
+         UINT32 index, D2D1_PROPERTY_TYPE type, const WCHAR *value);
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index b8473b024f3c134548e979c0582615b03e3f50a9..bfb13b6426e36cd008882739c05668eb53fbe1b7 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -4602,6 +4602,136 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_DrawGlyphRun
+     d2d_device_context_draw_glyph_run(context, baseline_origin, glyph_run, glyph_run_desc, brush, measuring_mode);
+ }
+ 
++/* Reads a bitmap's pixels for the CPU effect renderer, as premultiplied RGBA floats. */
++static BOOL d2d_device_context_read_bitmap(void *ctx, ID2D1Bitmap *iface, struct d2d_cpu_image *out)
++{
++    struct d2d_device_context *context = ctx;
++    struct d2d_bitmap *bitmap = unsafe_impl_from_ID2D1Bitmap(iface);
++    ID3D11Texture2D *texture, *staging;
++    D3D11_MAPPED_SUBRESOURCE map;
++    ID3D11DeviceContext1 *immediate;
++    D3D11_TEXTURE2D_DESC desc;
++    BOOL ret = FALSE;
++    int x, y;
++
++    out->px = NULL;
++    if (!bitmap || FAILED(ID3D11Resource_QueryInterface(bitmap->resource, &IID_ID3D11Texture2D, (void **)&texture)))
++        return FALSE;
++    ID3D11Texture2D_GetDesc(texture, &desc);
++    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
++            && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
++            && desc.Format != DXGI_FORMAT_A8_UNORM)
++    {
++        FIXME("Effect source format %#x is not supported.\n", desc.Format);
++        ID3D11Texture2D_Release(texture);
++        return FALSE;
++    }
++    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
++    desc.SampleDesc.Quality = 0;
++    desc.Usage = D3D11_USAGE_STAGING;
++    desc.BindFlags = desc.MiscFlags = 0;
++    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    flush_queued_draw(context);
++    if (SUCCEEDED(ID3D11Device1_CreateTexture2D(context->d3d_device, &desc, NULL, &staging)))
++    {
++        ID3D11Device1_GetImmediateContext1(context->d3d_device, &immediate);
++        ID3D11DeviceContext1_CopySubresourceRegion(immediate, (ID3D11Resource *)staging, 0, 0, 0, 0,
++                (ID3D11Resource *)texture, 0, NULL);
++        if (SUCCEEDED(ID3D11DeviceContext1_Map(immediate, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map)))
++        {
++            if ((out->px = malloc((size_t)desc.Width * desc.Height * 4 * sizeof(float))))
++            {
++                BOOL ignore_alpha = bitmap->format.alphaMode == D2D1_ALPHA_MODE_IGNORE;
++                out->x = out->y = 0;
++                out->w = desc.Width;
++                out->h = desc.Height;
++                for (y = 0; y < out->h; ++y)
++                {
++                    const BYTE *row = (const BYTE *)map.pData + y * map.RowPitch;
++                    for (x = 0; x < out->w; ++x)
++                    {
++                        float *p = out->px + 4 * (y * out->w + x);
++                        if (desc.Format == DXGI_FORMAT_A8_UNORM)
++                        {
++                            p[0] = p[1] = p[2] = 0.0f;
++                            p[3] = row[x] / 255.0f;
++                            continue;
++                        }
++                        p[3] = ignore_alpha ? 1.0f : row[4 * x + 3] / 255.0f;
++                        if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
++                        {
++                            p[0] = row[4 * x + 2] / 255.0f;
++                            p[2] = row[4 * x] / 255.0f;
++                        }
++                        else
++                        {
++                            p[0] = row[4 * x] / 255.0f;
++                            p[2] = row[4 * x + 2] / 255.0f;
++                        }
++                        p[1] = row[4 * x + 1] / 255.0f;
++                    }
++                }
++                ret = TRUE;
++            }
++            ID3D11DeviceContext1_Unmap(immediate, (ID3D11Resource *)staging, 0);
++        }
++        ID3D11DeviceContext1_Release(immediate);
++        ID3D11Texture2D_Release(staging);
++    }
++    ID3D11Texture2D_Release(texture);
++    return ret;
++}
++
++/* Draws an effect whose pixels were computed on the CPU. image_rect (or the whole image when NULL) lands at offset. */
++static BOOL d2d_device_context_draw_cpu_effect(struct d2d_device_context *context, ID2D1Image *image,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode)
++{
++    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
++    D2D1_RECT_F want, src;
++    D2D1_POINT_2F offset;
++    struct d2d_cpu_image img;
++    struct d2d_bitmap *bitmap;
++    D2D1_SIZE_U size;
++    BYTE *bytes;
++    int i, c;
++
++    if (!d2d_effect_render_cpu(image, d2d_device_context_read_bitmap, context, &img))
++        return FALSE;
++    if (!img.w || !img.h || !(bytes = malloc((size_t)img.w * img.h * 4)))
++    {
++        free(img.px);
++        return TRUE;
++    }
++    for (i = 0; i < img.w * img.h; ++i)
++    {
++        const float *p = img.px + 4 * i;
++        static const int order[4] = {2, 1, 0, 3};
++        for (c = 0; c < 4; ++c)
++            bytes[4 * i + c] = (BYTE)(min(max(p[order[c]], 0.0f), 1.0f) * 255.0f + 0.5f);
++    }
++    free(img.px);
++    size.width = img.w;
++    size.height = img.h;
++    if (SUCCEEDED(d2d_bitmap_create(context, size, bytes, img.w * 4, &desc, &bitmap)))
++    {
++        if (image_rect) want = *image_rect;
++        else d2d_rect_set(&want, img.x, img.y, img.x + img.w, img.y + img.h);
++        /* the part of the requested rectangle the image covers, in the bitmap's own coordinates */
++        src.left = max(want.left, img.x) - img.x;
++        src.top = max(want.top, img.y) - img.y;
++        src.right = min(want.right, img.x + img.w) - img.x;
++        src.bottom = min(want.bottom, img.y + img.h) - img.y;
++        offset.x = (target_offset ? target_offset->x : 0.0f) + src.left + img.x - (image_rect ? image_rect->left : 0.0f);
++        offset.y = (target_offset ? target_offset->y : 0.0f) + src.top + img.y - (image_rect ? image_rect->top : 0.0f);
++        if (src.left < src.right && src.top < src.bottom)
++            d2d_device_context_draw_bitmap(context, (ID2D1Bitmap *)&bitmap->ID2D1Bitmap1_iface, NULL, 1.0f,
++                    interpolation_mode, &src, &offset, NULL, NULL);
++        ID2D1Bitmap1_Release(&bitmap->ID2D1Bitmap1_iface);
++    }
++    free(bytes);
++    return TRUE;
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+         D2D1_COMPOSITE_MODE composite_mode)
+@@ -4642,6 +4772,9 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
+         return;
+     }
+ 
++    if (d2d_device_context_draw_cpu_effect(context, image, target_offset, image_rect, interpolation_mode))
++        return;
++
+     if ((bitmap = d2d_effect_get_source_bitmap(image, &opacity, &chroma)))
+     {
+         static unsigned int once;
+diff --git a/dlls/d2d1/effect.c b/dlls/d2d1/effect.c
+index 0d2252f333d0bc23c25063996ed41cdd933ed35d..81e2b35be055f9052bd4b9da14922560fe02b996 100644
+--- a/dlls/d2d1/effect.c
++++ b/dlls/d2d1/effect.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d2d1_private.h"
++#include <float.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
+ 
+@@ -3203,6 +3204,212 @@ ID2D1Bitmap *d2d_effect_get_source_bitmap(ID2D1Image *image, float *opacity, str
+     return NULL;
+ }
+ 
++/* Effects that change pixels (blur, shadow, transform) computed on the CPU. XAML's compositor draws its shadow
++ * templates this way once and caches them, so the cost is paid rarely.
++ * ponytail: CPU only and 96 dpi assumed (an image pixel is a DIP); a GPU path when an app draws effects every frame. */
++static BOOL cpu_image_alloc(struct d2d_cpu_image *img, int x, int y, int w, int h)
++{
++    img->x = x; img->y = y; img->w = max(w, 0); img->h = max(h, 0);
++    if (img->w > 8192 || img->h > 8192) return FALSE;
++    return !!(img->px = calloc((size_t)max(img->w * img->h, 1) * 4, sizeof(float)));
++}
++
++/* one direction of a Gaussian blur; the result grows by the kernel radius on both sides */
++static BOOL cpu_blur_pass(struct d2d_cpu_image *img, float sigma, BOOL vertical)
++{
++    int r = (int)ceilf(3.0f * sigma), i, j, k, c, n, len, lines;
++    struct d2d_cpu_image out;
++    float *kernel, sum = 0.0f;
++
++    if (sigma <= 0.0f || r < 1) return TRUE;
++    if (!(kernel = malloc((2 * r + 1) * sizeof(*kernel)))) return FALSE;
++    for (i = -r; i <= r; ++i) sum += kernel[i + r] = expf(-(i * i) / (2.0f * sigma * sigma));
++    for (i = 0; i <= 2 * r; ++i) kernel[i] /= sum;
++    if (!(vertical ? cpu_image_alloc(&out, img->x, img->y - r, img->w, img->h + 2 * r)
++            : cpu_image_alloc(&out, img->x - r, img->y, img->w + 2 * r, img->h)))
++    {
++        free(kernel);
++        return FALSE;
++    }
++    len = vertical ? out.h : out.w;
++    lines = vertical ? out.w : out.h;
++    n = vertical ? img->h : img->w;
++    for (j = 0; j < lines; ++j)
++        for (i = 0; i < len; ++i)
++        {
++            float acc[4] = {0};
++            for (k = max(0, i - 2 * r); k <= min(n - 1, i); ++k)
++            {
++                const float *p = img->px + 4 * (vertical ? k * img->w + j : j * img->w + k);
++                float wgt = kernel[i - k];
++                for (c = 0; c < 4; ++c) acc[c] += p[c] * wgt;
++            }
++            memcpy(out.px + 4 * (vertical ? i * out.w + j : j * out.w + i), acc, sizeof(acc));
++        }
++    free(kernel);
++    free(img->px);
++    *img = out;
++    return TRUE;
++}
++
++static BOOL cpu_blur(struct d2d_cpu_image *img, float sigma)
++{
++    return cpu_blur_pass(img, sigma, FALSE) && cpu_blur_pass(img, sigma, TRUE);
++}
++
++static void cpu_sample(const struct d2d_cpu_image *img, float x, float y, float *res)
++{
++    int x0 = (int)floorf(x), y0 = (int)floorf(y), dx, dy, c;
++    float fx = x - x0, fy = y - y0;
++
++    memset(res, 0, 4 * sizeof(float));
++    for (dy = 0; dy < 2; ++dy)
++        for (dx = 0; dx < 2; ++dx)
++        {
++            int px = x0 + dx - img->x, py = y0 + dy - img->y;
++            float wgt = (dx ? fx : 1.0f - fx) * (dy ? fy : 1.0f - fy);
++            if (px < 0 || py < 0 || px >= img->w || py >= img->h || !wgt) continue;
++            for (c = 0; c < 4; ++c) res[c] += img->px[4 * (py * img->w + px) + c] * wgt;
++        }
++}
++
++static BOOL cpu_affine(struct d2d_cpu_image *img, const D2D1_MATRIX_3X2_F *m)
++{
++    float det = m->_11 * m->_22 - m->_12 * m->_21, minx = FLT_MAX, miny = FLT_MAX, maxx = -FLT_MAX, maxy = -FLT_MAX;
++    struct d2d_cpu_image out;
++    int i, x, y;
++
++    if (fabsf(det) < 1e-6f) return FALSE;
++    for (i = 0; i < 4; ++i)
++    {
++        float cx = img->x + (i & 1 ? img->w : 0), cy = img->y + (i & 2 ? img->h : 0);
++        float tx = cx * m->_11 + cy * m->_21 + m->_31, ty = cx * m->_12 + cy * m->_22 + m->_32;
++        minx = min(minx, tx); maxx = max(maxx, tx); miny = min(miny, ty); maxy = max(maxy, ty);
++    }
++    if (!cpu_image_alloc(&out, (int)floorf(minx), (int)floorf(miny),
++            (int)ceilf(maxx) - (int)floorf(minx), (int)ceilf(maxy) - (int)floorf(miny)))
++        return FALSE;
++    for (y = 0; y < out.h; ++y)
++        for (x = 0; x < out.w; ++x)
++        {
++            /* the output pixel's centre, back in input space */
++            float ox = out.x + x + 0.5f - m->_31, oy = out.y + y + 0.5f - m->_32;
++            float ix = (ox * m->_22 - oy * m->_21) / det, iy = (oy * m->_11 - ox * m->_12) / det;
++            cpu_sample(img, ix - 0.5f, iy - 0.5f, out.px + 4 * (y * out.w + x));
++        }
++    free(img->px);
++    *img = out;
++    return TRUE;
++}
++
++static BOOL cpu_color_matrix(struct d2d_cpu_image *img, const D2D1_MATRIX_5X4_F *m)
++{
++    int i, c;
++
++    for (i = 0; i < img->w * img->h; ++i)
++    {
++        float *p = img->px + 4 * i, in[4], a = p[3];
++        for (c = 0; c < 3; ++c) in[c] = a > 0.0f ? p[c] / a : 0.0f;
++        in[3] = a;
++        for (c = 0; c < 4; ++c)
++            p[c] = in[0] * m->m[0][c] + in[1] * m->m[1][c] + in[2] * m->m[2][c] + in[3] * m->m[3][c] + m->m[4][c];
++        p[3] = min(max(p[3], 0.0f), 1.0f);
++        for (c = 0; c < 3; ++c) p[c] = min(max(p[c], 0.0f), 1.0f) * p[3];
++    }
++    return TRUE;
++}
++
++static BOOL cpu_render(ID2D1Image *image, d2d_read_bitmap_func read, void *ctx, struct d2d_cpu_image *out, int depth)
++{
++    struct d2d_effect *effect;
++    ID2D1Bitmap *bitmap;
++    CLSID clsid;
++    BOOL ret;
++
++    out->px = NULL;
++    if (depth > 16 || !image) return FALSE;
++    if (image->lpVtbl != &d2d_effect_image_vtbl)
++    {
++        if (FAILED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap))) return FALSE;
++        ret = read(ctx, bitmap, out);
++        ID2D1Bitmap_Release(bitmap);
++        return ret;
++    }
++    effect = impl_from_ID2D1Image(image);
++    if (FAILED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID,
++            (BYTE *)&clsid, sizeof(clsid))) || effect->input_count != 1)
++        return FALSE;
++    if (!IsEqualGUID(&clsid, &CLSID_D2D1Shadow) && !IsEqualGUID(&clsid, &CLSID_D2D1GaussianBlur)
++            && !IsEqualGUID(&clsid, &CLSID_D2D12DAffineTransform) && !IsEqualGUID(&clsid, &CLSID_D2D1ColorMatrix))
++        return FALSE;
++    if (!cpu_render(effect->inputs[0], read, ctx, out, depth + 1)) return FALSE;
++
++    if (IsEqualGUID(&clsid, &CLSID_D2D1Shadow))
++    {
++        D2D1_VECTOR_4F colour = {0.0f, 0.0f, 0.0f, 1.0f};
++        float sigma = 3.0f;
++        int i;
++
++        ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
++                D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
++        ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_SHADOW_PROP_COLOR,
++                D2D1_PROPERTY_TYPE_VECTOR4, (BYTE *)&colour, sizeof(colour));
++        /* the shadow is the source's alpha in the shadow colour, premultiplied */
++        for (i = 0; i < out->w * out->h; ++i)
++        {
++            float *p = out->px + 4 * i, a = p[3] * colour.w;
++            p[0] = colour.x * a; p[1] = colour.y * a; p[2] = colour.z * a; p[3] = a;
++        }
++        ret = cpu_blur(out, sigma);
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1GaussianBlur))
++    {
++        float sigma = 3.0f;
++        ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
++                D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma));
++        ret = cpu_blur(out, sigma);
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D12DAffineTransform))
++    {
++        D2D1_MATRIX_3X2_F m = {{{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}}};
++        ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
++                D2D1_PROPERTY_TYPE_MATRIX_3X2, (BYTE *)&m, sizeof(m));
++        ret = cpu_affine(out, &m);
++    }
++    else
++    {
++        D2D1_MATRIX_5X4_F m;
++        ret = SUCCEEDED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
++                D2D1_PROPERTY_TYPE_MATRIX_5X4, (BYTE *)&m, sizeof(m))) && cpu_color_matrix(out, &m);
++    }
++    if (!ret)
++    {
++        free(out->px);
++        out->px = NULL;
++    }
++    return ret;
++}
++
++/* TRUE when the image needs pixel work that drawing the source bitmap cannot do, and it was computed */
++BOOL d2d_effect_render_cpu(ID2D1Image *image, d2d_read_bitmap_func read, void *ctx, struct d2d_cpu_image *out)
++{
++    ID2D1Image *i;
++    BOOL needed = FALSE;
++    unsigned int depth;
++
++    for (i = image, depth = 0; i && i->lpVtbl == &d2d_effect_image_vtbl && depth < 16; ++depth)
++    {
++        struct d2d_effect *effect = impl_from_ID2D1Image(i);
++        CLSID clsid;
++        if (SUCCEEDED(ID2D1Effect_GetValue(&effect->ID2D1Effect_iface, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID,
++                (BYTE *)&clsid, sizeof(clsid))) && (IsEqualGUID(&clsid, &CLSID_D2D1Shadow)
++                || IsEqualGUID(&clsid, &CLSID_D2D1GaussianBlur) || IsEqualGUID(&clsid, &CLSID_D2D12DAffineTransform)))
++            needed = TRUE;
++        i = effect->input_count ? effect->inputs[0] : NULL;
++    }
++    return needed && cpu_render(image, read, ctx, out, 0);
++}
++
+ static inline struct d2d_effect_properties *impl_from_ID2D1Properties(ID2D1Properties *iface)
+ {
+     return CONTAINING_RECORD(iface, struct d2d_effect_properties, ID2D1Properties_iface);

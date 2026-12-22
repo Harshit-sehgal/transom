@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 10:58:35 +0530
+Subject: [PATCH] windows.ui: Report that transparency effects are off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.ui/uisettings.c b/dlls/windows.ui/uisettings.c
+index 0c859369ce191dc575adfa4fd9c35451daf95f5f..d55672f3e71a9decc508726e39f5f3fa3229ade5 100644
+--- a/dlls/windows.ui/uisettings.c
++++ b/dlls/windows.ui/uisettings.c
+@@ -453,8 +453,10 @@ DEFINE_IINSPECTABLE( uisettings4, IUISettings4, struct uisettings, IUISettings_i
+ 
+ static HRESULT WINAPI uisettings4_get_AdvancedEffectsEnabled( IUISettings4 *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!.\n", iface, value );
+-    *value = TRUE;
++    TRACE( "iface %p, value %p.\n", iface, value );
++    /* The "Transparency effects" setting. What is behind a window can't be blurred into it here, so
++     * say it's off: acrylic and mica then use their solid fallback color instead of nothing. */
++    *value = FALSE;
+     return S_OK;
+ }
+ 

@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 00:03:42 +0530
+Subject: [PATCH] dcomp: Show the window's background where a tree has no
+ pixels, link hosted windows at once
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 5777123e04049086c83a7b4cfbeb05cabf7ba5ac..a70683024d39ed0cf11de91da60b0bff363bcb69 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -301,6 +301,7 @@ HRESULT create_surface_handle(IUnknown *swapchain, HANDLE *handle);
+ HRESULT create_surface_from_handle(HANDLE handle, IUnknown **surface);
+ HRESULT create_surface_from_hwnd(HWND hwnd, IUnknown **surface);
+ HRESULT dcomp_create_shared_visual_handle(HWND hwnd, HANDLE *handle);
++DWORD dcomp_target_background(const struct composition_target *target);
+ void dcomp_target_link_hwnd(struct composition_target *target);
+ void dcomp_visual_release_layer(struct composition_visual *visual);
+ void dcomp_composite_get_matrix(const struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent,
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 9273320b8b78bfe3f21a58385d09377bc0bab36e..c0c16fc5ebf2633525f63c7f3329b966d877dde9 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1435,6 +1435,34 @@ static void dcomp_commit_watchdog(struct composition_device *device)
+ #endif
+ }
+ 
++/* What shows where the tree of a target has no pixels. A WS_EX_NOREDIRECTIONBITMAP window has none of its own,
++ * so on Windows the pixels of the window behind it show. They are its painted background, black if there is none.
++ * ponytail: one colour from the middle; copy the pixels if a window paints more than a plain background there. */
++DWORD dcomp_target_background(const struct composition_target *target)
++{
++    COLORREF color = CLR_INVALID;
++    HWND hwnd = target->hwnd;
++    DWORD pid;
++    POINT pt;
++    RECT rect;
++    HDC dc;
++
++    if (target->alpha) return 0;
++    while (hwnd && (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP))
++        hwnd = (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) ? GetAncestor(hwnd, GA_PARENT) : NULL;
++    if (hwnd && hwnd != target->hwnd && hwnd != GetDesktopWindow() && GetWindowThreadProcessId(hwnd, &pid)
++            && pid == GetCurrentProcessId() && GetClientRect(target->hwnd, &rect) && (dc = GetDCEx(hwnd, 0, DCX_CACHE)))
++    {
++        pt.x = rect.right / 2;
++        pt.y = rect.bottom / 2;
++        MapWindowPoints(target->hwnd, hwnd, &pt, 1);
++        color = GetPixel(dc, pt.x, pt.y);
++        ReleaseDC(hwnd, dc);
++    }
++    if (color == CLR_INVALID) color = 0;
++    return 0xff000000 | GetRValue(color) << 16 | GetGValue(color) << 8 | GetBValue(color);
++}
++
+ /* The host's frame ends at the host's window. WinUI 3's caption buttons begin one row above the content,
+  * where DWM draws the edge of the window frame. Nothing paints that row here, the parent is clipped by
+  * the button: continue what the parent has beside it. */
+@@ -1541,14 +1569,23 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+ 
+             /* Skip targets created from a shared visual handle. Composition for such targets will
+              * be done for the visual tree where the visual created from the shared visual handle is at */
+-            if (!target->shared_visual_handle && GetTickCount() - target->hwnd_link_tick > 1000)
+-                dcomp_target_link_hwnd(target);   /* CreateSurfaceFromHwnd() may come after the target */
++            if (!target->shared_visual_handle && (changed || GetTickCount() - target->hwnd_link_tick > 100))
++            {
++                /* The window may become part of a visual after the target was made: CreateSurfaceFromHwnd()
++                 * comes later, or the window gets its real parent later. Until then its frames go to a
++                 * window that hides the visual, so look before each frame, and publish at once. */
++                dcomp_target_link_hwnd(target);
++                if (target->shared_visual_handle) changed = TRUE;
++            }
+             if (target->shared_visual_handle)
+             {
+                 if (target->remote && changed)
+                 {
++                    struct dcomp_remote_frames *frames = target->frames;
+                     LONGLONG tc = dcomp_qpc();
+                     if (dcomp_remote_compose(target)) composed++;
++                    /* the process that shows them can poll the frames only once it has the section */
++                    if (target->frames != frames && frame_event) SetEvent(frame_event);
+                     composite_stats.compose += dcomp_qpc() - tc;
+                 }
+                 /* the thread that composes the referencing tree learns about new content from the event */
+@@ -1622,11 +1659,10 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                     count++;
+                     continue;
+                 }
+-                /* Opaque black: what an uncovered composition target shows. */
+-                memset(target->back_bits, 0, size.cx * size.cy * 4);
+                 {
+                     DWORD *px = target->back_bits, *end = px + (size_t)size.cx * size.cy;
+-                    for (; px < end; ++px) *px = target->alpha ? 0 : 0xff000000;
++                    DWORD background = dcomp_target_background(target);
++                    for (; px < end; ++px) *px = background;
+                 }
+                 if (SUCCEEDED(do_composite_window(target, &size)))
+                 {
+diff --git a/dlls/dcomp/gpu.c b/dlls/dcomp/gpu.c
+index bf5c17e1a8b91b7e46f555c200a18de08ee28477..13aa3b111e9e72cec4a5982d3d310b52559e0ee4 100644
+--- a/dlls/dcomp/gpu.c
++++ b/dlls/dcomp/gpu.c
+@@ -366,10 +366,10 @@ void dcomp_gpu_pin(struct composition_target *target)
+  * and clear it. The first content texture's device becomes the compositor device. */
+ HRESULT dcomp_gpu_begin_frame(struct composition_target *target, ID3D11Device *device, const SIZE *size)
+ {
+-    static const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+-    static const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+     struct dcomp_gpu *gpu = target->gpu;
+     D3D11_VIEWPORT vp;
++    float color[4];
++    DWORD argb;
+     HRESULT hr;
+ 
+     if (gpu && gpu->frame_open)
+@@ -424,7 +424,12 @@ HRESULT dcomp_gpu_begin_frame(struct composition_target *target, ID3D11Device *d
+     vp.MaxDepth = 1.0f;
+     ID3D11DeviceContext_OMSetRenderTargets(gpu->deferred, 1, &gpu->rtv, NULL);
+     ID3D11DeviceContext_RSSetViewports(gpu->deferred, 1, &vp);
+-    ID3D11DeviceContext_ClearRenderTargetView(gpu->deferred, gpu->rtv, target->alpha ? transparent : black);
++    argb = dcomp_target_background(target);
++    color[0] = ((argb >> 16) & 0xff) / 255.0f;
++    color[1] = ((argb >> 8) & 0xff) / 255.0f;
++    color[2] = (argb & 0xff) / 255.0f;
++    color[3] = (argb >> 24) / 255.0f;
++    ID3D11DeviceContext_ClearRenderTargetView(gpu->deferred, gpu->rtv, color);
+     ID3D11DeviceContext_VSSetShader(gpu->deferred, gpu->vs, NULL, 0);
+     ID3D11DeviceContext_PSSetShader(gpu->deferred, gpu->ps, NULL, 0);
+     ID3D11DeviceContext_VSSetConstantBuffers(gpu->deferred, 0, 1, &gpu->cb);

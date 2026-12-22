@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 05:19:26 +0530
+Subject: [PATCH] coremessaging: Accept the callback that the Windows App SDK
+ 1.7 sets on the message session.
+
+Its E_NOTIMPL made XAML fail fast at start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/coremessaging/main.c b/dlls/coremessaging/main.c
+index 75545b3ed6f461f265c2b26d3652576a893dc8e3..6450065a44eec81c121fb77f070d9581068f8b09 100644
+--- a/dlls/coremessaging/main.c
++++ b/dlls/coremessaging/main.c
+@@ -1117,6 +1117,13 @@ static HRESULT WINAPI session_unknown12_ok( IUnknown *iface, void *arg1, void *a
+     return S_OK;
+ }
+ 
++/* Windows App SDK 1.7 sets a callback here; nothing is ever delivered, so it is never called. */
++static HRESULT WINAPI session_unknown13_ok( IUnknown *iface, void *callback, void *context )
++{
++    FIXME( "iface %p, callback %p, context %p semi-stub!\n", iface, callback, context );
++    return S_OK;
++}
++
+ static const void *const session_vtbl[] =
+ {
+     session_object_QueryInterface,
+@@ -1126,8 +1133,8 @@ static const void *const session_vtbl[] =
+         session_unknown4, session_unknown5, session_unknown6, session_unknown7,
+     session_create_endpoint,
+         session_unknown9, session_unknown10, session_unknown11,
+-        session_unknown12_ok,
+-        session_unknown13, session_unknown14, session_unknown15, session_unknown16, session_unknown17,
++        session_unknown12_ok, session_unknown13_ok,
++        session_unknown14, session_unknown15, session_unknown16, session_unknown17,
+     session_unknown18, session_unknown19, session_unknown20, session_unknown21, session_unknown22,
+     session_unknown23, session_unknown24, session_unknown25, session_unknown26, session_unknown27,
+     session_unknown28, session_unknown29, session_unknown30, session_unknown31,

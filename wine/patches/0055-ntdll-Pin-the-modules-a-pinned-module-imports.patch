@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 22:02:43 +0530
+Subject: [PATCH] ntdll: Pin the modules a pinned module imports.
+
+Microsoft.UI.Windowing.dll pins itself and over-releases Microsoft.UI.Windowing.Core.dll, so AppWindow.TitleBar answered with an object whose code was unloaded. Dia crashed there when it opened its browser window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 27531e3e37e48e4b859de84f79cf6eafb51f1961..d92f449dad9137452620d602a876b9262d02b2c9 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3721,6 +3721,23 @@ NTSTATUS WINAPI LdrGetDllHandle( LPCWSTR load_path, ULONG flags, const UNICODE_S
+ }
+ 
+ 
++/***********************************************************************
++ *           pin_node
++ *
++ * Keep a module loaded until the process ends, and with it the modules it imports: an extra FreeLibrary() on one of
++ * those must not unload it (Microsoft.UI.Windowing.dll pins itself and over-releases Microsoft.UI.Windowing.Core.dll).
++ *
++ * The loader_section must be locked while calling this function.
++ */
++static NTSTATUS pin_node( LDR_DDAG_NODE *node, void *context )
++{
++    LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( node->Modules.Flink, LDR_DATA_TABLE_ENTRY, NodeModuleLink );
++
++    if (mod->LoadCount == -1) return STATUS_SUCCESS;
++    mod->LoadCount = -1;
++    return walk_node_dependencies( node, context, pin_node );
++}
++
+ /******************************************************************
+  *		LdrAddRefDll (NTDLL.@)
+  */
+@@ -3736,7 +3753,7 @@ NTSTATUS WINAPI LdrAddRefDll( ULONG flags, HMODULE module )
+     if ((wm = get_modref( module )))
+     {
+         if (flags & LDR_ADDREF_DLL_PIN)
+-            wm->ldr.LoadCount = -1;
++            pin_node( wm->ldr.DdagNode, NULL );
+         else
+             if (wm->ldr.LoadCount != -1) wm->ldr.LoadCount++;
+         TRACE( "(%s) ldr.LoadCount: %d\n", debugstr_w(wm->ldr.BaseDllName.Buffer), wm->ldr.LoadCount );

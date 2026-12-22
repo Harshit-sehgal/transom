@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 08:30:39 +0530
+Subject: [PATCH] secur32: Do not offer ChaCha20-Poly1305 suites.
+
+Windows' Schannel has none for TLS 1.2. A server that picked one got a connection whose cipher Schannel reported
+as 0 / "<unknown>", and .NET clients dropped it ("The SSL connection could not be established").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/secur32/schannel_gnutls.c b/dlls/secur32/schannel_gnutls.c
+index 83b9f8faf9d256c5546dbd25b635ad8ac0df5739..4682f201346f51dcb6af96d5f4628d593adcaf03 100644
+--- a/dlls/secur32/schannel_gnutls.c
++++ b/dlls/secur32/schannel_gnutls.c
+@@ -434,7 +434,9 @@ static int pull_timeout(gnutls_transport_ptr_t transport, unsigned int timeout)
+ 
+ static NTSTATUS set_priority(schan_credentials *cred, gnutls_session_t session)
+ {
+-    char priority[128] = "NORMAL:%LATEST_RECORD_VERSION", *p;
++    /* Windows' Schannel has no ChaCha20 suites for TLS 1.2. Offering them let servers pick a cipher
++     * that is reported as 0 / "<unknown>", and .NET then dropped the connection. */
++    char priority[256] = "NORMAL:%LATEST_RECORD_VERSION:-CHACHA20-POLY1305", *p;
+     BOOL server = !!(cred->credential_use & SECPKG_CRED_INBOUND);
+     const struct protocol_priority_flag *protocols =
+         server ? server_protocol_priority_flags : client_protocol_priority_flags;

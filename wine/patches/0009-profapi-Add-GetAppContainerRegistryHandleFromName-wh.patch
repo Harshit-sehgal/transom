@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 04:44:07 +0530
+Subject: [PATCH] profapi: Add GetAppContainerRegistryHandleFromName, which
+ finds nothing.
+
+
+diff --git a/dlls/profapi/Makefile.in b/dlls/profapi/Makefile.in
+index 726f5758782d13b44a37d529004e9a48ce07281a..9b32648594f22fbe92b736e6aa9e80d49d3ab531 100644
+--- a/dlls/profapi/Makefile.in
++++ b/dlls/profapi/Makefile.in
+@@ -1 +1,4 @@
+ MODULE    = profapi.dll
++
++SOURCES = \
++	main.c
+diff --git a/dlls/profapi/main.c b/dlls/profapi/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d6283d12bace14021777379df05f203d55a66c2
+--- /dev/null
++++ b/dlls/profapi/main.c
+@@ -0,0 +1,43 @@
++/*
++ * User profile and app container folders
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(profapi);
++
++/***********************************************************************
++ *           GetAppContainerRegistryHandleFromName (profapi.114)
++ *
++ * Only the name is public, the parameters are from what Microsoft.Internal.FrameworkUdk.dll passes.
++ * There are no app container registry keys here, so no name can be found.
++ */
++HRESULT WINAPI GetAppContainerRegistryHandleFromName( const WCHAR *name, void *unknown, const WCHAR *subkey,
++                                                      REGSAM access, HKEY *key )
++{
++    FIXME( "name %s, unknown %p, subkey %s, access %#lx, key %p: no app container keys.\n",
++           debugstr_w( name ), unknown, debugstr_w( subkey ), access, key );
++
++    if (key) *key = NULL;
++    return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++}
+diff --git a/dlls/profapi/profapi.spec b/dlls/profapi/profapi.spec
+index 529aaac2ff8729d7a982e5923339c7240b39fbe1..007d793f790bcb1b86bbc4e329e495c9a481128d 100644
+--- a/dlls/profapi/profapi.spec
++++ b/dlls/profapi/profapi.spec
+@@ -11,7 +11,7 @@
+ 111 stub -noname @
+ 112 stub -noname @
+ 113 stub -noname @
+-114 stub -noname @
++114 stdcall -noname GetAppContainerRegistryHandleFromName(wstr ptr wstr long ptr)
+ 115 stub -noname @
+ 116 stub -noname @
+ 117 stub -noname @

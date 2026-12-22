@@ -1,0 +1,3094 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 06:00:37 +0530
+Subject: [PATCH] ntdll, uianimation, msctf, wintypes: Merge fixes from
+ wine-ultimate.
+
+
+diff --git a/dlls/msctf/msctf.c b/dlls/msctf/msctf.c
+index 4b465ea8eefaa9d93f66b4b26ddddea9c0f2f17c..765f883d9896437bd60c4ced1347b2e99cc034af 100644
+--- a/dlls/msctf/msctf.c
++++ b/dlls/msctf/msctf.c
+@@ -592,6 +592,20 @@ HRESULT WINAPI TF_CreateThreadMgr(ITfThreadMgr **pptim)
+     return ThreadMgr_Constructor(NULL,(IUnknown**)pptim);
+ }
+ 
++/*************************************************************************
++ *              TF_Notify (MSCTF.@)
++ *
++ * Undocumented. Microsoft.UI.Input.dll (WinUI 3) resolves it with GetProcAddress
++ * and calls it for every pointer press and release
++ * (PointerInputObserverWinRT::NotifyTextFrameworkOfPointerEvent_Callback), and
++ * fail-fasts when the export is missing.
++ */
++BOOL WINAPI TF_Notify(UINT code, WPARAM wparam, LPARAM lparam)
++{
++    FIXME("code %u, wparam %#Ix, lparam %#Ix stub!\n", code, wparam, lparam);
++    return TRUE;
++}
++
+ /***********************************************************************
+  *              TF_GetThreadMgr (MSCTF.@)
+  */
+diff --git a/dlls/msctf/msctf.spec b/dlls/msctf/msctf.spec
+index 34457bf070ff56fe4db587ca853a41297aaa43f5..6a62a1bfbdbd1990fa869eb9a897afa1b8bb30a5 100644
+--- a/dlls/msctf/msctf.spec
++++ b/dlls/msctf/msctf.spec
+@@ -23,6 +23,7 @@
+ @ stub TF_GetMlngIconIndex
+ @ stub TF_GetThreadFlags
+ @ stdcall TF_GetThreadMgr(ptr)
++@ stdcall TF_Notify(long long long)
+ @ stub TF_InatExtractIcon
+ @ stdcall TF_InitMlngInfo()
+ @ stub TF_InitSystem
+diff --git a/dlls/ntdll/resource.c b/dlls/ntdll/resource.c
+index ed6fdf1532218a4f4f274bd439a1db03f49ddb1f..367ceae6e200c6072d60fb796f2d2fc50f512f04 100644
+--- a/dlls/ntdll/resource.c
++++ b/dlls/ntdll/resource.c
+@@ -38,6 +38,7 @@
+ #include "wine/asm.h"
+ #include "wine/exception.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(resource);
+ 
+@@ -198,6 +199,228 @@ done:
+ }
+ 
+ 
++
++/**********************************************************************
++ *  MUI (multilingual user interface) alternate resource modules.
++ *
++ * A language-neutral module carries a "MUI" resource describing which
++ * resource types live in a per-language satellite file
++ * <dir>\<language>\<name>.mui. Lookups that fail in the module itself are
++ * retried in the satellite for the user's UI language, then for the
++ * module's ultimate fallback language.
++ */
++
++struct mui_resource
++{
++    ULONG signature;   /* 0xfecdfecd */
++    ULONG size;
++    ULONG version;
++    ULONG reserved;
++    ULONG file_type;
++    ULONG system_attributes;
++    ULONG fallback_location;
++    ULONG service_checksum[4];
++    ULONG checksum[4];
++    ULONG reserved2[6];
++    ULONG main_name_types_offset;
++    ULONG main_name_types_length;
++    ULONG main_id_types_offset;
++    ULONG main_id_types_length;
++    ULONG mui_name_types_offset;
++    ULONG mui_name_types_length;
++    ULONG mui_id_types_offset;
++    ULONG mui_id_types_length;
++    ULONG language_offset;
++    ULONG language_length;
++    ULONG fallback_language_offset;
++    ULONG fallback_language_length;
++};
++
++#define MUI_SIGNATURE 0xfecdfecd
++
++struct mui_alternate
++{
++    struct list entry;
++    HMODULE module;
++    HMODULE alternate;   /* NULL if the module has no usable satellite */
++    SIZE_T alternate_size;
++};
++
++static struct list mui_alternates = LIST_INIT( mui_alternates );
++
++static RTL_CRITICAL_SECTION mui_section;
++static RTL_CRITICAL_SECTION_DEBUG mui_critsect_debug =
++{
++    0, 0, &mui_section,
++    { &mui_critsect_debug.ProcessLocksList, &mui_critsect_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": mui_section") }
++};
++static RTL_CRITICAL_SECTION mui_section = { &mui_critsect_debug, -1, 0, 0, 0, 0 };
++
++static BOOL is_not_found_status( NTSTATUS status )
++{
++    return status == STATUS_RESOURCE_DATA_NOT_FOUND || status == STATUS_RESOURCE_TYPE_NOT_FOUND
++            || status == STATUS_RESOURCE_NAME_NOT_FOUND || status == STATUS_RESOURCE_LANG_NOT_FOUND;
++}
++
++/* Fetch the module's MUI resource, if it has one. */
++static const struct mui_resource *get_mui_resource( HMODULE hmod )
++{
++    static const WCHAR muiW[] = {'M','U','I',0};
++    const IMAGE_RESOURCE_DIRECTORY *root, *dir;
++    const IMAGE_RESOURCE_DATA_ENTRY *entry;
++    const struct mui_resource *mui;
++    ULONG size;
++
++    if (!(root = RtlImageDirectoryEntryToData( hmod, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &size ))) return NULL;
++    if (size < sizeof(*root)) return NULL;
++    if (!(dir = find_entry_by_name( root, muiW, root, TRUE ))) return NULL;
++    if (!(dir = find_first_entry( dir, root, TRUE ))) return NULL;
++    if (!(entry = (const IMAGE_RESOURCE_DATA_ENTRY *)find_first_entry( dir, root, FALSE ))) return NULL;
++    if (entry->Size < sizeof(*mui)) return NULL;
++    mui = (const struct mui_resource *)((const char *)hmod + entry->OffsetToData);
++    if (mui->signature != MUI_SIGNATURE || mui->size < sizeof(*mui) || mui->size > entry->Size) return NULL;
++    return mui;
++}
++
++/* Try <dir>\<lang>\<name>.mui for one language. */
++static HMODULE load_mui_file( const UNICODE_STRING *module_path, const WCHAR *lang )
++{
++    static const WCHAR muiW[] = {'.','m','u','i',0};
++    const WCHAR *name, *p;
++    UNICODE_STRING str;
++    DWORD flags = DONT_RESOLVE_DLL_REFERENCES;
++    HMODULE module = NULL;
++    SIZE_T dir_len, lang_len, name_len;
++    WCHAR *path;
++
++    if (!lang || !lang[0]) return NULL;
++    name = module_path->Buffer;
++    for (p = module_path->Buffer; p < module_path->Buffer + module_path->Length / sizeof(WCHAR); p++)
++        if (*p == '\\' || *p == '/') name = p + 1;
++    dir_len = name - module_path->Buffer;
++    name_len = module_path->Buffer + module_path->Length / sizeof(WCHAR) - name;
++    lang_len = wcslen( lang );
++
++    if (!(path = RtlAllocateHeap( GetProcessHeap(), 0,
++            (dir_len + lang_len + 1 + name_len + ARRAY_SIZE(muiW)) * sizeof(WCHAR) )))
++        return NULL;
++    memcpy( path, module_path->Buffer, dir_len * sizeof(WCHAR) );
++    memcpy( path + dir_len, lang, lang_len * sizeof(WCHAR) );
++    path[dir_len + lang_len] = '\\';
++    memcpy( path + dir_len + lang_len + 1, name, name_len * sizeof(WCHAR) );
++    memcpy( path + dir_len + lang_len + 1 + name_len, muiW, sizeof(muiW) );
++    RtlInitUnicodeString( &str, path );
++
++    if (LdrLoadDll( NULL, &flags, &str, &module )) module = NULL;
++    TRACE( "%s -> %p\n", debugstr_w(path), module );
++    RtlFreeHeap( GetProcessHeap(), 0, path );
++    return module;
++}
++
++static HMODULE load_alternate_module( HMODULE hmod )
++{
++    static const WCHAR en_usW[] = {'e','n','-','U','S',0};
++    const struct mui_resource *mui;
++    LDR_DATA_TABLE_ENTRY *mod;
++    WCHAR user_lang[LOCALE_NAME_MAX_LENGTH];
++    WCHAR fallback[LOCALE_NAME_MAX_LENGTH];
++    UNICODE_STRING str;
++    HMODULE alternate;
++    LANGID lang_id;
++    ULONG len;
++
++    if (!(mui = get_mui_resource( hmod ))) return NULL;
++    if (!mui->mui_id_types_length && !mui->mui_name_types_length) return NULL;
++    if (LdrFindEntryForAddress( hmod, &mod )) return NULL;
++
++    fallback[0] = 0;
++    len = mui->fallback_language_length / sizeof(WCHAR);
++    if (mui->fallback_language_offset && len && len < ARRAY_SIZE(fallback)
++            && mui->fallback_language_offset + mui->fallback_language_length <= mui->size)
++    {
++        memcpy( fallback, (const char *)mui + mui->fallback_language_offset, len * sizeof(WCHAR) );
++        fallback[len] = 0;
++    }
++
++    user_lang[0] = 0;
++    str.Buffer = user_lang;
++    str.Length = 0;
++    str.MaximumLength = sizeof(user_lang);
++    if (!NtQueryDefaultUILanguage( &lang_id ) && !RtlLcidToLocaleName( lang_id, &str, 0, FALSE ))
++        user_lang[str.Length / sizeof(WCHAR)] = 0;
++    else
++        user_lang[0] = 0;
++
++    TRACE( "module %p %s: user language %s, fallback %s\n", hmod, debugstr_us(&mod->FullDllName),
++           debugstr_w(user_lang), debugstr_w(fallback) );
++
++    if ((alternate = load_mui_file( &mod->FullDllName, user_lang ))) return alternate;
++    if (wcsicmp( fallback, user_lang ) && (alternate = load_mui_file( &mod->FullDllName, fallback ))) return alternate;
++    if (wcsicmp( en_usW, user_lang ) && wcsicmp( en_usW, fallback )
++            && (alternate = load_mui_file( &mod->FullDllName, en_usW ))) return alternate;
++    return NULL;
++}
++
++/* Get the satellite module for hmod, loading it on first use. */
++static HMODULE get_alternate_module( HMODULE hmod )
++{
++    struct mui_alternate *alt;
++    HMODULE ret = NULL;
++
++    if (is_data_file_module( hmod )) return NULL;
++
++    RtlEnterCriticalSection( &mui_section );
++    LIST_FOR_EACH_ENTRY( alt, &mui_alternates, struct mui_alternate, entry )
++    {
++        if (alt->module == hmod)
++        {
++            ret = alt->alternate;
++            goto done;
++        }
++    }
++    if (!(alt = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*alt) ))) goto done;
++    alt->module = hmod;
++    alt->alternate = NULL;
++    alt->alternate_size = 0;
++    list_add_head( &mui_alternates, &alt->entry );
++    RtlLeaveCriticalSection( &mui_section );
++
++    /* Loading can take the loader lock; do it outside our own lock. */
++    ret = load_alternate_module( hmod );
++
++    RtlEnterCriticalSection( &mui_section );
++    if (ret)
++    {
++        alt->alternate = ret;
++        alt->alternate_size = RtlImageNtHeader( ret )->OptionalHeader.SizeOfImage;
++    }
++done:
++    RtlLeaveCriticalSection( &mui_section );
++    return ret;
++}
++
++/* The module whose image contains a resource entry: hmod, or its loaded satellite. */
++static HMODULE get_entry_module( HMODULE hmod, const void *entry )
++{
++    struct mui_alternate *alt;
++    HMODULE ret = hmod;
++
++    RtlEnterCriticalSection( &mui_section );
++    LIST_FOR_EACH_ENTRY( alt, &mui_alternates, struct mui_alternate, entry )
++    {
++        if (alt->module == hmod && alt->alternate
++                && (const char *)entry >= (const char *)alt->alternate
++                && (const char *)entry < (const char *)alt->alternate + alt->alternate_size)
++        {
++            ret = alt->alternate;
++            break;
++        }
++    }
++    RtlLeaveCriticalSection( &mui_section );
++    return ret;
++}
++
+ /**********************************************************************
+  *	LdrFindResourceDirectory_U  (NTDLL.@)
+  */
+@@ -215,6 +438,11 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrFindResourceDirectory_U( HMODULE hmod, cons
+                      level > 2 ? info->Language : 0, level );
+ 
+         status = find_entry( hmod, info, level, &res, TRUE );
++        if (is_not_found_status( status ))
++        {
++            HMODULE alternate = get_alternate_module( hmod );
++            if (alternate) status = find_entry( alternate, info, level, &res, TRUE );
++        }
+         if (status == STATUS_SUCCESS) *dir = res;
+     }
+     __EXCEPT_PAGE_FAULT
+@@ -243,6 +471,11 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrFindResource_U( HMODULE hmod, const LDR_RES
+                      level > 2 ? info->Language : 0, level );
+ 
+         status = find_entry( hmod, info, level, &res, FALSE );
++        if (is_not_found_status( status ))
++        {
++            HMODULE alternate = get_alternate_module( hmod );
++            if (alternate) status = find_entry( alternate, info, level, &res, FALSE );
++        }
+         if (status == STATUS_SUCCESS) *entry = res;
+     }
+     __EXCEPT_PAGE_FAULT
+@@ -280,7 +513,14 @@ static inline NTSTATUS access_resource( HMODULE hmod, const IMAGE_RESOURCE_DATA_
+                 if (is_data_file)
+                     *ptr = RtlImageRvaToVa( RtlImageNtHeader(hmod), hmod, entry->OffsetToData, NULL );
+                 else
++                {
++                    const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( hmod );
++                    /* an entry found in a MUI satellite is relative to the satellite */
++                    if (nt && ((const char *)entry < (const char *)hmod
++                            || (const char *)entry >= (const char *)hmod + nt->OptionalHeader.SizeOfImage))
++                        hmod = get_entry_module( hmod, entry );
+                     *ptr = (char *)hmod + entry->OffsetToData;
++                }
+             }
+             if (size) *size = entry->Size;
+             status = STATUS_SUCCESS;
+diff --git a/dlls/uianimation/Makefile.in b/dlls/uianimation/Makefile.in
+index 326f8bd83c35216c94550a4c37ad8d27d8c6ada4..b29e181f1ba6fd6f2cd888ace2c4eb91b84981d0 100644
+--- a/dlls/uianimation/Makefile.in
++++ b/dlls/uianimation/Makefile.in
+@@ -3,5 +3,6 @@ IMPORTS   = uuid
+ 
+ SOURCES = \
+ 	main.c \
++	wam2.c \
+ 	uianimation_reg.idl \
+ 	uianimation_typelib.idl
+diff --git a/dlls/uianimation/main.c b/dlls/uianimation/main.c
+index 22bb58ddbe2172c82d32a9ca96074f22e4ce2663..a3a15617bf863b0be55d326ccdb38ec6d5c2a13a 100644
+--- a/dlls/uianimation/main.c
++++ b/dlls/uianimation/main.c
+@@ -1153,7 +1153,14 @@ static HRESULT library_create( IUnknown *outer, REFIID iid, void **obj )
+     return hr;
+ }
+ 
++HRESULT manager2_create( IUnknown *outer, REFIID iid, void **obj );
++HRESULT library2_create( IUnknown *outer, REFIID iid, void **obj );
++HRESULT factory2_create( IUnknown *outer, REFIID iid, void **obj );
++
+ static struct class_factory manager_cf = { { &class_factory_vtbl }, manager_create };
++static struct class_factory manager2_cf = { { &class_factory_vtbl }, manager2_create };
++static struct class_factory library2_cf = { { &class_factory_vtbl }, library2_create };
++static struct class_factory factory2_cf = { { &class_factory_vtbl }, factory2_create };
+ static struct class_factory timer_cf   = { { &class_factory_vtbl }, timer_create };
+ static struct class_factory transition_cf = { { &class_factory_vtbl }, transition_create };
+ static struct class_factory library_cf = { { &class_factory_vtbl }, library_create };
+@@ -1175,6 +1182,12 @@ HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID iid, void **obj )
+         cf = &transition_cf.IClassFactory_iface;
+     else if (IsEqualCLSID( clsid, &CLSID_UIAnimationTransitionLibrary ))
+         cf = &library_cf.IClassFactory_iface;
++    else if (IsEqualCLSID( clsid, &CLSID_UIAnimationManager2 ))
++        cf = &manager2_cf.IClassFactory_iface;
++    else if (IsEqualCLSID( clsid, &CLSID_UIAnimationTransitionLibrary2 ))
++        cf = &library2_cf.IClassFactory_iface;
++    else if (IsEqualCLSID( clsid, &CLSID_UIAnimationTransitionFactory2 ))
++        cf = &factory2_cf.IClassFactory_iface;
+ 
+     if (!cf)
+         return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/uianimation/uianimation_reg.idl b/dlls/uianimation/uianimation_reg.idl
+index 7b311b50df1f65c819f827925e89d601952d7805..f10320d8f84e4875ce11c85cd813ddc1cba97478 100644
+--- a/dlls/uianimation/uianimation_reg.idl
++++ b/dlls/uianimation/uianimation_reg.idl
+@@ -55,3 +55,30 @@ coclass UIAnimationTransitionLibrary
+ {
+     [default] interface IUIAnimationTransitionLibrary;
+ }
++
++[
++    uuid(d25d8842-8884-4a4a-b321-091314379bdd),
++    threading(both)
++]
++coclass UIAnimationManager2
++{
++    [default] interface IUIAnimationManager2;
++}
++
++[
++    uuid(812f944a-c5c8-4cd9-b0a6-b3da802f228d),
++    threading(both)
++]
++coclass UIAnimationTransitionLibrary2
++{
++    [default] interface IUIAnimationTransitionLibrary2;
++}
++
++[
++    uuid(84302f97-7f7b-4040-b190-72ac9d18e420),
++    threading(both)
++]
++coclass UIAnimationTransitionFactory2
++{
++    [default] interface IUIAnimationTransitionFactory2;
++}
+diff --git a/dlls/uianimation/wam2.c b/dlls/uianimation/wam2.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a42096cf1cf03fd4e8bf4282c20978e0b38b6ae
+--- /dev/null
++++ b/dlls/uianimation/wam2.c
+@@ -0,0 +1,2173 @@
++/*
++ * Windows Animation Manager 2 (IUIAnimationManager2 and friends)
++ *
++ * A real, minimal animation engine: variables (up to WAM_MAX_DIM dimensions), storyboards
++ * made of transitions placed sequentially per variable or at keyframes, and the transition
++ * library's curve shapes. The host drives it by calling IUIAnimationManager2::Update() with
++ * its clock; value changes are reported through the change handlers. This is what the
++ * WinAppSDK's DirectManipulation uses to animate scrolling.
++ *
++ * Copyright 2026 The Wine Project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "uianimation.h"
++
++#include "wine/debug.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uianimation);
++
++#define WAM_MAX_DIM 4
++#define WAM_MAX_KEYFRAMES 64
++
++enum transition_kind
++{
++    T_INSTANT, T_CONSTANT, T_DISCRETE, T_LINEAR, T_LINEAR_SPEED, T_SIN_VELOCITY, T_SIN_RANGE,
++    T_ACCEL_DECEL, T_REVERSAL, T_CUBIC, T_SMOOTH_STOP, T_PARABOLIC, T_BEZIER, T_INTERPOLATOR,
++};
++
++struct transition2
++{
++    IUIAnimationTransition2 IUIAnimationTransition2_iface;
++    LONG ref;
++    enum transition_kind kind;
++    UINT dim;
++    double duration;                 /* as created; may be resolved at schedule time */
++    BOOL duration_known;
++    double final[WAM_MAX_DIM], final_velocity[WAM_MAX_DIM];
++    double initial[WAM_MAX_DIM], initial_velocity[WAM_MAX_DIM];
++    BOOL has_initial, has_initial_velocity;
++    double delay, hold, speed, period, minimum, maximum, accel_ratio, decel_ratio, acceleration;
++    double x1, y1, x2, y2;
++    UI_ANIMATION_SLOPE slope;
++    IUIAnimationInterpolator2 *interpolator;
++    /* resolved for the storyboard it is scheduled in */
++    double start_value[WAM_MAX_DIM], start_velocity[WAM_MAX_DIM], end_value[WAM_MAX_DIM];
++    double resolved_duration;
++    BOOL scheduled;                  /* a transition belongs to at most one storyboard */
++};
++
++struct variable2
++{
++    IUIAnimationVariable2 IUIAnimationVariable2_iface;
++    LONG ref;
++    struct manager2 *manager;
++    struct list entry;               /* manager->variables */
++    UINT dim;
++    double value[WAM_MAX_DIM], previous[WAM_MAX_DIM], final[WAM_MAX_DIM];
++    double lower[WAM_MAX_DIM], upper[WAM_MAX_DIM];
++    BOOL has_lower, has_upper;
++    UI_ANIMATION_ROUNDING_MODE rounding;
++    IUnknown *tag_object;
++    UINT tag_id;
++    IUIAnimationVariableChangeHandler2 *handler;
++    IUIAnimationVariableIntegerChangeHandler2 *integer_handler;
++    IUIAnimationVariableCurveChangeHandler2 *curve_handler;
++    struct storyboard2 *current;     /* not referenced: cleared when the storyboard ends */
++};
++
++struct sb_transition
++{
++    struct list entry;
++    struct transition2 *transition;
++    struct variable2 *variable;
++    int start_keyframe;              /* -1: after the previous transition of the variable */
++    int end_keyframe;                /* -1: none */
++    double start, end;               /* offsets from the storyboard start, resolved at Schedule() */
++    BOOL done;
++};
++
++enum keyframe_kind { KF_OFFSET, KF_AFTER_TRANSITION };
++
++struct keyframe
++{
++    enum keyframe_kind kind;
++    int base;                        /* keyframe index (KF_OFFSET, -1 = storyboard start) or transition index */
++    double offset;
++    double resolved;
++    BOOL is_resolved;
++};
++
++struct storyboard2
++{
++    IUIAnimationStoryboard2 IUIAnimationStoryboard2_iface;
++    LONG ref;
++    struct manager2 *manager;
++    struct list entry;               /* manager->storyboards while scheduled/playing */
++    BOOL in_list;
++    struct list transitions;         /* struct sb_transition */
++    unsigned int transition_count;
++    struct keyframe keyframes[WAM_MAX_KEYFRAMES];
++    unsigned int keyframe_count;
++    UI_ANIMATION_STORYBOARD_STATUS status;
++    double start_time, end_offset, elapsed;
++    double longest_delay, skip_duration;
++    IUnknown *tag_object;
++    UINT tag_id;
++    IUIAnimationStoryboardEventHandler2 *handler;
++};
++
++struct manager2
++{
++    IUIAnimationManager2 IUIAnimationManager2_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    struct list storyboards;
++    struct list variables;
++    UI_ANIMATION_MANAGER_STATUS status;
++    UI_ANIMATION_MODE mode;
++    IUIAnimationManagerEventHandler2 *handler;
++    double last_time;
++    BOOL has_time, paused, shutdown;
++};
++
++struct library2
++{
++    IUIAnimationTransitionLibrary2 IUIAnimationTransitionLibrary2_iface;
++    LONG ref;
++};
++
++struct factory2
++{
++    IUIAnimationTransitionFactory2 IUIAnimationTransitionFactory2_iface;
++    LONG ref;
++};
++
++static inline struct transition2 *impl_from_IUIAnimationTransition2( IUIAnimationTransition2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct transition2, IUIAnimationTransition2_iface );
++}
++
++static inline struct variable2 *impl_from_IUIAnimationVariable2( IUIAnimationVariable2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct variable2, IUIAnimationVariable2_iface );
++}
++
++static inline struct storyboard2 *impl_from_IUIAnimationStoryboard2( IUIAnimationStoryboard2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct storyboard2, IUIAnimationStoryboard2_iface );
++}
++
++static inline struct manager2 *impl_from_IUIAnimationManager2( IUIAnimationManager2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager2, IUIAnimationManager2_iface );
++}
++
++static const IUIAnimationTransition2Vtbl transition2_vtbl;
++static const IUIAnimationVariable2Vtbl variable2_vtbl;
++static const IUIAnimationStoryboard2Vtbl storyboard2_vtbl;
++
++static struct transition2 *unsafe_transition( IUIAnimationTransition2 *iface )
++{
++    if (!iface || iface->lpVtbl != &transition2_vtbl) return NULL;
++    return impl_from_IUIAnimationTransition2( iface );
++}
++
++static struct variable2 *unsafe_variable( IUIAnimationVariable2 *iface )
++{
++    if (!iface || iface->lpVtbl != &variable2_vtbl) return NULL;
++    return impl_from_IUIAnimationVariable2( iface );
++}
++
++/* ---------------------------------------------------------------- transitions */
++
++static double cubic_bezier_progress( double x1, double y1, double x2, double y2, double x )
++{
++    /* solve B_x(s) = x for s, then return B_y(s); CSS-style easing with P0 = (0,0), P3 = (1,1) */
++    double lo = 0.0, hi = 1.0, s = x;
++    unsigned int i;
++
++    if (x <= 0.0) return 0.0;
++    if (x >= 1.0) return 1.0;
++    for (i = 0; i < 8; i++)
++    {
++        double t = 1.0 - s;
++        double bx = 3 * t * t * s * x1 + 3 * t * s * s * x2 + s * s * s;
++        double dx = 3 * t * t * x1 + 6 * t * s * (x2 - x1) + 3 * s * s * (1.0 - x2);
++        if (fabs(bx - x) < 1e-7) break;
++        if (dx < 1e-6) break;
++        s -= (bx - x) / dx;
++        if (s < 0.0 || s > 1.0) break;
++    }
++    if (s < 0.0 || s > 1.0 || fabs(3 * (1 - s) * (1 - s) * s * x1 + 3 * (1 - s) * s * s * x2 + s * s * s - x) > 1e-5)
++    {
++        for (i = 0; i < 40; i++)
++        {
++            double t;
++            s = (lo + hi) / 2; t = 1.0 - s;
++            if (3 * t * t * s * x1 + 3 * t * s * s * x2 + s * s * s < x) lo = s; else hi = s;
++        }
++    }
++    {
++        double t = 1.0 - s;
++        return 3 * t * t * s * y1 + 3 * t * s * s * y2 + s * s * s;
++    }
++}
++
++static double hermite( double p0, double m0, double p1, double m1, double u )
++{
++    double u2 = u * u, u3 = u2 * u;
++    return (2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * m1;
++}
++
++static double transition_sign( double x )
++{
++    return x < 0.0 ? -1.0 : 1.0;
++}
++
++/* Fix the transition's start state and duration for the value it will start from. */
++static void transition_resolve( struct transition2 *t, const double *v0, const double *vel0 )
++{
++    unsigned int i;
++
++    for (i = 0; i < t->dim; i++)
++    {
++        t->start_value[i] = t->has_initial ? t->initial[i] : v0[i];
++        t->start_velocity[i] = t->has_initial_velocity ? t->initial_velocity[i] : (vel0 ? vel0[i] : 0.0);
++    }
++    t->resolved_duration = t->duration;
++
++    switch (t->kind)
++    {
++    case T_LINEAR_SPEED:
++    {
++        double longest = 0.0;
++        for (i = 0; i < t->dim; i++)
++        {
++            double d = t->speed > 0.0 ? fabs(t->final[i] - t->start_value[i]) / t->speed : 0.0;
++            if (d > longest) longest = d;
++        }
++        t->resolved_duration = longest;
++        break;
++    }
++    case T_SMOOTH_STOP:
++    {
++        double d = t->duration;   /* maximum duration */
++        for (i = 0; i < t->dim; i++)
++        {
++            double v = t->start_velocity[i], dist = t->final[i] - t->start_value[i];
++            if (v != 0.0 && dist * v > 0.0)
++            {
++                double dd = 2.0 * fabs(dist) / fabs(v);
++                if (dd < d) d = dd;
++            }
++        }
++        t->resolved_duration = d;
++        break;
++    }
++    case T_PARABOLIC:
++    {
++        double longest = 0.0;
++        for (i = 0; i < t->dim; i++)
++        {
++            double v0i = t->start_velocity[i], fv = t->final_velocity[i], dist = t->final[i] - t->start_value[i], d;
++            if (t->acceleration <= 0.0) { d = 0.0; }
++            else if (fabs(fv - v0i) > 1e-9) d = fabs(fv - v0i) / t->acceleration;
++            else d = sqrt(2.0 * fabs(dist) / t->acceleration);
++            if (d > longest) longest = d;
++        }
++        t->resolved_duration = longest;
++        break;
++    }
++    case T_INTERPOLATOR:
++        if (t->interpolator)
++        {
++            double d = 0.0;
++            IUIAnimationInterpolator2_SetInitialValueAndVelocity( t->interpolator, t->start_value, t->start_velocity, t->dim );
++            if (SUCCEEDED(IUIAnimationInterpolator2_GetDuration( t->interpolator, &d ))) t->resolved_duration = d;
++        }
++        break;
++    default:
++        break;
++    }
++    if (t->resolved_duration < 0.0) t->resolved_duration = 0.0;
++}
++
++/* Value of the transition at offset tt (0 <= tt <= resolved duration). */
++static void transition_value( struct transition2 *t, double tt, double *out )
++{
++    double D = t->resolved_duration, u = D > 0.0 ? tt / D : 1.0;
++    unsigned int i;
++
++    if (u < 0.0) u = 0.0;
++    if (u > 1.0) u = 1.0;
++
++    switch (t->kind)
++    {
++    case T_INSTANT:
++        for (i = 0; i < t->dim; i++) out[i] = t->final[i];
++        break;
++    case T_CONSTANT:
++        for (i = 0; i < t->dim; i++) out[i] = t->start_value[i];
++        break;
++    case T_DISCRETE:
++        for (i = 0; i < t->dim; i++) out[i] = tt < t->delay ? t->start_value[i] : t->final[i];
++        break;
++    case T_LINEAR:
++    case T_LINEAR_SPEED:
++        for (i = 0; i < t->dim; i++) out[i] = t->start_value[i] + (t->final[i] - t->start_value[i]) * u;
++        break;
++    case T_SIN_VELOCITY:
++        for (i = 0; i < t->dim; i++)
++        {
++            double amp = t->period > 0.0 ? t->start_velocity[i] * t->period / (2 * M_PI) : 0.0;
++            out[i] = t->start_value[i] + amp * sin(t->period > 0.0 ? 2 * M_PI * tt / t->period : 0.0);
++        }
++        break;
++    case T_SIN_RANGE:
++    {
++        double mid = (t->minimum + t->maximum) / 2, amp = (t->maximum - t->minimum) / 2;
++        for (i = 0; i < t->dim; i++)
++        {
++            double phase = 0.0, r;
++            if (amp > 0.0)
++            {
++                r = (t->start_value[i] - mid) / amp;
++                if (r < -1.0) r = -1.0;
++                if (r > 1.0) r = 1.0;
++                phase = asin(r);
++                if (t->slope == UI_ANIMATION_SLOPE_DECREASING) phase = M_PI - phase;
++            }
++            out[i] = mid + amp * sin((t->period > 0.0 ? 2 * M_PI * tt / t->period : 0.0) + phase);
++        }
++        break;
++    }
++    case T_ACCEL_DECEL:
++    {
++        double a = t->accel_ratio, d = t->decel_ratio, p;
++        if (a < 0.0) a = 0.0;
++        if (d < 0.0) d = 0.0;
++        if (a + d > 1.0) { double s = a + d; a /= s; d /= s; }
++        if (a + d <= 0.0) p = u;
++        else if (u < a) p = u * u / (a * (2.0 - a - d));
++        else if (u > 1.0 - d) p = 1.0 - (1.0 - u) * (1.0 - u) / (d * (2.0 - a - d));
++        else p = (2.0 * u - a) / (2.0 - a - d);
++        for (i = 0; i < t->dim; i++) out[i] = t->start_value[i] + (t->final[i] - t->start_value[i]) * p;
++        break;
++    }
++    case T_REVERSAL:
++        for (i = 0; i < t->dim; i++)
++            out[i] = t->start_value[i] + t->start_velocity[i] * tt * (1.0 - u);
++        break;
++    case T_CUBIC:
++        for (i = 0; i < t->dim; i++)
++            out[i] = hermite( t->start_value[i], t->start_velocity[i] * D, t->final[i], t->final_velocity[i] * D, u );
++        break;
++    case T_SMOOTH_STOP:
++        for (i = 0; i < t->dim; i++)
++            out[i] = hermite( t->start_value[i], t->start_velocity[i] * D, t->final[i], 0.0, u );
++        break;
++    case T_PARABOLIC:
++        for (i = 0; i < t->dim; i++)
++        {
++            double v0i = t->start_velocity[i], fv = t->final_velocity[i], dist = t->final[i] - t->start_value[i];
++            double a = fabs(fv - v0i) > 1e-9 ? t->acceleration * transition_sign(fv - v0i) : t->acceleration * transition_sign(dist);
++            out[i] = t->start_value[i] + v0i * tt + a * tt * tt / 2.0;
++        }
++        break;
++    case T_BEZIER:
++    {
++        double p = cubic_bezier_progress( t->x1, t->y1, t->x2, t->y2, u );
++        for (i = 0; i < t->dim; i++) out[i] = t->start_value[i] + (t->final[i] - t->start_value[i]) * p;
++        break;
++    }
++    case T_INTERPOLATOR:
++        if (t->interpolator && SUCCEEDED(IUIAnimationInterpolator2_InterpolateValue( t->interpolator, tt, out, t->dim )))
++            break;
++        for (i = 0; i < t->dim; i++) out[i] = t->start_value[i];
++        break;
++    }
++}
++
++static HRESULT WINAPI transition2_QueryInterface( IUIAnimationTransition2 *iface, REFIID iid, void **obj )
++{
++    TRACE( "%p, %s, %p.\n", iface, debugstr_guid( iid ), obj );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IUIAnimationTransition2 ))
++    {
++        IUIAnimationTransition2_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI transition2_AddRef( IUIAnimationTransition2 *iface )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    return InterlockedIncrement( &This->ref );
++}
++
++static ULONG WINAPI transition2_Release( IUIAnimationTransition2 *iface )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    ULONG ref = InterlockedDecrement( &This->ref );
++
++    if (!ref)
++    {
++        if (This->interpolator) IUIAnimationInterpolator2_Release( This->interpolator );
++        free( This );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI transition2_GetDimension( IUIAnimationTransition2 *iface, UINT *dimension )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    TRACE( "%p, %p.\n", iface, dimension );
++    if (!dimension) return E_POINTER;
++    *dimension = This->dim;
++    return S_OK;
++}
++
++static HRESULT WINAPI transition2_SetInitialValue( IUIAnimationTransition2 *iface, double value )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    TRACE( "%p, %f.\n", iface, value );
++    if (This->dim != 1) return E_INVALIDARG;
++    This->initial[0] = value;
++    This->has_initial = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI transition2_SetInitialVectorValue( IUIAnimationTransition2 *iface, double *value, UINT dimension )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    TRACE( "%p, %p, %u.\n", iface, value, dimension );
++    if (!value || dimension != This->dim) return E_INVALIDARG;
++    memcpy( This->initial, value, dimension * sizeof(*value) );
++    This->has_initial = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI transition2_SetInitialVelocity( IUIAnimationTransition2 *iface, double velocity )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    TRACE( "%p, %f.\n", iface, velocity );
++    if (This->dim != 1) return E_INVALIDARG;
++    This->initial_velocity[0] = velocity;
++    This->has_initial_velocity = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI transition2_SetInitialVectorVelocity( IUIAnimationTransition2 *iface, double *velocity, UINT dimension )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    TRACE( "%p, %p, %u.\n", iface, velocity, dimension );
++    if (!velocity || dimension != This->dim) return E_INVALIDARG;
++    memcpy( This->initial_velocity, velocity, dimension * sizeof(*velocity) );
++    This->has_initial_velocity = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI transition2_IsDurationKnown( IUIAnimationTransition2 *iface )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    TRACE( "%p.\n", iface );
++    return (This->duration_known || This->scheduled) ? S_OK : UI_E_VALUE_NOT_DETERMINED;
++}
++
++static HRESULT WINAPI transition2_GetDuration( IUIAnimationTransition2 *iface, double *duration )
++{
++    struct transition2 *This = impl_from_IUIAnimationTransition2( iface );
++    TRACE( "%p, %p.\n", iface, duration );
++    if (!duration) return E_POINTER;
++    if (!This->duration_known && !This->scheduled) return UI_E_VALUE_NOT_DETERMINED;
++    *duration = This->scheduled ? This->resolved_duration : This->duration;
++    return S_OK;
++}
++
++static const IUIAnimationTransition2Vtbl transition2_vtbl =
++{
++    transition2_QueryInterface,
++    transition2_AddRef,
++    transition2_Release,
++    transition2_GetDimension,
++    transition2_SetInitialValue,
++    transition2_SetInitialVectorValue,
++    transition2_SetInitialVelocity,
++    transition2_SetInitialVectorVelocity,
++    transition2_IsDurationKnown,
++    transition2_GetDuration,
++};
++
++static HRESULT transition_create( enum transition_kind kind, UINT dim, double duration, BOOL duration_known,
++        const double *final, struct transition2 **out )
++{
++    struct transition2 *t;
++
++    if (!out) return E_POINTER;
++    if (dim < 1 || dim > WAM_MAX_DIM) return E_INVALIDARG;
++    if (!(t = calloc( 1, sizeof(*t) ))) return E_OUTOFMEMORY;
++    t->IUIAnimationTransition2_iface.lpVtbl = &transition2_vtbl;
++    t->ref = 1;
++    t->kind = kind;
++    t->dim = dim;
++    t->duration = duration;
++    t->duration_known = duration_known;
++    if (final) memcpy( t->final, final, dim * sizeof(*final) );
++    *out = t;
++    return S_OK;
++}
++
++/* ---------------------------------------------------------------- variables */
++
++static void variable_set_value( struct variable2 *var, struct storyboard2 *sb, const double *value, BOOL *changed )
++{
++    double newval[WAM_MAX_DIM];
++    unsigned int i;
++    BOOL differs = FALSE;
++
++    for (i = 0; i < var->dim; i++)
++    {
++        double v = value[i];
++        if (var->has_lower && v < var->lower[i]) v = var->lower[i];
++        if (var->has_upper && v > var->upper[i]) v = var->upper[i];
++        newval[i] = v;
++        if (v != var->value[i]) differs = TRUE;
++    }
++    if (!differs) return;
++
++    memcpy( var->previous, var->value, sizeof(var->value) );
++    memcpy( var->value, newval, sizeof(var->value) );
++    *changed = TRUE;
++
++    if (var->handler)
++    {
++        IUIAnimationStoryboard2 *sbi = sb ? &sb->IUIAnimationStoryboard2_iface : NULL;
++        IUIAnimationVariableChangeHandler2_OnValueChanged( var->handler, sbi, &var->IUIAnimationVariable2_iface,
++                var->value, var->previous, var->dim );
++    }
++    if (var->integer_handler)
++    {
++        INT32 ni[WAM_MAX_DIM], pi[WAM_MAX_DIM];
++        BOOL idiff = FALSE;
++        for (i = 0; i < var->dim; i++)
++        {
++            ni[i] = (INT32)floor( var->value[i] + 0.5 );
++            pi[i] = (INT32)floor( var->previous[i] + 0.5 );
++            if (ni[i] != pi[i]) idiff = TRUE;
++        }
++        if (idiff)
++        {
++            IUIAnimationStoryboard2 *sbi = sb ? &sb->IUIAnimationStoryboard2_iface : NULL;
++            IUIAnimationVariableIntegerChangeHandler2_OnIntegerValueChanged( var->integer_handler, sbi,
++                    &var->IUIAnimationVariable2_iface, ni, pi, var->dim );
++        }
++    }
++}
++
++static INT32 variable_round( const struct variable2 *var, double v )
++{
++    switch (var->rounding)
++    {
++    case UI_ANIMATION_ROUNDING_FLOOR: return (INT32)floor( v );
++    case UI_ANIMATION_ROUNDING_CEILING: return (INT32)ceil( v );
++    default: return (INT32)floor( v + 0.5 );
++    }
++}
++
++static HRESULT WINAPI variable2_QueryInterface( IUIAnimationVariable2 *iface, REFIID iid, void **obj )
++{
++    TRACE( "%p, %s, %p.\n", iface, debugstr_guid( iid ), obj );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IUIAnimationVariable2 ))
++    {
++        IUIAnimationVariable2_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI variable2_AddRef( IUIAnimationVariable2 *iface )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    return InterlockedIncrement( &This->ref );
++}
++
++static ULONG WINAPI variable2_Release( IUIAnimationVariable2 *iface )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    ULONG ref = InterlockedDecrement( &This->ref );
++
++    if (!ref)
++    {
++        if (This->manager)
++        {
++            EnterCriticalSection( &This->manager->cs );
++            list_remove( &This->entry );
++            LeaveCriticalSection( &This->manager->cs );
++        }
++        if (This->tag_object) IUnknown_Release( This->tag_object );
++        if (This->handler) IUIAnimationVariableChangeHandler2_Release( This->handler );
++        if (This->integer_handler) IUIAnimationVariableIntegerChangeHandler2_Release( This->integer_handler );
++        if (This->curve_handler) IUIAnimationVariableCurveChangeHandler2_Release( This->curve_handler );
++        free( This );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI variable2_GetDimension( IUIAnimationVariable2 *iface, UINT *dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, dimension );
++    if (!dimension) return E_POINTER;
++    *dimension = This->dim;
++    return S_OK;
++}
++
++static HRESULT variable_get_vector( struct variable2 *This, const double *src, double *value, UINT dimension )
++{
++    if (!value) return E_POINTER;
++    if (dimension != This->dim) return E_INVALIDARG;
++    memcpy( value, src, dimension * sizeof(*value) );
++    return S_OK;
++}
++
++static HRESULT variable_get_int_vector( struct variable2 *This, const double *src, INT32 *value, UINT dimension )
++{
++    unsigned int i;
++    if (!value) return E_POINTER;
++    if (dimension != This->dim) return E_INVALIDARG;
++    for (i = 0; i < dimension; i++) value[i] = variable_round( This, src[i] );
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_GetValue( IUIAnimationVariable2 *iface, double *value )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, value );
++    return variable_get_vector( This, This->value, value, 1 );
++}
++
++static HRESULT WINAPI variable2_GetVectorValue( IUIAnimationVariable2 *iface, double *value, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, value, dimension );
++    return variable_get_vector( This, This->value, value, dimension );
++}
++
++static HRESULT WINAPI variable2_GetCurve( IUIAnimationVariable2 *iface, IDCompositionAnimation *animation )
++{
++    static unsigned int once;
++    if (!once++) FIXME( "%p, %p: curves for the compositor are not supported.\n", iface, animation );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI variable2_GetVectorCurve( IUIAnimationVariable2 *iface, IDCompositionAnimation **animation, UINT dimension )
++{
++    static unsigned int once;
++    if (!once++) FIXME( "%p, %p, %u: curves for the compositor are not supported.\n", iface, animation, dimension );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI variable2_GetFinalValue( IUIAnimationVariable2 *iface, double *value )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, value );
++    return variable_get_vector( This, This->current ? This->final : This->value, value, 1 );
++}
++
++static HRESULT WINAPI variable2_GetFinalVectorValue( IUIAnimationVariable2 *iface, double *value, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, value, dimension );
++    return variable_get_vector( This, This->current ? This->final : This->value, value, dimension );
++}
++
++static HRESULT WINAPI variable2_GetPreviousValue( IUIAnimationVariable2 *iface, double *value )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, value );
++    return variable_get_vector( This, This->previous, value, 1 );
++}
++
++static HRESULT WINAPI variable2_GetPreviousVectorValue( IUIAnimationVariable2 *iface, double *value, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, value, dimension );
++    return variable_get_vector( This, This->previous, value, dimension );
++}
++
++static HRESULT WINAPI variable2_GetIntegerValue( IUIAnimationVariable2 *iface, INT32 *value )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, value );
++    return variable_get_int_vector( This, This->value, value, 1 );
++}
++
++static HRESULT WINAPI variable2_GetIntegerVectorValue( IUIAnimationVariable2 *iface, INT32 *value, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, value, dimension );
++    return variable_get_int_vector( This, This->value, value, dimension );
++}
++
++static HRESULT WINAPI variable2_GetFinalIntegerValue( IUIAnimationVariable2 *iface, INT32 *value )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, value );
++    return variable_get_int_vector( This, This->current ? This->final : This->value, value, 1 );
++}
++
++static HRESULT WINAPI variable2_GetFinalIntegerVectorValue( IUIAnimationVariable2 *iface, INT32 *value, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, value, dimension );
++    return variable_get_int_vector( This, This->current ? This->final : This->value, value, dimension );
++}
++
++static HRESULT WINAPI variable2_GetPreviousIntegerValue( IUIAnimationVariable2 *iface, INT32 *value )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, value );
++    return variable_get_int_vector( This, This->previous, value, 1 );
++}
++
++static HRESULT WINAPI variable2_GetPreviousIntegerVectorValue( IUIAnimationVariable2 *iface, INT32 *value, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, value, dimension );
++    return variable_get_int_vector( This, This->previous, value, dimension );
++}
++
++static HRESULT WINAPI variable2_GetCurrentStoryboard( IUIAnimationVariable2 *iface, IUIAnimationStoryboard2 **storyboard )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, storyboard );
++    if (!storyboard) return E_POINTER;
++    *storyboard = This->current ? &This->current->IUIAnimationStoryboard2_iface : NULL;
++    if (*storyboard) IUIAnimationStoryboard2_AddRef( *storyboard );
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetLowerBound( IUIAnimationVariable2 *iface, double bound )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %f.\n", iface, bound );
++    if (This->dim != 1) return E_INVALIDARG;
++    This->lower[0] = bound;
++    This->has_lower = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetLowerBoundVector( IUIAnimationVariable2 *iface, double *bound, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, bound, dimension );
++    if (!bound || dimension != This->dim) return E_INVALIDARG;
++    memcpy( This->lower, bound, dimension * sizeof(*bound) );
++    This->has_lower = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetUpperBound( IUIAnimationVariable2 *iface, double bound )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %f.\n", iface, bound );
++    if (This->dim != 1) return E_INVALIDARG;
++    This->upper[0] = bound;
++    This->has_upper = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetUpperBoundVector( IUIAnimationVariable2 *iface, double *bound, UINT dimension )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, bound, dimension );
++    if (!bound || dimension != This->dim) return E_INVALIDARG;
++    memcpy( This->upper, bound, dimension * sizeof(*bound) );
++    This->has_upper = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetRoundingMode( IUIAnimationVariable2 *iface, UI_ANIMATION_ROUNDING_MODE mode )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %d.\n", iface, mode );
++    This->rounding = mode;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetTag( IUIAnimationVariable2 *iface, IUnknown *object, UINT id )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %u.\n", iface, object, id );
++    if (object) IUnknown_AddRef( object );
++    if (This->tag_object) IUnknown_Release( This->tag_object );
++    This->tag_object = object;
++    This->tag_id = id;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_GetTag( IUIAnimationVariable2 *iface, IUnknown **object, UINT *id )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %p.\n", iface, object, id );
++    if (object)
++    {
++        *object = This->tag_object;
++        if (*object) IUnknown_AddRef( *object );
++    }
++    if (id) *id = This->tag_id;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetVariableChangeHandler( IUIAnimationVariable2 *iface,
++        IUIAnimationVariableChangeHandler2 *handler, BOOL register_for_next_event )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %d.\n", iface, handler, register_for_next_event );
++    if (handler) IUIAnimationVariableChangeHandler2_AddRef( handler );
++    if (This->handler) IUIAnimationVariableChangeHandler2_Release( This->handler );
++    This->handler = handler;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetVariableIntegerChangeHandler( IUIAnimationVariable2 *iface,
++        IUIAnimationVariableIntegerChangeHandler2 *handler, BOOL register_for_next_event )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p, %d.\n", iface, handler, register_for_next_event );
++    if (handler) IUIAnimationVariableIntegerChangeHandler2_AddRef( handler );
++    if (This->integer_handler) IUIAnimationVariableIntegerChangeHandler2_Release( This->integer_handler );
++    This->integer_handler = handler;
++    return S_OK;
++}
++
++static HRESULT WINAPI variable2_SetVariableCurveChangeHandler( IUIAnimationVariable2 *iface,
++        IUIAnimationVariableCurveChangeHandler2 *handler )
++{
++    struct variable2 *This = impl_from_IUIAnimationVariable2( iface );
++    TRACE( "%p, %p.\n", iface, handler );
++    if (handler) IUIAnimationVariableCurveChangeHandler2_AddRef( handler );
++    if (This->curve_handler) IUIAnimationVariableCurveChangeHandler2_Release( This->curve_handler );
++    This->curve_handler = handler;
++    return S_OK;
++}
++
++static const IUIAnimationVariable2Vtbl variable2_vtbl =
++{
++    variable2_QueryInterface,
++    variable2_AddRef,
++    variable2_Release,
++    variable2_GetDimension,
++    variable2_GetValue,
++    variable2_GetVectorValue,
++    variable2_GetCurve,
++    variable2_GetVectorCurve,
++    variable2_GetFinalValue,
++    variable2_GetFinalVectorValue,
++    variable2_GetPreviousValue,
++    variable2_GetPreviousVectorValue,
++    variable2_GetIntegerValue,
++    variable2_GetIntegerVectorValue,
++    variable2_GetFinalIntegerValue,
++    variable2_GetFinalIntegerVectorValue,
++    variable2_GetPreviousIntegerValue,
++    variable2_GetPreviousIntegerVectorValue,
++    variable2_GetCurrentStoryboard,
++    variable2_SetLowerBound,
++    variable2_SetLowerBoundVector,
++    variable2_SetUpperBound,
++    variable2_SetUpperBoundVector,
++    variable2_SetRoundingMode,
++    variable2_SetTag,
++    variable2_GetTag,
++    variable2_SetVariableChangeHandler,
++    variable2_SetVariableIntegerChangeHandler,
++    variable2_SetVariableCurveChangeHandler,
++};
++
++/* ---------------------------------------------------------------- storyboards */
++
++static void storyboard_set_status( struct storyboard2 *sb, UI_ANIMATION_STORYBOARD_STATUS status )
++{
++    UI_ANIMATION_STORYBOARD_STATUS previous = sb->status;
++
++    if (previous == status) return;
++    sb->status = status;
++    TRACE( "storyboard %p: %d -> %d.\n", sb, previous, status );
++    if (sb->handler)
++        IUIAnimationStoryboardEventHandler2_OnStoryboardStatusChanged( sb->handler, &sb->IUIAnimationStoryboard2_iface,
++                status, previous );
++}
++
++static void manager_update_status( struct manager2 *mgr )
++{
++    UI_ANIMATION_MANAGER_STATUS status = list_empty( &mgr->storyboards ) ? UI_ANIMATION_MANAGER_IDLE : UI_ANIMATION_MANAGER_BUSY;
++    UI_ANIMATION_MANAGER_STATUS previous = mgr->status;
++
++    if (status == previous) return;
++    mgr->status = status;
++    TRACE( "manager %p: %d -> %d.\n", mgr, previous, status );
++    if (mgr->handler) IUIAnimationManagerEventHandler2_OnManagerStatusChanged( mgr->handler, status, previous );
++}
++
++/* Take the storyboard out of the manager's active list (it keeps a reference while listed). */
++static void storyboard_unlist( struct storyboard2 *sb )
++{
++    struct sb_transition *st;
++
++    if (!sb->in_list) return;
++    list_remove( &sb->entry );
++    sb->in_list = FALSE;
++    LIST_FOR_EACH_ENTRY( st, &sb->transitions, struct sb_transition, entry )
++    {
++        if (st->variable->current == sb) st->variable->current = NULL;
++        st->transition->scheduled = FALSE;
++    }
++    IUIAnimationStoryboard2_Release( &sb->IUIAnimationStoryboard2_iface );
++}
++
++static double storyboard_keyframe_offset( struct storyboard2 *sb, int index );
++
++static double storyboard_transition_end( struct storyboard2 *sb, int index )
++{
++    struct sb_transition *st;
++    int i = 0;
++    LIST_FOR_EACH_ENTRY( st, &sb->transitions, struct sb_transition, entry )
++        if (i++ == index) return st->end;
++    return 0.0;
++}
++
++static double storyboard_keyframe_offset( struct storyboard2 *sb, int index )
++{
++    struct keyframe *kf;
++
++    if (index < 0 || index >= (int)sb->keyframe_count) return 0.0;
++    kf = &sb->keyframes[index];
++    if (kf->is_resolved) return kf->resolved;
++    kf->is_resolved = TRUE;   /* guards against cycles */
++    if (kf->kind == KF_OFFSET)
++        kf->resolved = (kf->base < 0 ? 0.0 : storyboard_keyframe_offset( sb, kf->base )) + kf->offset;
++    else
++        kf->resolved = storyboard_transition_end( sb, kf->base );
++    return kf->resolved;
++}
++
++static int keyframe_index( UI_ANIMATION_KEYFRAME kf )
++{
++    if (kf == UI_ANIMATION_KEYFRAME_STORYBOARD_START) return -1;
++    return (int)(ULONG_PTR)kf - 1;
++}
++
++/* Lay the transitions out in time from the variables' current values. */
++static void storyboard_resolve( struct storyboard2 *sb )
++{
++    struct sb_transition *st;
++    struct variable2 *var;
++    unsigned int i;
++    int index = 0;
++
++    for (i = 0; i < sb->keyframe_count; i++) sb->keyframes[i].is_resolved = FALSE;
++
++    /* projected value per variable: kept in variable->final while resolving */
++    LIST_FOR_EACH_ENTRY( st, &sb->transitions, struct sb_transition, entry )
++        memcpy( st->variable->final, st->variable->value, sizeof(st->variable->value) );
++
++    sb->end_offset = 0.0;
++    LIST_FOR_EACH_ENTRY( st, &sb->transitions, struct sb_transition, entry )
++    {
++        struct sb_transition *prev;
++        double v0[WAM_MAX_DIM];
++
++        var = st->variable;
++        if (st->start_keyframe >= 0) st->start = storyboard_keyframe_offset( sb, st->start_keyframe );
++        else
++        {
++            st->start = 0.0;
++            LIST_FOR_EACH_ENTRY( prev, &sb->transitions, struct sb_transition, entry )
++            {
++                if (prev == st) break;
++                if (prev->variable == var && prev->end > st->start) st->start = prev->end;
++            }
++        }
++        memcpy( v0, var->final, sizeof(v0) );
++        transition_resolve( st->transition, v0, NULL );
++        if (st->end_keyframe >= 0)
++        {
++            double end = storyboard_keyframe_offset( sb, st->end_keyframe );
++            if (end > st->start) st->transition->resolved_duration = end - st->start;
++        }
++        st->end = st->start + st->transition->resolved_duration;
++        st->done = FALSE;
++        st->transition->scheduled = TRUE;
++        transition_value( st->transition, st->transition->resolved_duration, st->transition->end_value );
++        memcpy( var->final, st->transition->end_value, var->dim * sizeof(double) );
++        if (st->end > sb->end_offset) sb->end_offset = st->end;
++        /* keyframes placed after this transition become known now */
++        for (i = 0; i < sb->keyframe_count; i++)
++            if (sb->keyframes[i].kind == KF_AFTER_TRANSITION && sb->keyframes[i].base == index)
++            {
++                sb->keyframes[i].resolved = st->end;
++                sb->keyframes[i].is_resolved = TRUE;
++            }
++        index++;
++    }
++}
++
++/* Advance the storyboard to the given time; returns TRUE when a variable changed. */
++static BOOL storyboard_update( struct storyboard2 *sb, double now )
++{
++    struct sb_transition *st;
++    BOOL changed = FALSE, all_done = TRUE;
++    double value[WAM_MAX_DIM];
++
++    sb->elapsed = now - sb->start_time;
++    if (sb->elapsed < 0.0) sb->elapsed = 0.0;
++    if (sb->status == UI_ANIMATION_STORYBOARD_SCHEDULED) storyboard_set_status( sb, UI_ANIMATION_STORYBOARD_PLAYING );
++
++    LIST_FOR_EACH_ENTRY( st, &sb->transitions, struct sb_transition, entry )
++    {
++        if (st->done) continue;
++        if (sb->elapsed < st->start) { all_done = FALSE; continue; }
++        if (sb->elapsed >= st->end)
++        {
++            memcpy( value, st->transition->end_value, st->variable->dim * sizeof(double) );
++            st->done = TRUE;
++        }
++        else
++        {
++            transition_value( st->transition, sb->elapsed - st->start, value );
++            all_done = FALSE;
++        }
++        variable_set_value( st->variable, sb, value, &changed );
++    }
++    if (changed && sb->handler)
++        IUIAnimationStoryboardEventHandler2_OnStoryboardUpdated( sb->handler, &sb->IUIAnimationStoryboard2_iface );
++    if (all_done)
++    {
++        IUIAnimationStoryboard2_AddRef( &sb->IUIAnimationStoryboard2_iface );
++        storyboard_set_status( sb, UI_ANIMATION_STORYBOARD_FINISHED );
++        storyboard_unlist( sb );
++        storyboard_set_status( sb, UI_ANIMATION_STORYBOARD_READY );
++        IUIAnimationStoryboard2_Release( &sb->IUIAnimationStoryboard2_iface );
++    }
++    return changed;
++}
++
++static HRESULT WINAPI storyboard2_QueryInterface( IUIAnimationStoryboard2 *iface, REFIID iid, void **obj )
++{
++    TRACE( "%p, %s, %p.\n", iface, debugstr_guid( iid ), obj );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IUIAnimationStoryboard2 ))
++    {
++        IUIAnimationStoryboard2_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI storyboard2_AddRef( IUIAnimationStoryboard2 *iface )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    return InterlockedIncrement( &This->ref );
++}
++
++static ULONG WINAPI storyboard2_Release( IUIAnimationStoryboard2 *iface )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    ULONG ref = InterlockedDecrement( &This->ref );
++
++    if (!ref)
++    {
++        struct sb_transition *st, *next;
++        LIST_FOR_EACH_ENTRY_SAFE( st, next, &This->transitions, struct sb_transition, entry )
++        {
++            list_remove( &st->entry );
++            st->transition->scheduled = FALSE;
++            IUIAnimationTransition2_Release( &st->transition->IUIAnimationTransition2_iface );
++            IUIAnimationVariable2_Release( &st->variable->IUIAnimationVariable2_iface );
++            free( st );
++        }
++        if (This->tag_object) IUnknown_Release( This->tag_object );
++        if (This->handler) IUIAnimationStoryboardEventHandler2_Release( This->handler );
++        IUIAnimationManager2_Release( &This->manager->IUIAnimationManager2_iface );
++        free( This );
++    }
++    return ref;
++}
++
++static HRESULT storyboard_add( struct storyboard2 *This, IUIAnimationVariable2 *variable,
++        IUIAnimationTransition2 *transition, int start_keyframe, int end_keyframe )
++{
++    struct variable2 *var = unsafe_variable( variable );
++    struct transition2 *t = unsafe_transition( transition );
++    struct sb_transition *st;
++
++    if (!var || !t) return E_INVALIDARG;
++    if (This->status != UI_ANIMATION_STORYBOARD_BUILDING) return UI_E_STORYBOARD_ACTIVE;
++    if (var->dim != t->dim) return E_INVALIDARG;
++    if (t->scheduled) return UI_E_TRANSITION_ALREADY_USED;
++    if (!(st = calloc( 1, sizeof(*st) ))) return E_OUTOFMEMORY;
++    st->transition = t;
++    st->variable = var;
++    st->start_keyframe = start_keyframe;
++    st->end_keyframe = end_keyframe;
++    IUIAnimationTransition2_AddRef( transition );
++    IUIAnimationVariable2_AddRef( variable );
++    list_add_tail( &This->transitions, &st->entry );
++    This->transition_count++;
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_AddTransition( IUIAnimationStoryboard2 *iface, IUIAnimationVariable2 *variable,
++        IUIAnimationTransition2 *transition )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p, %p.\n", iface, variable, transition );
++    return storyboard_add( This, variable, transition, -1, -1 );
++}
++
++static HRESULT storyboard_add_keyframe( struct storyboard2 *This, enum keyframe_kind kind, int base, double offset,
++        UI_ANIMATION_KEYFRAME *keyframe )
++{
++    struct keyframe *kf;
++
++    if (!keyframe) return E_POINTER;
++    if (This->keyframe_count >= WAM_MAX_KEYFRAMES) return E_OUTOFMEMORY;
++    kf = &This->keyframes[This->keyframe_count];
++    kf->kind = kind;
++    kf->base = base;
++    kf->offset = offset;
++    kf->is_resolved = FALSE;
++    *keyframe = (UI_ANIMATION_KEYFRAME)(ULONG_PTR)(This->keyframe_count + 1);
++    This->keyframe_count++;
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_AddKeyframeAtOffset( IUIAnimationStoryboard2 *iface, UI_ANIMATION_KEYFRAME existing,
++        double offset, UI_ANIMATION_KEYFRAME *keyframe )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p, %f, %p.\n", iface, existing, offset, keyframe );
++    return storyboard_add_keyframe( This, KF_OFFSET, keyframe_index( existing ), offset, keyframe );
++}
++
++static HRESULT WINAPI storyboard2_AddKeyframeAfterTransition( IUIAnimationStoryboard2 *iface,
++        IUIAnimationTransition2 *transition, UI_ANIMATION_KEYFRAME *keyframe )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    struct sb_transition *st;
++    int index = 0;
++
++    TRACE( "%p, %p, %p.\n", iface, transition, keyframe );
++
++    LIST_FOR_EACH_ENTRY( st, &This->transitions, struct sb_transition, entry )
++    {
++        if (&st->transition->IUIAnimationTransition2_iface == transition)
++            return storyboard_add_keyframe( This, KF_AFTER_TRANSITION, index, 0.0, keyframe );
++        index++;
++    }
++    return E_INVALIDARG;
++}
++
++static HRESULT WINAPI storyboard2_AddTransitionAtKeyframe( IUIAnimationStoryboard2 *iface, IUIAnimationVariable2 *variable,
++        IUIAnimationTransition2 *transition, UI_ANIMATION_KEYFRAME start_keyframe )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p, %p, %p.\n", iface, variable, transition, start_keyframe );
++    return storyboard_add( This, variable, transition, keyframe_index( start_keyframe ), -1 );
++}
++
++static HRESULT WINAPI storyboard2_AddTransitionBetweenKeyframes( IUIAnimationStoryboard2 *iface, IUIAnimationVariable2 *variable,
++        IUIAnimationTransition2 *transition, UI_ANIMATION_KEYFRAME start_keyframe, UI_ANIMATION_KEYFRAME end_keyframe )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p, %p, %p, %p.\n", iface, variable, transition, start_keyframe, end_keyframe );
++    return storyboard_add( This, variable, transition, keyframe_index( start_keyframe ), keyframe_index( end_keyframe ) );
++}
++
++static HRESULT WINAPI storyboard2_RepeatBetweenKeyframes( IUIAnimationStoryboard2 *iface, UI_ANIMATION_KEYFRAME start_keyframe,
++        UI_ANIMATION_KEYFRAME end_keyframe, double repetition_count, UI_ANIMATION_REPEAT_MODE repeat_mode,
++        IUIAnimationLoopIterationChangeHandler2 *handler, UINT_PTR id, BOOL register_for_next_event )
++{
++    FIXME( "%p, %p, %p, %f, %d, %p, %Ix, %d: stub.\n", iface, start_keyframe, end_keyframe, repetition_count, repeat_mode,
++           handler, id, register_for_next_event );
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_HoldVariable( IUIAnimationStoryboard2 *iface, IUIAnimationVariable2 *variable )
++{
++    TRACE( "%p, %p: nothing to do.\n", iface, variable );
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_SetLongestAcceptableDelay( IUIAnimationStoryboard2 *iface, double delay )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %f.\n", iface, delay );
++    This->longest_delay = delay;
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_SetSkipDuration( IUIAnimationStoryboard2 *iface, double duration )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %f.\n", iface, duration );
++    This->skip_duration = duration;
++    return S_OK;
++}
++
++/* Storyboards fight for variables: a new storyboard takes its variables away from the ones playing. */
++static void manager_release_variables( struct manager2 *mgr, struct storyboard2 *sb )
++{
++    struct sb_transition *st, *other;
++    struct storyboard2 *old, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( old, next, &mgr->storyboards, struct storyboard2, entry )
++    {
++        BOOL conflict = FALSE;
++        if (old == sb) continue;
++        LIST_FOR_EACH_ENTRY( st, &sb->transitions, struct sb_transition, entry )
++        {
++            LIST_FOR_EACH_ENTRY( other, &old->transitions, struct sb_transition, entry )
++                if (other->variable == st->variable) conflict = TRUE;
++        }
++        if (conflict)
++        {
++            IUIAnimationStoryboard2_AddRef( &old->IUIAnimationStoryboard2_iface );
++            storyboard_set_status( old, UI_ANIMATION_STORYBOARD_TRUNCATED );
++            storyboard_unlist( old );
++            storyboard_set_status( old, UI_ANIMATION_STORYBOARD_READY );
++            IUIAnimationStoryboard2_Release( &old->IUIAnimationStoryboard2_iface );
++        }
++    }
++}
++
++static HRESULT WINAPI storyboard2_Schedule( IUIAnimationStoryboard2 *iface, double time_now, UI_ANIMATION_SCHEDULING_RESULT *result )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    struct manager2 *mgr = This->manager;
++    struct sb_transition *st;
++
++    TRACE( "%p, %f, %p.\n", iface, time_now, result );
++
++    if (This->status != UI_ANIMATION_STORYBOARD_BUILDING)
++    {
++        if (result) *result = UI_ANIMATION_SCHEDULING_ALREADY_SCHEDULED;
++        return S_OK;
++    }
++
++    EnterCriticalSection( &mgr->cs );
++    manager_release_variables( mgr, This );
++    storyboard_resolve( This );
++    This->start_time = time_now + This->skip_duration * 0.0;
++    This->elapsed = 0.0;
++    LIST_FOR_EACH_ENTRY( st, &This->transitions, struct sb_transition, entry )
++        st->variable->current = This;
++    IUIAnimationStoryboard2_AddRef( iface );
++    list_add_tail( &mgr->storyboards, &This->entry );
++    This->in_list = TRUE;
++    storyboard_set_status( This, UI_ANIMATION_STORYBOARD_SCHEDULED );
++    manager_update_status( mgr );
++    LeaveCriticalSection( &mgr->cs );
++
++    if (result) *result = UI_ANIMATION_SCHEDULING_SUCCEEDED;
++    return S_OK;
++}
++
++static void storyboard_jump_to_end( struct storyboard2 *This, UI_ANIMATION_STORYBOARD_STATUS status )
++{
++    struct sb_transition *st;
++    BOOL changed = FALSE;
++
++    IUIAnimationStoryboard2_AddRef( &This->IUIAnimationStoryboard2_iface );
++    LIST_FOR_EACH_ENTRY( st, &This->transitions, struct sb_transition, entry )
++    {
++        if (st->done) continue;
++        st->done = TRUE;
++        variable_set_value( st->variable, This, st->transition->end_value, &changed );
++    }
++    if (changed && This->handler)
++        IUIAnimationStoryboardEventHandler2_OnStoryboardUpdated( This->handler, &This->IUIAnimationStoryboard2_iface );
++    storyboard_set_status( This, status );
++    storyboard_unlist( This );
++    storyboard_set_status( This, UI_ANIMATION_STORYBOARD_READY );
++    manager_update_status( This->manager );
++    IUIAnimationStoryboard2_Release( &This->IUIAnimationStoryboard2_iface );
++}
++
++static HRESULT WINAPI storyboard2_Conclude( IUIAnimationStoryboard2 *iface )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p.\n", iface );
++    EnterCriticalSection( &This->manager->cs );
++    if (This->in_list) storyboard_jump_to_end( This, UI_ANIMATION_STORYBOARD_FINISHED );
++    LeaveCriticalSection( &This->manager->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_Finish( IUIAnimationStoryboard2 *iface, double completion_deadline )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %f.\n", iface, completion_deadline );
++    EnterCriticalSection( &This->manager->cs );
++    if (This->in_list) storyboard_jump_to_end( This, UI_ANIMATION_STORYBOARD_FINISHED );
++    LeaveCriticalSection( &This->manager->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_Abandon( IUIAnimationStoryboard2 *iface )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p.\n", iface );
++    EnterCriticalSection( &This->manager->cs );
++    if (This->in_list)
++    {
++        IUIAnimationStoryboard2_AddRef( iface );
++        storyboard_set_status( This, UI_ANIMATION_STORYBOARD_CANCELLED );
++        storyboard_unlist( This );
++        storyboard_set_status( This, UI_ANIMATION_STORYBOARD_READY );
++        manager_update_status( This->manager );
++        IUIAnimationStoryboard2_Release( iface );
++    }
++    LeaveCriticalSection( &This->manager->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_SetTag( IUIAnimationStoryboard2 *iface, IUnknown *object, UINT id )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p, %u.\n", iface, object, id );
++    if (object) IUnknown_AddRef( object );
++    if (This->tag_object) IUnknown_Release( This->tag_object );
++    This->tag_object = object;
++    This->tag_id = id;
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_GetTag( IUIAnimationStoryboard2 *iface, IUnknown **object, UINT *id )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p, %p.\n", iface, object, id );
++    if (object)
++    {
++        *object = This->tag_object;
++        if (*object) IUnknown_AddRef( *object );
++    }
++    if (id) *id = This->tag_id;
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_GetStatus( IUIAnimationStoryboard2 *iface, UI_ANIMATION_STORYBOARD_STATUS *status )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p.\n", iface, status );
++    if (!status) return E_POINTER;
++    *status = This->status;
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_GetElapsedTime( IUIAnimationStoryboard2 *iface, double *elapsed )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p.\n", iface, elapsed );
++    if (!elapsed) return E_POINTER;
++    if (!This->in_list) return UI_E_STORYBOARD_NOT_PLAYING;
++    *elapsed = This->elapsed;
++    return S_OK;
++}
++
++static HRESULT WINAPI storyboard2_SetStoryboardEventHandler( IUIAnimationStoryboard2 *iface,
++        IUIAnimationStoryboardEventHandler2 *handler, BOOL register_status_change, BOOL register_update )
++{
++    struct storyboard2 *This = impl_from_IUIAnimationStoryboard2( iface );
++    TRACE( "%p, %p, %d, %d.\n", iface, handler, register_status_change, register_update );
++    if (handler) IUIAnimationStoryboardEventHandler2_AddRef( handler );
++    if (This->handler) IUIAnimationStoryboardEventHandler2_Release( This->handler );
++    This->handler = handler;
++    return S_OK;
++}
++
++static const IUIAnimationStoryboard2Vtbl storyboard2_vtbl =
++{
++    storyboard2_QueryInterface,
++    storyboard2_AddRef,
++    storyboard2_Release,
++    storyboard2_AddTransition,
++    storyboard2_AddKeyframeAtOffset,
++    storyboard2_AddKeyframeAfterTransition,
++    storyboard2_AddTransitionAtKeyframe,
++    storyboard2_AddTransitionBetweenKeyframes,
++    storyboard2_RepeatBetweenKeyframes,
++    storyboard2_HoldVariable,
++    storyboard2_SetLongestAcceptableDelay,
++    storyboard2_SetSkipDuration,
++    storyboard2_Schedule,
++    storyboard2_Conclude,
++    storyboard2_Finish,
++    storyboard2_Abandon,
++    storyboard2_SetTag,
++    storyboard2_GetTag,
++    storyboard2_GetStatus,
++    storyboard2_GetElapsedTime,
++    storyboard2_SetStoryboardEventHandler,
++};
++
++static HRESULT storyboard_create( struct manager2 *mgr, struct storyboard2 **out )
++{
++    struct storyboard2 *sb;
++
++    if (!(sb = calloc( 1, sizeof(*sb) ))) return E_OUTOFMEMORY;
++    sb->IUIAnimationStoryboard2_iface.lpVtbl = &storyboard2_vtbl;
++    sb->ref = 1;
++    sb->manager = mgr;
++    IUIAnimationManager2_AddRef( &mgr->IUIAnimationManager2_iface );
++    list_init( &sb->transitions );
++    sb->status = UI_ANIMATION_STORYBOARD_BUILDING;
++    *out = sb;
++    return S_OK;
++}
++
++/* ---------------------------------------------------------------- manager */
++
++static HRESULT WINAPI manager2_QueryInterface( IUIAnimationManager2 *iface, REFIID iid, void **obj )
++{
++    TRACE( "%p, %s, %p.\n", iface, debugstr_guid( iid ), obj );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IUIAnimationManager2 ))
++    {
++        IUIAnimationManager2_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI manager2_AddRef( IUIAnimationManager2 *iface )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    return InterlockedIncrement( &This->ref );
++}
++
++static ULONG WINAPI manager2_Release( IUIAnimationManager2 *iface )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    ULONG ref = InterlockedDecrement( &This->ref );
++
++    if (!ref)
++    {
++        struct variable2 *var;
++        LIST_FOR_EACH_ENTRY( var, &This->variables, struct variable2, entry ) var->manager = NULL;
++        if (This->handler) IUIAnimationManagerEventHandler2_Release( This->handler );
++        This->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &This->cs );
++        free( This );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI manager2_CreateAnimationVectorVariable( IUIAnimationManager2 *iface, double *initial_value,
++        UINT dimension, IUIAnimationVariable2 **variable )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct variable2 *var;
++
++    TRACE( "%p, %p, %u, %p.\n", iface, initial_value, dimension, variable );
++
++    if (!variable) return E_POINTER;
++    if (!initial_value || dimension < 1 || dimension > WAM_MAX_DIM) return E_INVALIDARG;
++    if (!(var = calloc( 1, sizeof(*var) ))) return E_OUTOFMEMORY;
++    var->IUIAnimationVariable2_iface.lpVtbl = &variable2_vtbl;
++    var->ref = 1;
++    var->manager = This;
++    var->dim = dimension;
++    memcpy( var->value, initial_value, dimension * sizeof(double) );
++    memcpy( var->previous, initial_value, dimension * sizeof(double) );
++    memcpy( var->final, initial_value, dimension * sizeof(double) );
++    EnterCriticalSection( &This->cs );
++    list_add_tail( &This->variables, &var->entry );
++    LeaveCriticalSection( &This->cs );
++    *variable = &var->IUIAnimationVariable2_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_CreateAnimationVariable( IUIAnimationManager2 *iface, double initial_value,
++        IUIAnimationVariable2 **variable )
++{
++    TRACE( "%p, %f, %p.\n", iface, initial_value, variable );
++    return manager2_CreateAnimationVectorVariable( iface, &initial_value, 1, variable );
++}
++
++static HRESULT WINAPI manager2_CreateStoryboard( IUIAnimationManager2 *iface, IUIAnimationStoryboard2 **storyboard )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct storyboard2 *sb;
++    HRESULT hr;
++
++    TRACE( "%p, %p.\n", iface, storyboard );
++
++    if (!storyboard) return E_POINTER;
++    if (FAILED(hr = storyboard_create( This, &sb ))) return hr;
++    *storyboard = &sb->IUIAnimationStoryboard2_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_ScheduleTransition( IUIAnimationManager2 *iface, IUIAnimationVariable2 *variable,
++        IUIAnimationTransition2 *transition, double time_now )
++{
++    IUIAnimationStoryboard2 *sb;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %p, %f.\n", iface, variable, transition, time_now );
++
++    if (FAILED(hr = manager2_CreateStoryboard( iface, &sb ))) return hr;
++    if (SUCCEEDED(hr = IUIAnimationStoryboard2_AddTransition( sb, variable, transition )))
++        hr = IUIAnimationStoryboard2_Schedule( sb, time_now, NULL );
++    IUIAnimationStoryboard2_Release( sb );
++    return hr;
++}
++
++static HRESULT WINAPI manager2_FinishAllStoryboards( IUIAnimationManager2 *iface, double completion_deadline )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct storyboard2 *sb, *next;
++
++    TRACE( "%p, %f.\n", iface, completion_deadline );
++
++    EnterCriticalSection( &This->cs );
++    LIST_FOR_EACH_ENTRY_SAFE( sb, next, &This->storyboards, struct storyboard2, entry )
++        storyboard_jump_to_end( sb, UI_ANIMATION_STORYBOARD_FINISHED );
++    LeaveCriticalSection( &This->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_AbandonAllStoryboards( IUIAnimationManager2 *iface )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct storyboard2 *sb, *next;
++
++    TRACE( "%p.\n", iface );
++
++    EnterCriticalSection( &This->cs );
++    LIST_FOR_EACH_ENTRY_SAFE( sb, next, &This->storyboards, struct storyboard2, entry )
++        IUIAnimationStoryboard2_Abandon( &sb->IUIAnimationStoryboard2_iface );
++    LeaveCriticalSection( &This->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_Update( IUIAnimationManager2 *iface, double time_now, UI_ANIMATION_UPDATE_RESULT *result )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct storyboard2 *sb, *next;
++    BOOL changed = FALSE;
++
++    TRACE( "%p, %f, %p.\n", iface, time_now, result );
++
++    EnterCriticalSection( &This->cs );
++    This->last_time = time_now;
++    This->has_time = TRUE;
++    if (!This->paused)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE( sb, next, &This->storyboards, struct storyboard2, entry )
++        {
++            /* the storyboard may unlist itself (and drop its list reference) while updating */
++            IUIAnimationStoryboard2_AddRef( &sb->IUIAnimationStoryboard2_iface );
++            if (storyboard_update( sb, time_now )) changed = TRUE;
++            next = LIST_ENTRY( This->storyboards.next, struct storyboard2, entry );
++            if (sb->in_list) next = LIST_ENTRY( sb->entry.next, struct storyboard2, entry );
++            IUIAnimationStoryboard2_Release( &sb->IUIAnimationStoryboard2_iface );
++            if (&next->entry == &This->storyboards) break;
++        }
++    }
++    manager_update_status( This );
++    LeaveCriticalSection( &This->cs );
++
++    if (result) *result = changed ? UI_ANIMATION_UPDATE_VARIABLES_CHANGED : UI_ANIMATION_UPDATE_NO_CHANGE;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_GetVariableFromTag( IUIAnimationManager2 *iface, IUnknown *object, UINT id,
++        IUIAnimationVariable2 **variable )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct variable2 *var;
++
++    TRACE( "%p, %p, %u, %p.\n", iface, object, id, variable );
++
++    if (!variable) return E_POINTER;
++    *variable = NULL;
++    EnterCriticalSection( &This->cs );
++    LIST_FOR_EACH_ENTRY( var, &This->variables, struct variable2, entry )
++    {
++        if (var->tag_object == object && var->tag_id == id)
++        {
++            *variable = &var->IUIAnimationVariable2_iface;
++            IUIAnimationVariable2_AddRef( *variable );
++            break;
++        }
++    }
++    LeaveCriticalSection( &This->cs );
++    return *variable ? S_OK : UI_E_VALUE_NOT_DETERMINED;
++}
++
++static HRESULT WINAPI manager2_GetStoryboardFromTag( IUIAnimationManager2 *iface, IUnknown *object, UINT id,
++        IUIAnimationStoryboard2 **storyboard )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct storyboard2 *sb;
++
++    TRACE( "%p, %p, %u, %p.\n", iface, object, id, storyboard );
++
++    if (!storyboard) return E_POINTER;
++    *storyboard = NULL;
++    EnterCriticalSection( &This->cs );
++    LIST_FOR_EACH_ENTRY( sb, &This->storyboards, struct storyboard2, entry )
++    {
++        if (sb->tag_object == object && sb->tag_id == id)
++        {
++            *storyboard = &sb->IUIAnimationStoryboard2_iface;
++            IUIAnimationStoryboard2_AddRef( *storyboard );
++            break;
++        }
++    }
++    LeaveCriticalSection( &This->cs );
++    return *storyboard ? S_OK : UI_E_VALUE_NOT_DETERMINED;
++}
++
++static HRESULT WINAPI manager2_EstimateNextEventTime( IUIAnimationManager2 *iface, double *seconds )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    struct storyboard2 *sb;
++    struct sb_transition *st;
++    double best = -1.0;
++
++    TRACE( "%p, %p.\n", iface, seconds );
++
++    if (!seconds) return E_POINTER;
++    EnterCriticalSection( &This->cs );
++    LIST_FOR_EACH_ENTRY( sb, &This->storyboards, struct storyboard2, entry )
++    {
++        LIST_FOR_EACH_ENTRY( st, &sb->transitions, struct sb_transition, entry )
++        {
++            double at = sb->elapsed < st->start ? st->start : st->end;
++            double dt = at - sb->elapsed;
++            if (st->done) continue;
++            if (dt < 0.0) dt = 0.0;
++            if (sb->elapsed >= st->start && sb->elapsed < st->end) dt = 0.0;   /* animating: next frame */
++            if (best < 0.0 || dt < best) best = dt;
++        }
++    }
++    LeaveCriticalSection( &This->cs );
++    *seconds = best < 0.0 ? UI_ANIMATION_SECONDS_EVENTUALLY : best;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_GetStatus( IUIAnimationManager2 *iface, UI_ANIMATION_MANAGER_STATUS *status )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    TRACE( "%p, %p.\n", iface, status );
++    if (!status) return E_POINTER;
++    *status = This->status;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_SetAnimationMode( IUIAnimationManager2 *iface, UI_ANIMATION_MODE mode )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    TRACE( "%p, %d.\n", iface, mode );
++    This->mode = mode;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_Pause( IUIAnimationManager2 *iface )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    TRACE( "%p.\n", iface );
++    This->paused = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_Resume( IUIAnimationManager2 *iface )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    TRACE( "%p.\n", iface );
++    This->paused = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_SetManagerEventHandler( IUIAnimationManager2 *iface, IUIAnimationManagerEventHandler2 *handler,
++        BOOL register_for_next_event )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    TRACE( "%p, %p, %d.\n", iface, handler, register_for_next_event );
++    if (handler) IUIAnimationManagerEventHandler2_AddRef( handler );
++    if (This->handler) IUIAnimationManagerEventHandler2_Release( This->handler );
++    This->handler = handler;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_SetCancelPriorityComparison( IUIAnimationManager2 *iface, IUIAnimationPriorityComparison2 *comparison )
++{
++    TRACE( "%p, %p: ignored.\n", iface, comparison );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_SetTrimPriorityComparison( IUIAnimationManager2 *iface, IUIAnimationPriorityComparison2 *comparison )
++{
++    TRACE( "%p, %p: ignored.\n", iface, comparison );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_SetCompressPriorityComparison( IUIAnimationManager2 *iface, IUIAnimationPriorityComparison2 *comparison )
++{
++    TRACE( "%p, %p: ignored.\n", iface, comparison );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_SetConcludePriorityComparison( IUIAnimationManager2 *iface, IUIAnimationPriorityComparison2 *comparison )
++{
++    TRACE( "%p, %p: ignored.\n", iface, comparison );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_SetDefaultLongestAcceptableDelay( IUIAnimationManager2 *iface, double delay )
++{
++    TRACE( "%p, %f: ignored.\n", iface, delay );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager2_Shutdown( IUIAnimationManager2 *iface )
++{
++    struct manager2 *This = impl_from_IUIAnimationManager2( iface );
++    TRACE( "%p.\n", iface );
++    manager2_AbandonAllStoryboards( iface );
++    This->shutdown = TRUE;
++    return S_OK;
++}
++
++static const IUIAnimationManager2Vtbl manager2_vtbl =
++{
++    manager2_QueryInterface,
++    manager2_AddRef,
++    manager2_Release,
++    manager2_CreateAnimationVectorVariable,
++    manager2_CreateAnimationVariable,
++    manager2_ScheduleTransition,
++    manager2_CreateStoryboard,
++    manager2_FinishAllStoryboards,
++    manager2_AbandonAllStoryboards,
++    manager2_Update,
++    manager2_GetVariableFromTag,
++    manager2_GetStoryboardFromTag,
++    manager2_EstimateNextEventTime,
++    manager2_GetStatus,
++    manager2_SetAnimationMode,
++    manager2_Pause,
++    manager2_Resume,
++    manager2_SetManagerEventHandler,
++    manager2_SetCancelPriorityComparison,
++    manager2_SetTrimPriorityComparison,
++    manager2_SetCompressPriorityComparison,
++    manager2_SetConcludePriorityComparison,
++    manager2_SetDefaultLongestAcceptableDelay,
++    manager2_Shutdown,
++};
++
++HRESULT manager2_create( IUnknown *outer, REFIID iid, void **obj )
++{
++    struct manager2 *This;
++    HRESULT hr;
++
++    if (!(This = calloc( 1, sizeof(*This) ))) return E_OUTOFMEMORY;
++    This->IUIAnimationManager2_iface.lpVtbl = &manager2_vtbl;
++    This->ref = 1;
++    list_init( &This->storyboards );
++    list_init( &This->variables );
++    This->mode = UI_ANIMATION_MODE_SYSTEM_DEFAULT;
++    InitializeCriticalSectionEx( &This->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    This->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": manager2.cs");
++
++    hr = IUIAnimationManager2_QueryInterface( &This->IUIAnimationManager2_iface, iid, obj );
++    IUIAnimationManager2_Release( &This->IUIAnimationManager2_iface );
++    return hr;
++}
++
++/* ---------------------------------------------------------------- transition library */
++
++static inline struct library2 *impl_from_IUIAnimationTransitionLibrary2( IUIAnimationTransitionLibrary2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct library2, IUIAnimationTransitionLibrary2_iface );
++}
++
++static HRESULT WINAPI library2_QueryInterface( IUIAnimationTransitionLibrary2 *iface, REFIID iid, void **obj )
++{
++    TRACE( "%p, %s, %p.\n", iface, debugstr_guid( iid ), obj );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IUIAnimationTransitionLibrary2 ))
++    {
++        IUIAnimationTransitionLibrary2_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI library2_AddRef( IUIAnimationTransitionLibrary2 *iface )
++{
++    struct library2 *This = impl_from_IUIAnimationTransitionLibrary2( iface );
++    return InterlockedIncrement( &This->ref );
++}
++
++static ULONG WINAPI library2_Release( IUIAnimationTransitionLibrary2 *iface )
++{
++    struct library2 *This = impl_from_IUIAnimationTransitionLibrary2( iface );
++    ULONG ref = InterlockedDecrement( &This->ref );
++    if (!ref) free( This );
++    return ref;
++}
++
++static HRESULT library_make( enum transition_kind kind, UINT dim, double duration, BOOL duration_known,
++        const double *final, IUIAnimationTransition2 **out, struct transition2 **t )
++{
++    HRESULT hr;
++    if (!out) return E_POINTER;
++    if (FAILED(hr = transition_create( kind, dim, duration, duration_known, final, t ))) return hr;
++    *out = &(*t)->IUIAnimationTransition2_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateInstantaneousTransition( IUIAnimationTransitionLibrary2 *iface, double final_value,
++        IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    TRACE( "%p, %f, %p.\n", iface, final_value, transition );
++    return library_make( T_INSTANT, 1, 0.0, TRUE, &final_value, transition, &t );
++}
++
++static HRESULT WINAPI library2_CreateInstantaneousVectorTransition( IUIAnimationTransitionLibrary2 *iface, double *final_value,
++        UINT dimension, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    TRACE( "%p, %p, %u, %p.\n", iface, final_value, dimension, transition );
++    if (!final_value) return E_INVALIDARG;
++    return library_make( T_INSTANT, dimension, 0.0, TRUE, final_value, transition, &t );
++}
++
++static HRESULT WINAPI library2_CreateConstantTransition( IUIAnimationTransitionLibrary2 *iface, double duration,
++        IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    TRACE( "%p, %f, %p.\n", iface, duration, transition );
++    return library_make( T_CONSTANT, 1, duration, TRUE, NULL, transition, &t );
++}
++
++static HRESULT WINAPI library2_CreateDiscreteTransition( IUIAnimationTransitionLibrary2 *iface, double delay, double final_value,
++        double hold, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, %f, %p.\n", iface, delay, final_value, hold, transition );
++    if (FAILED(hr = library_make( T_DISCRETE, 1, delay + hold, TRUE, &final_value, transition, &t ))) return hr;
++    t->delay = delay;
++    t->hold = hold;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateDiscreteVectorTransition( IUIAnimationTransitionLibrary2 *iface, double delay,
++        double *final_value, UINT dimension, double hold, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %p, %u, %f, %p.\n", iface, delay, final_value, dimension, hold, transition );
++    if (!final_value) return E_INVALIDARG;
++    if (FAILED(hr = library_make( T_DISCRETE, dimension, delay + hold, TRUE, final_value, transition, &t ))) return hr;
++    t->delay = delay;
++    t->hold = hold;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateLinearTransition( IUIAnimationTransitionLibrary2 *iface, double duration, double final_value,
++        IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    TRACE( "%p, %f, %f, %p.\n", iface, duration, final_value, transition );
++    return library_make( T_LINEAR, 1, duration, TRUE, &final_value, transition, &t );
++}
++
++static HRESULT WINAPI library2_CreateLinearVectorTransition( IUIAnimationTransitionLibrary2 *iface, double duration,
++        double *final_value, UINT dimension, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    TRACE( "%p, %f, %p, %u, %p.\n", iface, duration, final_value, dimension, transition );
++    if (!final_value) return E_INVALIDARG;
++    return library_make( T_LINEAR, dimension, duration, TRUE, final_value, transition, &t );
++}
++
++static HRESULT WINAPI library2_CreateLinearTransitionFromSpeed( IUIAnimationTransitionLibrary2 *iface, double speed,
++        double final_value, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, %p.\n", iface, speed, final_value, transition );
++    if (FAILED(hr = library_make( T_LINEAR_SPEED, 1, 0.0, FALSE, &final_value, transition, &t ))) return hr;
++    t->speed = speed;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateLinearVectorTransitionFromSpeed( IUIAnimationTransitionLibrary2 *iface, double speed,
++        double *final_value, UINT dimension, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %p, %u, %p.\n", iface, speed, final_value, dimension, transition );
++    if (!final_value) return E_INVALIDARG;
++    if (FAILED(hr = library_make( T_LINEAR_SPEED, dimension, 0.0, FALSE, final_value, transition, &t ))) return hr;
++    t->speed = speed;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateSinusoidalTransitionFromVelocity( IUIAnimationTransitionLibrary2 *iface, double duration,
++        double period, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, %p.\n", iface, duration, period, transition );
++    if (FAILED(hr = library_make( T_SIN_VELOCITY, 1, duration, TRUE, NULL, transition, &t ))) return hr;
++    t->period = period;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateSinusoidalTransitionFromRange( IUIAnimationTransitionLibrary2 *iface, double duration,
++        double minimum_value, double maximum_value, double period, UI_ANIMATION_SLOPE slope, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, %f, %f, %d, %p.\n", iface, duration, minimum_value, maximum_value, period, slope, transition );
++    if (FAILED(hr = library_make( T_SIN_RANGE, 1, duration, TRUE, NULL, transition, &t ))) return hr;
++    t->minimum = minimum_value;
++    t->maximum = maximum_value;
++    t->period = period;
++    t->slope = slope;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateAccelerateDecelerateTransition( IUIAnimationTransitionLibrary2 *iface, double duration,
++        double final_value, double acceleration_ratio, double deceleration_ratio, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, %f, %f, %p.\n", iface, duration, final_value, acceleration_ratio, deceleration_ratio, transition );
++    if (FAILED(hr = library_make( T_ACCEL_DECEL, 1, duration, TRUE, &final_value, transition, &t ))) return hr;
++    t->accel_ratio = acceleration_ratio;
++    t->decel_ratio = deceleration_ratio;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateReversalTransition( IUIAnimationTransitionLibrary2 *iface, double duration,
++        IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    TRACE( "%p, %f, %p.\n", iface, duration, transition );
++    return library_make( T_REVERSAL, 1, duration, TRUE, NULL, transition, &t );
++}
++
++static HRESULT WINAPI library2_CreateCubicTransition( IUIAnimationTransitionLibrary2 *iface, double duration, double final_value,
++        double final_velocity, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, %f, %p.\n", iface, duration, final_value, final_velocity, transition );
++    if (FAILED(hr = library_make( T_CUBIC, 1, duration, TRUE, &final_value, transition, &t ))) return hr;
++    t->final_velocity[0] = final_velocity;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateCubicVectorTransition( IUIAnimationTransitionLibrary2 *iface, double duration,
++        double *final_value, double *final_velocity, UINT dimension, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %p, %p, %u, %p.\n", iface, duration, final_value, final_velocity, dimension, transition );
++    if (!final_value || !final_velocity) return E_INVALIDARG;
++    if (FAILED(hr = library_make( T_CUBIC, dimension, duration, TRUE, final_value, transition, &t ))) return hr;
++    memcpy( t->final_velocity, final_velocity, dimension * sizeof(double) );
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateSmoothStopTransition( IUIAnimationTransitionLibrary2 *iface, double maximum_duration,
++        double final_value, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    TRACE( "%p, %f, %f, %p.\n", iface, maximum_duration, final_value, transition );
++    return library_make( T_SMOOTH_STOP, 1, maximum_duration, FALSE, &final_value, transition, &t );
++}
++
++static HRESULT WINAPI library2_CreateParabolicTransitionFromAcceleration( IUIAnimationTransitionLibrary2 *iface, double final_value,
++        double final_velocity, double acceleration, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, %f, %p.\n", iface, final_value, final_velocity, acceleration, transition );
++    if (FAILED(hr = library_make( T_PARABOLIC, 1, 0.0, FALSE, &final_value, transition, &t ))) return hr;
++    t->final_velocity[0] = final_velocity;
++    t->acceleration = fabs( acceleration );
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateCubicBezierLinearTransition( IUIAnimationTransitionLibrary2 *iface, double duration,
++        double final_value, double x1, double y1, double x2, double y2, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %f, (%f, %f), (%f, %f), %p.\n", iface, duration, final_value, x1, y1, x2, y2, transition );
++    if (FAILED(hr = library_make( T_BEZIER, 1, duration, TRUE, &final_value, transition, &t ))) return hr;
++    t->x1 = x1; t->y1 = y1; t->x2 = x2; t->y2 = y2;
++    return S_OK;
++}
++
++static HRESULT WINAPI library2_CreateCubicBezierLinearVectorTransition( IUIAnimationTransitionLibrary2 *iface, double duration,
++        double *final_value, UINT dimension, double x1, double y1, double x2, double y2, IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    HRESULT hr;
++    TRACE( "%p, %f, %p, %u, (%f, %f), (%f, %f), %p.\n", iface, duration, final_value, dimension, x1, y1, x2, y2, transition );
++    if (!final_value) return E_INVALIDARG;
++    if (FAILED(hr = library_make( T_BEZIER, dimension, duration, TRUE, final_value, transition, &t ))) return hr;
++    t->x1 = x1; t->y1 = y1; t->x2 = x2; t->y2 = y2;
++    return S_OK;
++}
++
++static const IUIAnimationTransitionLibrary2Vtbl library2_vtbl =
++{
++    library2_QueryInterface,
++    library2_AddRef,
++    library2_Release,
++    library2_CreateInstantaneousTransition,
++    library2_CreateInstantaneousVectorTransition,
++    library2_CreateConstantTransition,
++    library2_CreateDiscreteTransition,
++    library2_CreateDiscreteVectorTransition,
++    library2_CreateLinearTransition,
++    library2_CreateLinearVectorTransition,
++    library2_CreateLinearTransitionFromSpeed,
++    library2_CreateLinearVectorTransitionFromSpeed,
++    library2_CreateSinusoidalTransitionFromVelocity,
++    library2_CreateSinusoidalTransitionFromRange,
++    library2_CreateAccelerateDecelerateTransition,
++    library2_CreateReversalTransition,
++    library2_CreateCubicTransition,
++    library2_CreateCubicVectorTransition,
++    library2_CreateSmoothStopTransition,
++    library2_CreateParabolicTransitionFromAcceleration,
++    library2_CreateCubicBezierLinearTransition,
++    library2_CreateCubicBezierLinearVectorTransition,
++};
++
++HRESULT library2_create( IUnknown *outer, REFIID iid, void **obj )
++{
++    struct library2 *This;
++    HRESULT hr;
++
++    if (!(This = calloc( 1, sizeof(*This) ))) return E_OUTOFMEMORY;
++    This->IUIAnimationTransitionLibrary2_iface.lpVtbl = &library2_vtbl;
++    This->ref = 1;
++    hr = IUIAnimationTransitionLibrary2_QueryInterface( &This->IUIAnimationTransitionLibrary2_iface, iid, obj );
++    IUIAnimationTransitionLibrary2_Release( &This->IUIAnimationTransitionLibrary2_iface );
++    return hr;
++}
++
++/* ---------------------------------------------------------------- transition factory */
++
++static inline struct factory2 *impl_from_IUIAnimationTransitionFactory2( IUIAnimationTransitionFactory2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory2, IUIAnimationTransitionFactory2_iface );
++}
++
++static HRESULT WINAPI factory2_QueryInterface( IUIAnimationTransitionFactory2 *iface, REFIID iid, void **obj )
++{
++    TRACE( "%p, %s, %p.\n", iface, debugstr_guid( iid ), obj );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IUIAnimationTransitionFactory2 ))
++    {
++        IUIAnimationTransitionFactory2_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory2_AddRef( IUIAnimationTransitionFactory2 *iface )
++{
++    struct factory2 *This = impl_from_IUIAnimationTransitionFactory2( iface );
++    return InterlockedIncrement( &This->ref );
++}
++
++static ULONG WINAPI factory2_Release( IUIAnimationTransitionFactory2 *iface )
++{
++    struct factory2 *This = impl_from_IUIAnimationTransitionFactory2( iface );
++    ULONG ref = InterlockedDecrement( &This->ref );
++    if (!ref) free( This );
++    return ref;
++}
++
++static HRESULT WINAPI factory2_CreateTransition( IUIAnimationTransitionFactory2 *iface, IUIAnimationInterpolator2 *interpolator,
++        IUIAnimationTransition2 **transition )
++{
++    struct transition2 *t;
++    UINT dim = 1;
++    double duration = 0.0;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %p.\n", iface, interpolator, transition );
++
++    if (!interpolator || !transition) return E_POINTER;
++    IUIAnimationInterpolator2_GetDimension( interpolator, &dim );
++    hr = IUIAnimationInterpolator2_GetDuration( interpolator, &duration );
++    if (FAILED(hr = transition_create( T_INTERPOLATOR, dim, duration, SUCCEEDED(hr), NULL, &t ))) return hr;
++    t->interpolator = interpolator;
++    IUIAnimationInterpolator2_AddRef( interpolator );
++    *transition = &t->IUIAnimationTransition2_iface;
++    return S_OK;
++}
++
++static const IUIAnimationTransitionFactory2Vtbl factory2_vtbl =
++{
++    factory2_QueryInterface,
++    factory2_AddRef,
++    factory2_Release,
++    factory2_CreateTransition,
++};
++
++HRESULT factory2_create( IUnknown *outer, REFIID iid, void **obj )
++{
++    struct factory2 *This;
++    HRESULT hr;
++
++    if (!(This = calloc( 1, sizeof(*This) ))) return E_OUTOFMEMORY;
++    This->IUIAnimationTransitionFactory2_iface.lpVtbl = &factory2_vtbl;
++    This->ref = 1;
++    hr = IUIAnimationTransitionFactory2_QueryInterface( &This->IUIAnimationTransitionFactory2_iface, iid, obj );
++    IUIAnimationTransitionFactory2_Release( &This->IUIAnimationTransitionFactory2_iface );
++    return hr;
++}
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+index fef2dae429b5186b1889fe89e603a68e18ac6ea9..492307499b68d7c09c4002b2d8fff997ea8a9d95 100644
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -29,7 +29,7 @@ static const struct
+ }
+ present_contracts[] =
+ {
+-    { L"Windows.Foundation.UniversalApiContract", 10, },
++    { L"Windows.Foundation.UniversalApiContract", 15, },  /* Windows 11 22H2: WinUI 3 (WinAppSDK 2.x) routes its FrameworkUdk platform shims by this; the pre-11 tables lack input sites */
+ };
+ 
+ static BOOLEAN is_api_contract_present( const HSTRING hname, unsigned int version )
+@@ -472,6 +472,7 @@ static HRESULT STDMETHODCALLTYPE property_value_QueryInterface(IPropertyValue *i
+ 
+     if (IsEqualIID(riid, &IID_IUnknown)
+         || IsEqualIID(riid, &IID_IInspectable)
++        || IsEqualIID(riid, &IID_IAgileObject)
+         || IsEqualIID(riid, &IID_IPropertyValue))
+     {
+         IPropertyValue_AddRef(iface);
+@@ -621,22 +622,120 @@ static ULONG STDMETHODCALLTYPE property_value_Release(IPropertyValue *iface)
+     return refcount;
+ }
+ 
++/* The IReference`1 instantiation a boxed value of this type also exposes, if any.
++ * Keep in sync with property_value_QueryInterface. */
++static const IID *property_value_reference_iid(PropertyType type)
++{
++    switch (type)
++    {
++    case PropertyType_UInt8:    return &IID_IReference_BYTE;
++    case PropertyType_Int16:    return &IID_IReference_INT16;
++    case PropertyType_Int32:    return &IID_IReference_INT32;
++    case PropertyType_UInt32:   return &IID_IReference_UINT32;
++    case PropertyType_Int64:    return &IID_IReference_INT64;
++    case PropertyType_UInt64:   return &IID_IReference_UINT64;
++    case PropertyType_Boolean:  return &IID_IReference_boolean;
++    case PropertyType_Single:   return &IID_IReference_FLOAT;
++    case PropertyType_Double:   return &IID_IReference_DOUBLE;
++    case PropertyType_DateTime: return &IID_IReference_DateTime;
++    case PropertyType_TimeSpan: return &IID_IReference_TimeSpan;
++    case PropertyType_Guid:     return &IID_IReference_GUID;
++    case PropertyType_Point:    return &IID_IReference_Point;
++    case PropertyType_Size:     return &IID_IReference_Size;
++    case PropertyType_Rect:     return &IID_IReference_Rect;
++    case PropertyType_String:   return &IID_IReference_HSTRING;
++    default: return NULL;
++    }
++}
++
++/* IInspectable::GetIids reports the interfaces the object implements, excluding
++ * IUnknown and IInspectable. */
+ static HRESULT STDMETHODCALLTYPE property_value_GetIids(IPropertyValue *iface, ULONG *iid_count, IID **iids)
+ {
+-    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
+-    return E_NOTIMPL;
++    struct property_value *impl = impl_from_IPropertyValue(iface);
++    const IID *reference_iid;
++    ULONG count = 2;
++    IID *array;
++
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++
++    if (!iid_count || !iids)
++        return E_POINTER;
++
++    *iid_count = 0;
++    *iids = NULL;
++
++    reference_iid = property_value_reference_iid(impl->type);
++    if (reference_iid) count++;
++
++    if (!(array = CoTaskMemAlloc(count * sizeof(*array))))
++        return E_OUTOFMEMORY;
++
++    array[0] = IID_IPropertyValue;
++    array[1] = IID_IAgileObject;
++    if (reference_iid) array[2] = *reference_iid;
++
++    *iid_count = count;
++    *iids = array;
++    return S_OK;
+ }
+ 
++/* PropertyType_XxxArray is PropertyType_Xxx | 1024 */
++#define PROPERTY_TYPE_ARRAY_FLAG (PropertyType_UInt8Array - PropertyType_UInt8)
++
++static const WCHAR *property_value_type_name(PropertyType type)
++{
++    switch (type & ~PROPERTY_TYPE_ARRAY_FLAG)
++    {
++    case PropertyType_UInt8:    return L"UInt8";
++    case PropertyType_Int16:    return L"Int16";
++    case PropertyType_UInt16:   return L"UInt16";
++    case PropertyType_Int32:    return L"Int32";
++    case PropertyType_UInt32:   return L"UInt32";
++    case PropertyType_Int64:    return L"Int64";
++    case PropertyType_UInt64:   return L"UInt64";
++    case PropertyType_Single:   return L"Single";
++    case PropertyType_Double:   return L"Double";
++    case PropertyType_Char16:   return L"Char16";
++    case PropertyType_Boolean:  return L"Boolean";
++    case PropertyType_String:   return L"String";
++    case PropertyType_Guid:     return L"Guid";
++    case PropertyType_DateTime: return L"Windows.Foundation.DateTime";
++    case PropertyType_TimeSpan: return L"Windows.Foundation.TimeSpan";
++    case PropertyType_Point:    return L"Windows.Foundation.Point";
++    case PropertyType_Size:     return L"Windows.Foundation.Size";
++    case PropertyType_Rect:     return L"Windows.Foundation.Rect";
++    case PropertyType_Inspectable: return L"Object";
++    default: return NULL;
++    }
++}
++
++/* The XAML parser asks a boxed value for its class name to pick a type converter;
++ * Windows reports the IReference`1 / IReferenceArray`1 instantiation. */
+ static HRESULT STDMETHODCALLTYPE property_value_GetRuntimeClassName(IPropertyValue *iface, HSTRING *class_name)
+ {
+-    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
+-    return E_NOTIMPL;
++    struct property_value *impl = impl_from_IPropertyValue(iface);
++    const WCHAR *name = property_value_type_name(impl->type);
++    WCHAR buffer[96];
++
++    TRACE("iface %p, class_name %p\n", iface, class_name);
++
++    if (!name) return E_NOTIMPL;
++    swprintf(buffer, ARRAY_SIZE(buffer), (impl->type & PROPERTY_TYPE_ARRAY_FLAG) ? L"Windows.Foundation.IReferenceArray`1<%s>"
++                                                                                 : L"Windows.Foundation.IReference`1<%s>", name);
++    TRACE("-> %s\n", debugstr_w(buffer));
++    return WindowsCreateString(buffer, wcslen(buffer), class_name);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE property_value_GetTrustLevel(IPropertyValue *iface, TrustLevel *trust_level)
+ {
+-    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
+-    return E_NOTIMPL;
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++
++    if (!trust_level)
++        return E_POINTER;
++
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE property_value_get_Type(IPropertyValue *iface, enum PropertyType *type)
+diff --git a/include/uianimation.idl b/include/uianimation.idl
+index 70c710cdf898e004e7fda9313184ac046cbeb1ab..3bb861880c93e28428fd9110185a46f19e4b92c7 100644
+--- a/include/uianimation.idl
++++ b/include/uianimation.idl
+@@ -27,6 +27,22 @@ interface IUIAnimationInterpolator;
+ interface IUIAnimationManagerEventHandler;
+ interface IUIAnimationTransition;
+ interface IUIAnimationTransitionLibrary;
++interface IUIAnimationManager2;
++interface IUIAnimationVariable2;
++interface IUIAnimationStoryboard2;
++interface IUIAnimationTransition2;
++interface IUIAnimationTransitionLibrary2;
++interface IUIAnimationTransitionFactory2;
++interface IUIAnimationInterpolator2;
++interface IUIAnimationPrimitiveInterpolation;
++interface IUIAnimationStoryboardEventHandler2;
++interface IUIAnimationVariableChangeHandler2;
++interface IUIAnimationVariableIntegerChangeHandler2;
++interface IUIAnimationVariableCurveChangeHandler2;
++interface IUIAnimationLoopIterationChangeHandler2;
++interface IUIAnimationManagerEventHandler2;
++interface IUIAnimationPriorityComparison2;
++import "dcompanimation.idl";
+ 
+ typedef DOUBLE UI_ANIMATION_SECONDS;
+ typedef struct { int _; } *UI_ANIMATION_KEYFRAME;
+@@ -114,6 +130,12 @@ typedef [v1_enum] enum
+     UI_ANIMATION_SLOPE_DECREASING
+ } UI_ANIMATION_SLOPE;
+ 
++typedef [v1_enum] enum
++{
++    UI_ANIMATION_REPEAT_MODE_NORMAL,
++    UI_ANIMATION_REPEAT_MODE_ALTERNATE
++} UI_ANIMATION_REPEAT_MODE;
++
+ [
+     local,
+     object,
+@@ -578,6 +600,292 @@ interface IUIAnimationTransitionLibrary : IUnknown
+         [out, retval] IUIAnimationTransition **transition);
+ }
+ 
++/* Windows Animation Manager 2 (Windows 8+) */
++
++[
++    local,
++    object,
++    uuid(f6e022ba-bff3-42ec-9033-e073f33e83c3),
++    pointer_default(unique)
++]
++interface IUIAnimationManagerEventHandler2 : IUnknown
++{
++    HRESULT OnManagerStatusChanged([in] UI_ANIMATION_MANAGER_STATUS new_status, [in] UI_ANIMATION_MANAGER_STATUS previous_status);
++}
++
++[
++    local,
++    object,
++    uuid(63acc8d2-6eae-4bb0-b879-586dd8cfbe42),
++    pointer_default(unique)
++]
++interface IUIAnimationVariableChangeHandler2 : IUnknown
++{
++    HRESULT OnValueChanged([in] IUIAnimationStoryboard2 *storyboard, [in] IUIAnimationVariable2 *variable,
++            [in] double *new_value, [in] double *previous_value, [in] UINT dimension);
++}
++
++[
++    local,
++    object,
++    uuid(829b6cf1-4f3a-4412-ae09-b243eb4c6b58),
++    pointer_default(unique)
++]
++interface IUIAnimationVariableIntegerChangeHandler2 : IUnknown
++{
++    HRESULT OnIntegerValueChanged([in] IUIAnimationStoryboard2 *storyboard, [in] IUIAnimationVariable2 *variable,
++            [in] INT32 *new_value, [in] INT32 *previous_value, [in] UINT dimension);
++}
++
++[
++    local,
++    object,
++    uuid(72895e91-0145-4c21-9192-5aab40eddf80),
++    pointer_default(unique)
++]
++interface IUIAnimationVariableCurveChangeHandler2 : IUnknown
++{
++    HRESULT OnCurveChanged([in] IUIAnimationVariable2 *variable);
++}
++
++[
++    local,
++    object,
++    uuid(bac5f55a-ba7c-414c-b599-fbf850f553c6),
++    pointer_default(unique)
++]
++interface IUIAnimationStoryboardEventHandler2 : IUnknown
++{
++    HRESULT OnStoryboardStatusChanged([in] IUIAnimationStoryboard2 *storyboard,
++            [in] UI_ANIMATION_STORYBOARD_STATUS new_status, [in] UI_ANIMATION_STORYBOARD_STATUS previous_status);
++    HRESULT OnStoryboardUpdated([in] IUIAnimationStoryboard2 *storyboard);
++}
++
++[
++    local,
++    object,
++    uuid(2d3b15a4-4762-47ab-a030-b23221df3ae0),
++    pointer_default(unique)
++]
++interface IUIAnimationLoopIterationChangeHandler2 : IUnknown
++{
++    HRESULT OnLoopIterationChanged([in] IUIAnimationStoryboard2 *storyboard, [in] UINT_PTR id,
++            [in] UINT new_iteration_count, [in] UINT old_iteration_count);
++}
++
++[
++    local,
++    object,
++    uuid(5b6d7a37-4621-467c-8b05-70131de62ddb),
++    pointer_default(unique)
++]
++interface IUIAnimationPriorityComparison2 : IUnknown
++{
++    HRESULT HasPriority([in] IUIAnimationStoryboard2 *scheduled_storyboard, [in] IUIAnimationStoryboard2 *new_storyboard,
++            [in] UI_ANIMATION_PRIORITY_EFFECT priority_effect);
++}
++
++[
++    local,
++    object,
++    uuid(62ff9123-a85a-4e9b-a218-435a93e268fd),
++    pointer_default(unique)
++]
++interface IUIAnimationTransition2 : IUnknown
++{
++    HRESULT GetDimension([out] UINT *dimension);
++    HRESULT SetInitialValue([in] double value);
++    HRESULT SetInitialVectorValue([in] double *value, [in] UINT dimension);
++    HRESULT SetInitialVelocity([in] double velocity);
++    HRESULT SetInitialVectorVelocity([in] double *velocity, [in] UINT dimension);
++    HRESULT IsDurationKnown();
++    HRESULT GetDuration([out] double *duration);
++}
++
++[
++    local,
++    object,
++    uuid(4914b304-96ab-44d9-9e77-d5109b7e7466),
++    pointer_default(unique)
++]
++interface IUIAnimationVariable2 : IUnknown
++{
++    HRESULT GetDimension([out] UINT *dimension);
++    HRESULT GetValue([out] double *value);
++    HRESULT GetVectorValue([out] double *value, [in] UINT dimension);
++    HRESULT GetCurve([in] IDCompositionAnimation *animation);
++    HRESULT GetVectorCurve([in] IDCompositionAnimation **animation, [in] UINT dimension);
++    HRESULT GetFinalValue([out] double *value);
++    HRESULT GetFinalVectorValue([out] double *value, [in] UINT dimension);
++    HRESULT GetPreviousValue([out] double *value);
++    HRESULT GetPreviousVectorValue([out] double *value, [in] UINT dimension);
++    HRESULT GetIntegerValue([out] INT32 *value);
++    HRESULT GetIntegerVectorValue([out] INT32 *value, [in] UINT dimension);
++    HRESULT GetFinalIntegerValue([out] INT32 *value);
++    HRESULT GetFinalIntegerVectorValue([out] INT32 *value, [in] UINT dimension);
++    HRESULT GetPreviousIntegerValue([out] INT32 *value);
++    HRESULT GetPreviousIntegerVectorValue([out] INT32 *value, [in] UINT dimension);
++    HRESULT GetCurrentStoryboard([out] IUIAnimationStoryboard2 **storyboard);
++    HRESULT SetLowerBound([in] double bound);
++    HRESULT SetLowerBoundVector([in] double *bound, [in] UINT dimension);
++    HRESULT SetUpperBound([in] double bound);
++    HRESULT SetUpperBoundVector([in] double *bound, [in] UINT dimension);
++    HRESULT SetRoundingMode([in] UI_ANIMATION_ROUNDING_MODE mode);
++    HRESULT SetTag([in] IUnknown *object, [in] UINT id);
++    HRESULT GetTag([out] IUnknown **object, [out] UINT *id);
++    HRESULT SetVariableChangeHandler([in] IUIAnimationVariableChangeHandler2 *handler, [in] BOOL register_for_next_event);
++    HRESULT SetVariableIntegerChangeHandler([in] IUIAnimationVariableIntegerChangeHandler2 *handler, [in] BOOL register_for_next_event);
++    HRESULT SetVariableCurveChangeHandler([in] IUIAnimationVariableCurveChangeHandler2 *handler);
++}
++
++[
++    local,
++    object,
++    uuid(ae289cd2-12d4-4945-9419-9e41be034df2),
++    pointer_default(unique)
++]
++interface IUIAnimationStoryboard2 : IUnknown
++{
++    HRESULT AddTransition([in] IUIAnimationVariable2 *variable, [in] IUIAnimationTransition2 *transition);
++    HRESULT AddKeyframeAtOffset([in] UI_ANIMATION_KEYFRAME existing_keyframe, [in] double offset, [out] UI_ANIMATION_KEYFRAME *keyframe);
++    HRESULT AddKeyframeAfterTransition([in] IUIAnimationTransition2 *transition, [out] UI_ANIMATION_KEYFRAME *keyframe);
++    HRESULT AddTransitionAtKeyframe([in] IUIAnimationVariable2 *variable, [in] IUIAnimationTransition2 *transition,
++            [in] UI_ANIMATION_KEYFRAME start_keyframe);
++    HRESULT AddTransitionBetweenKeyframes([in] IUIAnimationVariable2 *variable, [in] IUIAnimationTransition2 *transition,
++            [in] UI_ANIMATION_KEYFRAME start_keyframe, [in] UI_ANIMATION_KEYFRAME end_keyframe);
++    HRESULT RepeatBetweenKeyframes([in] UI_ANIMATION_KEYFRAME start_keyframe, [in] UI_ANIMATION_KEYFRAME end_keyframe,
++            [in] double repetition_count, [in] UI_ANIMATION_REPEAT_MODE repeat_mode,
++            [in] IUIAnimationLoopIterationChangeHandler2 *handler, [in] UINT_PTR id, [in] BOOL register_for_next_event);
++    HRESULT HoldVariable([in] IUIAnimationVariable2 *variable);
++    HRESULT SetLongestAcceptableDelay([in] double delay);
++    HRESULT SetSkipDuration([in] double duration);
++    HRESULT Schedule([in] double time_now, [out] UI_ANIMATION_SCHEDULING_RESULT *result);
++    HRESULT Conclude();
++    HRESULT Finish([in] double completion_deadline);
++    HRESULT Abandon();
++    HRESULT SetTag([in] IUnknown *object, [in] UINT id);
++    HRESULT GetTag([out] IUnknown **object, [out] UINT *id);
++    HRESULT GetStatus([out] UI_ANIMATION_STORYBOARD_STATUS *status);
++    HRESULT GetElapsedTime([out] double *elapsed_time);
++    HRESULT SetStoryboardEventHandler([in] IUIAnimationStoryboardEventHandler2 *handler,
++            [in] BOOL register_status_change_for_next_event, [in] BOOL register_update_for_next_event);
++}
++
++[
++    local,
++    object,
++    uuid(d8b6f7d4-4109-4d3f-acee-879926968cb1),
++    pointer_default(unique)
++]
++interface IUIAnimationManager2 : IUnknown
++{
++    HRESULT CreateAnimationVectorVariable([in] double *initial_value, [in] UINT dimension, [out] IUIAnimationVariable2 **variable);
++    HRESULT CreateAnimationVariable([in] double initial_value, [out] IUIAnimationVariable2 **variable);
++    HRESULT ScheduleTransition([in] IUIAnimationVariable2 *variable, [in] IUIAnimationTransition2 *transition, [in] double time_now);
++    HRESULT CreateStoryboard([out] IUIAnimationStoryboard2 **storyboard);
++    HRESULT FinishAllStoryboards([in] double completion_deadline);
++    HRESULT AbandonAllStoryboards();
++    HRESULT Update([in] double time_now, [out] UI_ANIMATION_UPDATE_RESULT *result);
++    HRESULT GetVariableFromTag([in] IUnknown *object, [in] UINT id, [out] IUIAnimationVariable2 **variable);
++    HRESULT GetStoryboardFromTag([in] IUnknown *object, [in] UINT id, [out] IUIAnimationStoryboard2 **storyboard);
++    HRESULT EstimateNextEventTime([out] double *seconds);
++    HRESULT GetStatus([out] UI_ANIMATION_MANAGER_STATUS *status);
++    HRESULT SetAnimationMode([in] UI_ANIMATION_MODE mode);
++    HRESULT Pause();
++    HRESULT Resume();
++    HRESULT SetManagerEventHandler([in] IUIAnimationManagerEventHandler2 *handler, [in] BOOL register_for_next_event);
++    HRESULT SetCancelPriorityComparison([in] IUIAnimationPriorityComparison2 *comparison);
++    HRESULT SetTrimPriorityComparison([in] IUIAnimationPriorityComparison2 *comparison);
++    HRESULT SetCompressPriorityComparison([in] IUIAnimationPriorityComparison2 *comparison);
++    HRESULT SetConcludePriorityComparison([in] IUIAnimationPriorityComparison2 *comparison);
++    HRESULT SetDefaultLongestAcceptableDelay([in] double delay);
++    HRESULT Shutdown();
++}
++
++[
++    local,
++    object,
++    uuid(bab20d63-4361-45da-a24f-ab8508846b5b),
++    pointer_default(unique)
++]
++interface IUIAnimationPrimitiveInterpolation : IUnknown
++{
++    HRESULT AddCubic([in] UINT dimension, [in] double begin_offset, [in] float constant_coefficient,
++            [in] float linear_coefficient, [in] float quadratic_coefficient, [in] float cubic_coefficient);
++    HRESULT AddSinusoidal([in] UINT dimension, [in] double begin_offset, [in] float bias, [in] float amplitude,
++            [in] float frequency, [in] float phase);
++}
++
++[
++    local,
++    object,
++    uuid(ea76aff8-ea22-4a23-a0ef-a6a966703518),
++    pointer_default(unique)
++]
++interface IUIAnimationInterpolator2 : IUnknown
++{
++    HRESULT GetDimension([out] UINT *dimension);
++    HRESULT SetInitialValueAndVelocity([in] double *initial_value, [in] double *initial_velocity, [in] UINT dimension);
++    HRESULT SetDuration([in] double duration);
++    HRESULT GetDuration([out] double *duration);
++    HRESULT GetFinalValue([out] double *value, [in] UINT dimension);
++    HRESULT InterpolateValue([in] double offset, [out] double *value, [in] UINT dimension);
++    HRESULT InterpolateVelocity([in] double offset, [out] double *velocity, [in] UINT dimension);
++    HRESULT GetPrimitiveInterpolation([in] IUIAnimationPrimitiveInterpolation *interpolation, [in] UINT dimension);
++    HRESULT GetDependencies([out] UI_ANIMATION_DEPENDENCIES *initial_value_dependencies,
++            [out] UI_ANIMATION_DEPENDENCIES *initial_velocity_dependencies, [out] UI_ANIMATION_DEPENDENCIES *duration_dependencies);
++}
++
++[
++    local,
++    object,
++    uuid(937d4916-c1a6-42d5-88d8-30344d6efe31),
++    pointer_default(unique)
++]
++interface IUIAnimationTransitionFactory2 : IUnknown
++{
++    HRESULT CreateTransition([in] IUIAnimationInterpolator2 *interpolator, [out] IUIAnimationTransition2 **transition);
++}
++
++[
++    local,
++    object,
++    uuid(03cfae53-9580-4ee3-b363-2ece51b4af6a),
++    pointer_default(unique)
++]
++interface IUIAnimationTransitionLibrary2 : IUnknown
++{
++    HRESULT CreateInstantaneousTransition([in] double final_value, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateInstantaneousVectorTransition([in] double *final_value, [in] UINT dimension, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateConstantTransition([in] double duration, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateDiscreteTransition([in] double delay, [in] double final_value, [in] double hold, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateDiscreteVectorTransition([in] double delay, [in] double *final_value, [in] UINT dimension, [in] double hold,
++            [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateLinearTransition([in] double duration, [in] double final_value, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateLinearVectorTransition([in] double duration, [in] double *final_value, [in] UINT dimension,
++            [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateLinearTransitionFromSpeed([in] double speed, [in] double final_value, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateLinearVectorTransitionFromSpeed([in] double speed, [in] double *final_value, [in] UINT dimension,
++            [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateSinusoidalTransitionFromVelocity([in] double duration, [in] double period, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateSinusoidalTransitionFromRange([in] double duration, [in] double minimum_value, [in] double maximum_value,
++            [in] double period, [in] UI_ANIMATION_SLOPE slope, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateAccelerateDecelerateTransition([in] double duration, [in] double final_value, [in] double acceleration_ratio,
++            [in] double deceleration_ratio, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateReversalTransition([in] double duration, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateCubicTransition([in] double duration, [in] double final_value, [in] double final_velocity,
++            [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateCubicVectorTransition([in] double duration, [in] double *final_value, [in] double *final_velocity,
++            [in] UINT dimension, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateSmoothStopTransition([in] double maximum_duration, [in] double final_value, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateParabolicTransitionFromAcceleration([in] double final_value, [in] double final_velocity, [in] double acceleration,
++            [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateCubicBezierLinearTransition([in] double duration, [in] double final_value, [in] double x1, [in] double y1,
++            [in] double x2, [in] double y2, [out] IUIAnimationTransition2 **transition);
++    HRESULT CreateCubicBezierLinearVectorTransition([in] double duration, [in] double *final_value, [in] UINT dimension,
++            [in] double x1, [in] double y1, [in] double x2, [in] double y2, [out] IUIAnimationTransition2 **transition);
++}
++
+ [
+     uuid(44ca24db-1a92-4149-bab5-fb14d64b401e),
+     version(1.0)
+@@ -619,4 +927,31 @@ library UIAnimation
+     {
+         [default] interface IUIAnimationTransitionLibrary;
+     }
++
++    [
++        uuid(d25d8842-8884-4a4a-b321-091314379bdd),
++        threading(both)
++    ]
++    coclass UIAnimationManager2
++    {
++        [default] interface IUIAnimationManager2;
++    }
++
++    [
++        uuid(812f944a-c5c8-4cd9-b0a6-b3da802f228d),
++        threading(both)
++    ]
++    coclass UIAnimationTransitionLibrary2
++    {
++        [default] interface IUIAnimationTransitionLibrary2;
++    }
++
++    [
++        uuid(84302f97-7f7b-4040-b190-72ac9d18e420),
++        threading(both)
++    ]
++    coclass UIAnimationTransitionFactory2
++    {
++        [default] interface IUIAnimationTransitionFactory2;
++    }
+ }

@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 14:46:54 +0530
+Subject: [PATCH] dcomp, dwmapi: Show extended frames with alpha, send only
+ changed rows.
+
+Chromium's menus and bubbles no longer get a black frame. Their window belongs to another process than the compositor, so dwmapi applies the frames there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index c5943f9b217d6fe26aab7b32d72498a025edef05..5777123e04049086c83a7b4cfbeb05cabf7ba5ac 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -93,6 +93,7 @@ struct composition_target
+     BOOL alpha;                  /* composed with per-pixel alpha: presented as a layered window */
+     HWND layered_hwnd;           /* alpha: the window that shows the frames, hwnd or its top-level window */
+     DWORD layered_tick;          /* when layered_hwnd was last made a layered window */
++    DWORD layered_full_tick;     /* last time the window got a whole frame, 0 if it needs one */
+     unsigned int opaque_frames;  /* frames in a row without a transparent pixel, see dcomp_target_update_overlay() */
+     HWND hwnd;
+     HANDLE shared_visual_handle;
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 0defc7842754f04397c3a2283c42dd85065afcbf..9eaba7dcfd1f52dbc6a8522ed4cbaa118691dcdd 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1225,12 +1225,44 @@ BOOL dcomp_target_prepare_back_buffer(struct composition_target *target, const S
+     return TRUE;
+ }
+ 
++/* Shared with dlls/dwmapi/dwmapi_main.c. */
++#define SHEET_FRAME_MAGIC 0x57495348
++struct sheet_frame
++{
++    UINT64 hwnd;
++    INT32 width, height;
++};
++
++/* A window of another process: its dwmapi presents the frame. */
++static BOOL dcomp_send_sheet_frame(const struct composition_target *target, HWND sheet)
++{
++    size_t size = (size_t)target->back_size.cx * target->back_size.cy * 4;
++    COPYDATASTRUCT data = {SHEET_FRAME_MAGIC, sizeof(struct sheet_frame) + size};
++    struct sheet_frame *frame;
++    DWORD_PTR result = 0;
++
++    if (!(frame = malloc(data.cbData))) return FALSE;
++    frame->hwnd = HandleToULong(target->layered_hwnd);
++    frame->width = target->back_size.cx;
++    frame->height = target->back_size.cy;
++    memcpy(frame + 1, target->back_bits, size);
++    data.lpData = frame;
++    if (!SendMessageTimeoutW(sheet, WM_COPYDATA, 0, (LPARAM)&data, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result))
++        result = 0;
++    free(frame);
++    return !!result;
++}
++
+ /* Alpha targets (owned composition popups, see target.c): the composed frame, premultiplied
+  * BGRA, becomes the window's layered-window content so the owner shows through. */
+-static void dcomp_target_update_layered(struct composition_target *target)
++static void dcomp_target_update_layered(struct composition_target *target, const RECT *dirty)
+ {
+     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+     POINT src = {0, 0};
++    UPDATELAYEREDWINDOWINFO info = {sizeof(info)};
++    HWND sheet = NULL;
++    DWORD pid = 0;
++    BOOL ret;
+ 
+     /* TEMP DIAG: WINE_DCOMP_ALPHA_DUMP=<file> writes the presented frame as raw BGRA. */
+     {
+@@ -1262,8 +1294,23 @@ static void dcomp_target_update_layered(struct composition_target *target)
+         for (i = 0; i < count && bits[i * 4 + 3] == 0xff; i += 61) ;
+         target->opaque_frames = i < count ? 0 : target->opaque_frames + 1;
+     }
+-    if (!UpdateLayeredWindow(target->layered_hwnd ? target->layered_hwnd : target->hwnd, NULL, NULL, NULL, target->back_dc, &src, 0, &blend, ULW_ALPHA))
++    info.hdcSrc = target->back_dc;
++    info.pptSrc = &src;
++    info.pblend = &blend;
++    info.dwFlags = ULW_ALPHA;
++    info.prcDirty = dirty;
++    if (target->layered_hwnd && GetWindowThreadProcessId(target->layered_hwnd, &pid) && pid != GetCurrentProcessId()
++            && (sheet = GetPropW(target->layered_hwnd, L"__wine_dwm_sheet")))
++        ret = dcomp_send_sheet_frame(target, sheet);
++    else
++        ret = UpdateLayeredWindowIndirect(target->layered_hwnd ? target->layered_hwnd : target->hwnd, &info);
++    if (ret)
++    {
++        if (!dirty) target->layered_full_tick = GetTickCount() | 1;
++    }
++    else
+     {
++        target->layered_full_tick = 0;
+         WARN("UpdateLayeredWindow failed on %p, error %lu.\n", target->hwnd, GetLastError());
+         /* the application changed the style or the attributes meanwhile */
+         if (target->layered_hwnd && GetTickCount() - target->layered_tick > 250)
+@@ -1273,6 +1320,8 @@ static void dcomp_target_update_layered(struct composition_target *target)
+ 
+ void dcomp_target_present_alpha(struct composition_target *target, const void *bits, UINT pitch, const SIZE *size)
+ {
++    RECT dirty = {0, size->cy, size->cx, 0};
++    size_t row = (size_t)size->cx * 4;
+     const BYTE *src = bits;
+     BYTE *dst;
+     LONG y;
+@@ -1281,8 +1330,17 @@ void dcomp_target_present_alpha(struct composition_target *target, const void *b
+         return;
+     dst = target->back_bits;
+     for (y = 0; y < size->cy; ++y)
+-        memcpy(dst + (size_t)y * size->cx * 4, src + (size_t)y * pitch, (size_t)size->cx * 4);
+-    dcomp_target_update_layered(target);
++    {
++        if (!memcmp(dst + y * row, src + (size_t)y * pitch, row)) continue;
++        memcpy(dst + y * row, src + (size_t)y * pitch, row);
++        dirty.top = min(dirty.top, y);
++        dirty.bottom = y + 1;
++    }
++    /* A whole frame twice a second: the window may have got a new surface since. */
++    if (!target->layered_full_tick || GetTickCount() - target->layered_full_tick > 500)
++        dcomp_target_update_layered(target, NULL);
++    else if (dirty.top < dirty.bottom)
++        dcomp_target_update_layered(target, &dirty);
+ }
+ 
+ static void dcomp_target_present_back_buffer(struct composition_target *target)
+@@ -1292,7 +1350,7 @@ static void dcomp_target_present_back_buffer(struct composition_target *target)
+ 
+     if (target->alpha)
+     {
+-        dcomp_target_update_layered(target);
++        dcomp_target_update_layered(target, NULL);
+         return;
+     }
+ 
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index ac73e0e598a773c5bcc35ec90c3f78dc6a650415..3b66adcd9a6a14c72b956778159a2c397655862d 100644
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -70,6 +70,7 @@ static DWORD CALLBACK set_layered_proc(void *arg)
+ void dcomp_target_set_layered(struct composition_target *target, BOOL layered)
+ {
+     target->layered_tick = GetTickCount();
++    target->layered_full_tick = 0;
+     QueueUserWorkItem(set_layered_proc, (void *)((ULONG_PTR)target->layered_hwnd | !!layered), WT_EXECUTEDEFAULT);
+ }
+ 
+@@ -77,7 +78,9 @@ void dcomp_target_set_layered(struct composition_target *target, BOOL layered)
+  * frames back for that costs too much for ordinary windows, which fill themselves. A frameless
+  * window over a whole monitor can be an overlay though, and would hide the desktop (Dia shows its
+  * welcome film in one). Such a window starts with alpha, and loses it when its frames turn out to
+- * stay opaque for some seconds (full screen video; the film starts opaque and then shrinks). Call with dcomp_lock() held. */
++ * stay opaque for some seconds (full screen video; the film starts opaque and then shrinks). The other
++ * kind is a window without caption that asked for it with DwmExtendFrameIntoClientArea(-1) (Chromium's
++ * menus and bubbles, which have a shadow of their own). Call with dcomp_lock() held. */
+ void dcomp_target_update_overlay(struct composition_target *target, const SIZE *size)
+ {
+     HWND top = GetAncestor(target->hwnd, GA_ROOT);
+@@ -88,9 +91,11 @@ void dcomp_target_update_overlay(struct composition_target *target, const SIZE *
+     if (target->alpha && !target->layered_hwnd)
+         return; /* a popup, see target_wants_alpha() */
+ 
+-    overlay = top && IsWindowVisible(top) && (GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)
+-            && GetWindowRect(top, &rect) && rect.right - rect.left == size->cx && rect.bottom - rect.top == size->cy
+-            && GetMonitorInfoW(MonitorFromWindow(top, MONITOR_DEFAULTTONEAREST), &info) && EqualRect(&rect, &info.rcMonitor);
++    overlay = top && IsWindowVisible(top)
++            && GetWindowRect(top, &rect) && rect.right - rect.left == size->cx && rect.bottom - rect.top == size->cy;
++    if (overlay && (!GetPropW(top, L"__wine_dwm_sheet") || (GetWindowLongW(top, GWL_STYLE) & WS_CAPTION) == WS_CAPTION))
++        overlay = (GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)
++                && GetMonitorInfoW(MonitorFromWindow(top, MONITOR_DEFAULTTONEAREST), &info) && EqualRect(&rect, &info.rcMonitor);
+     if (!overlay)
+         target->opaque_frames = 0;
+     alpha = overlay && target->opaque_frames < 600;
+diff --git a/dlls/dwmapi/Makefile.in b/dlls/dwmapi/Makefile.in
+index 2be9ba36932a0f31b74c41898e9152e043807c62..ce86b4fa2c2bbbce19706b874b7c0fb6cdc2c34d 100644
+--- a/dlls/dwmapi/Makefile.in
++++ b/dlls/dwmapi/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = dwmapi.dll
+-IMPORTS   = user32 advapi32
++IMPORTS   = user32 gdi32 advapi32
+ IMPORTLIB = dwmapi
+ 
+ VER_FILEDESCRIPTION_STR = "Desktop Window Manager API"
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 9ce2daea2315ed41cdf284842e31add81deee81e..03c39b04ba01e853af987a41ca593ee58a771c04 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -65,13 +65,115 @@ HRESULT WINAPI DwmEnableComposition(UINT uCompositionAction)
+     return S_OK;
+ }
+ 
++/* UpdateLayeredWindow() only works in the process of the window. Chromium composes its windows in another
++ * one, so dcomp sends the frames of a "sheet of glass" to this window with WM_COPYDATA.
++ * Shared with dlls/dcomp/device.c. */
++#define SHEET_FRAME_MAGIC 0x57495348
++struct sheet_frame
++{
++    UINT64 hwnd;
++    INT32 width, height;
++    /* followed by premultiplied top-down BGRA pixels */
++};
++
++static LRESULT sheet_update(const COPYDATASTRUCT *data)
++{
++    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
++    const struct sheet_frame *frame = data->lpData;
++    BITMAPINFO bmi = {{sizeof(bmi.bmiHeader)}};
++    HBITMAP bitmap, old;
++    POINT src = {0, 0};
++    LRESULT ret = 0;
++    DWORD pid = 0;
++    void *bits;
++    HWND hwnd;
++    HDC dc;
++
++    if (data->dwData != SHEET_FRAME_MAGIC || data->cbData < sizeof(*frame)) return 0;
++    if (frame->width <= 0 || frame->height <= 0 || frame->width > 16384 || frame->height > 16384
++            || data->cbData != sizeof(*frame) + (UINT64)frame->width * frame->height * 4)
++        return 0;
++    hwnd = (HWND)(ULONG_PTR)frame->hwnd;
++    GetWindowThreadProcessId(hwnd, &pid);
++    if (pid != GetCurrentProcessId() || !GetPropW(hwnd, L"__wine_dwm_sheet")) return 0;
++
++    bmi.bmiHeader.biWidth = frame->width;
++    bmi.bmiHeader.biHeight = -frame->height;
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    if (!(dc = CreateCompatibleDC(NULL))) return 0;
++    if ((bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0)))
++    {
++        memcpy(bits, frame + 1, data->cbData - sizeof(*frame));
++        old = SelectObject(dc, bitmap);
++        ret = UpdateLayeredWindow(hwnd, NULL, NULL, NULL, dc, &src, 0, &blend, ULW_ALPHA);
++        SelectObject(dc, old);
++        DeleteObject(bitmap);
++    }
++    DeleteDC(dc);
++    return ret;
++}
++
++static LRESULT CALLBACK sheet_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
++{
++    if (msg == WM_COPYDATA && lparam) return sheet_update((const COPYDATASTRUCT *)lparam);
++    return DefWindowProcW(hwnd, msg, wparam, lparam);
++}
++
++static HWND sheet_window;
++
++static DWORD CALLBACK sheet_thread(void *ready)
++{
++    WNDCLASSW wc = {.lpfnWndProc = sheet_proc, .lpszClassName = L"__wine_dwm_sheet"};
++    MSG msg;
++
++    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++            (const WCHAR *)sheet_proc, &wc.hInstance);
++    RegisterClassW(&wc);
++    sheet_window = CreateWindowExW(0, wc.lpszClassName, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, wc.hInstance, NULL);
++    SetEvent(ready);
++    while (GetMessageW(&msg, NULL, 0, 0)) DispatchMessageW(&msg);
++    return 0;
++}
++
++static BOOL CALLBACK start_sheet_thread(INIT_ONCE *once, void *param, void **context)
++{
++    HANDLE thread, ready = CreateEventW(NULL, TRUE, FALSE, NULL);
++
++    if (ready && (thread = CreateThread(NULL, 0, sheet_thread, ready, 0, NULL)))
++    {
++        WaitForSingleObject(ready, INFINITE);
++        CloseHandle(thread);
++    }
++    if (ready) CloseHandle(ready);
++    return TRUE;
++}
++
+ /**********************************************************************
+  *           DwmExtendFrameIntoClientArea    (DWMAPI.@)
+  */
+ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
+ {
+-    FIXME("(%p, %p) stub\n", hwnd, margins);
++    /* "Sheet of glass": the window's own alpha shows what is behind it. dcomp presents it so. */
++    BOOL sheet;
++
++    TRACE("(%p, %p)\n", hwnd, margins);
++
++    if (!margins) return E_INVALIDARG;
++    if (!IsWindow(hwnd)) return E_HANDLE;
+ 
++    sheet = margins->cxLeftWidth < 0 || margins->cxRightWidth < 0 || margins->cyTopHeight < 0 || margins->cyBottomHeight < 0;
++    if (!sheet)
++        FIXME("%p: margins %d,%d,%d,%d not supported.\n", hwnd, margins->cxLeftWidth, margins->cxRightWidth,
++                margins->cyTopHeight, margins->cyBottomHeight);
++    if (sheet)
++    {
++        static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++
++        InitOnceExecuteOnce(&once, start_sheet_thread, NULL, NULL);
++        if (sheet_window) SetPropW(hwnd, L"__wine_dwm_sheet", sheet_window);
++    }
++    else RemovePropW(hwnd, L"__wine_dwm_sheet");
+     return S_OK;
+ }
+ 

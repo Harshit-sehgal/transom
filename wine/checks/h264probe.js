@@ -1,0 +1,5 @@
+(async()=>{const r={};for(const hw of ['no-preference','prefer-hardware','prefer-software'])for(const avc of ['avc','annexb'])for(const [w,h] of [[320,240],[1280,720]]){const k=[hw,avc,w].join();const log=[];try{
+const cfg={codec:'avc1.42001f',width:w,height:h,bitrate:1e6,hardwareAcceleration:hw,avc:{format:avc}};const s=await VideoEncoder.isConfigSupported(cfg);if(!s.supported){r[k]='enc unsupported';continue}
+let n=0,out=0,bytes=0,dc;const ch=[];const enc=new VideoEncoder({output:(c,m)=>{n++;bytes+=c.byteLength;if(m.decoderConfig)dc=m.decoderConfig;ch.push(c)},error:e=>log.push('enc '+e)});enc.configure(cfg);
+const c=new OffscreenCanvas(w,h),x=c.getContext('2d');for(let i=0;i<5;i++){x.fillStyle=`rgb(${i*50},90,0)`;x.fillRect(0,0,w,h);const f=new VideoFrame(c,{timestamp:i*33000});enc.encode(f);f.close()}await enc.flush().catch(e=>log.push('ef '+e));
+if(dc){const dec=new VideoDecoder({output:f=>{out++;f.close()},error:e=>log.push('dec '+e)});dec.configure(dc);ch.forEach(c=>dec.decode(c));await dec.flush().catch(e=>log.push('df '+e))}r[k]=[n,bytes,ch[0]&&ch[0].type,dc&&dc.codec,out,...log]}catch(e){r[k]=[''+e,...log]}}return JSON.stringify(r)})()

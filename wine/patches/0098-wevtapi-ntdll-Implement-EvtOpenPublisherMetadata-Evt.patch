@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Sat, 19 Dec 2026 00:54:31 +0530
+Subject: [PATCH] wevtapi, ntdll: Implement EvtOpenPublisherMetadata,
+ EvtGetPublisherMetadataProperty, and DbgPrompt.
+
+
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index f5c03463d21bf0337916744efe80401e06a5148d..7552bf7aae7c0fa475376538fb2dc15d1051e49c 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -35,7 +35,7 @@
+ @ varargs DbgPrint(str)
+ @ varargs DbgPrintEx(long long str)
+ # @ stub DbgPrintReturnControlC
+-@ stub DbgPrompt
++@ stdcall DbgPrompt(str ptr long)
+ # @ stub DbgQueryDebugFilterState
+ # @ stub DbgSetDebugFilterState
+ @ stdcall DbgUiConnectToDbg()
+diff --git a/dlls/ntdll/process.c b/dlls/ntdll/process.c
+index 5c8af82769fb94f059c61df7d8adc410a5bfc673..8a0f651eabf0167dbd13758b38014359071949d3 100644
+--- a/dlls/ntdll/process.c
++++ b/dlls/ntdll/process.c
+@@ -35,6 +35,7 @@
+ #include "ntdll_misc.h"
+ #include "wine/exception.h"
+ 
++WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
+ 
+ /******************************************************************************
+  *  RtlGetCurrentPeb  [NTDLL.@]
+@@ -544,6 +545,16 @@ NTSTATUS WINAPI RtlCreateUserProcess( UNICODE_STRING *path, ULONG attributes,
+                                 &create_info, attr );
+ }
+ 
++/***********************************************************************
++ *      DbgPrompt (NTDLL.@)
++ */
++ULONG WINAPI DbgPrompt( const char *prompt, char *response, ULONG max_length )
++{
++    FIXME( "%s %p %lu stub\n", debugstr_a(prompt), response, max_length );
++    if (response && max_length) response[0] = 0;
++    return 0;
++}
++
+ /***********************************************************************
+  *      DbgUiGetThreadDebugObject (NTDLL.@)
+  */
+diff --git a/dlls/wevtapi/main.c b/dlls/wevtapi/main.c
+index d126078909227f561f1aab0851825b46c4cc6560..d22840e00b05674582b838894a8ccbe70e084b61 100644
+--- a/dlls/wevtapi/main.c
++++ b/dlls/wevtapi/main.c
+@@ -163,3 +163,20 @@ BOOL WINAPI EvtRender(EVT_HANDLE context, EVT_HANDLE fragment, DWORD flags, DWOR
+     SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+     return FALSE;
+ }
++
++EVT_HANDLE WINAPI EvtOpenPublisherMetadata(EVT_HANDLE session, const WCHAR *publisher_id,
++                                           const WCHAR *log_file_path, LCID locale, DWORD flags)
++{
++    FIXME("(%p %s %s %#lx %#lx) stub!\n", session, debugstr_w(publisher_id), debugstr_w(log_file_path), locale, flags);
++    SetLastError(ERROR_EVT_PUBLISHER_METADATA_NOT_FOUND);
++    return NULL;
++}
++
++BOOL WINAPI EvtGetPublisherMetadataProperty(EVT_HANDLE publisher_metadata, DWORD property_id, DWORD flags,
++                                            DWORD buffer_size, PEVT_VARIANT buffer, DWORD *buffer_used)
++{
++    FIXME("(%p %lu %#lx %lu %p %p) stub!\n", publisher_metadata, property_id, flags, buffer_size, buffer, buffer_used);
++    if (buffer_used) *buffer_used = 0;
++    SetLastError(publisher_metadata ? ERROR_CALL_NOT_IMPLEMENTED : ERROR_INVALID_HANDLE);
++    return FALSE;
++}
+diff --git a/dlls/wevtapi/wevtapi.spec b/dlls/wevtapi/wevtapi.spec
+index e25f9c509cdfc040883a9dc1bf60cdc07c71080b..19bf3c3208b3933f363b80fa5d3898f1ed2ad1ca 100644
+--- a/dlls/wevtapi/wevtapi.spec
++++ b/dlls/wevtapi/wevtapi.spec
+@@ -13,7 +13,7 @@
+ @ stub EvtGetLogInfo
+ @ stub EvtGetObjectArrayProperty
+ @ stub EvtGetObjectArraySize
+-@ stub EvtGetPublisherMetadataProperty
++@ stdcall EvtGetPublisherMetadataProperty(ptr long long long ptr ptr)
+ @ stub EvtGetQueryInfo
+ @ stub EvtIntAssertConfig
+ @ stub EvtIntCreateBinXMLFromCustomXML
+@@ -34,7 +34,7 @@
+ @ stub EvtOpenEventMetadataEnum
+ @ stdcall EvtOpenLog(ptr wstr long)
+ @ stub EvtOpenPublisherEnum
+-@ stub EvtOpenPublisherMetadata
++@ stdcall EvtOpenPublisherMetadata(ptr wstr wstr long long)
+ @ stdcall EvtOpenSession(long ptr long long)
+ @ stdcall EvtQuery(ptr wstr wstr long)
+ @ stdcall EvtRender(ptr ptr long long ptr ptr ptr)

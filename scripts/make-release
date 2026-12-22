@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# make-release VERSION [--runtime DIR] [--out DIR]
+# Writes into OUT (default ./dist):
+#   transom-runtime-VERSION-x86_64.tar.zst   the runtime folder from scripts/build-wine (default ~/code/transom-build/runtime)
+#   transom-VERSION.tar.gz                   the launcher: transom, lib/, recipes/, shim/, NOTICE.md, licence files, under transom-VERSION/
+#   BUILD-INFO                               copy of the runtime's, so install.sh can check glibc before it downloads
+#   install.sh                               the installer; GITHUB_REPOSITORY=owner/name (set by the workflow) is written into it
+#   SHA256SUMS                               sha256 of the files above
+# Same inputs give the same bytes: sorted names, fixed owner and times (SOURCE_DATE_EPOCH, default 0), gzip -n.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+version=${1:?usage: make-release VERSION [--runtime DIR] [--out DIR]}; shift
+runtime=$HOME/code/transom-build/runtime out=$PWD/dist
+while [ $# -gt 0 ]; do
+  case $1 in
+    --runtime) runtime=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    *) echo "make-release: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[[ $version =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "make-release: bad version '$version'" >&2; exit 2; }
+runtime=$(cd "$runtime" && pwd)
+[ -f "$runtime/BUILD-INFO" ] || { echo "make-release: $runtime is not a runtime folder (no BUILD-INFO)" >&2; exit 1; }
+epoch=${SOURCE_DATE_EPOCH:-0}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+tar_flags=(--sort=name "--mtime=@$epoch" --clamp-mtime --owner=0 --group=0 --numeric-owner --format=gnu --mode='u+rw,go+rX,go-w')
+
+rt=transom-runtime-$version-x86_64.tar.zst
+tar "${tar_flags[@]}" -C "$runtime" -cf - . | zstd -q -19 -T0 --long=27 -f -o "$out/$rt"
+
+# launcher: copy the files into a clean folder first, so nothing stray (caches, editor files) gets in
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+top=$stage/transom-$version
+mkdir -p "$top/shim"
+cd "$here"
+cp transom README.md SECURITY.md NOTICE.md LICENSE* COPYING* "$top"/
+for d in lib recipes docs; do
+  find "$d" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0 | xargs -0 cp --parents -t "$top"
+done
+if [ -d shim ]; then cp -r shim/. "$top/shim/"
+else cp xdg-open hangwatch.c "$top/shim/"; fi
+tar "${tar_flags[@]}" -C "$stage" -cf - "transom-$version" | gzip -n -9 > "$out/transom-$version.tar.gz"
+
+cp "$runtime/BUILD-INFO" "$out/BUILD-INFO"
+repo=${GITHUB_REPOSITORY:-}
+[[ $repo =~ ^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?$ ]] || { echo "make-release: bad GITHUB_REPOSITORY" >&2; exit 2; }
+sed "s#^TRANSOM_REPO=.*#TRANSOM_REPO=\${TRANSOM_REPO:-$repo}#" install.sh > "$out/install.sh"
+chmod 755 "$out/install.sh"
+(cd "$out" && sha256sum "$rt" "transom-$version.tar.gz" BUILD-INFO install.sh > SHA256SUMS)
+ls -l "$out"

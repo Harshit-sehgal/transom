@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 09:07:38 +0530
+Subject: [PATCH] bcp47mrm: Implement GetDistanceOfClosestLanguageInList().
+
+
+diff --git a/dlls/bcp47mrm/bcp47mrm.spec b/dlls/bcp47mrm/bcp47mrm.spec
+index ff9d854bc1ac1140021bb9ad63f481a8315d5ee5..be827293e21251bc4a8c1c750f42c13bb62efc5b 100644
+--- a/dlls/bcp47mrm/bcp47mrm.spec
++++ b/dlls/bcp47mrm/bcp47mrm.spec
+@@ -1,2 +1,2 @@
+-@ stub GetDistanceOfClosestLanguageInList
++@ stdcall GetDistanceOfClosestLanguageInList(wstr wstr long ptr)
+ @ stdcall IsWellFormedTag(wstr)
+diff --git a/dlls/bcp47mrm/main.c b/dlls/bcp47mrm/main.c
+index ffaf6a0836baab69bdb8b928f5f93639c9d03877..3bd1e37998aaccf56162292f0f669f4b9be2719f 100644
+--- a/dlls/bcp47mrm/main.c
++++ b/dlls/bcp47mrm/main.c
+@@ -73,3 +73,81 @@ BOOL WINAPI IsWellFormedTag( const WCHAR *tag )
+         p += len + 1;
+     }
+ }
++
++struct tag
++{
++    WCHAR language[9], script[5], region[4];
++};
++
++static void parse_tag( const WCHAR *str, struct tag *tag )
++{
++    static const WCHAR hant_regions[][3] = { L"TW", L"HK", L"MO" };
++    unsigned int len, i;
++
++    memset( tag, 0, sizeof(*tag) );
++    for (i = 0; *str; i++, str += len + (str[len] == '-'))
++    {
++        len = wcscspn( str, L"-" );
++        if (!i) memcpy( tag->language, str, len * sizeof(WCHAR) );
++        else if (len == 1) break;  /* extensions and private use */
++        else if (len == 4 && is_alpha( *str ) && !tag->script[0] && !tag->region[0])
++            memcpy( tag->script, str, len * sizeof(WCHAR) );
++        else if ((len == 2 || (len == 3 && !is_alpha( *str ))) && !tag->region[0])
++            memcpy( tag->region, str, len * sizeof(WCHAR) );
++    }
++
++    /* Chinese is written in two scripts and its tags often name only the region */
++    if (!wcsicmp( tag->language, L"zh" ) && !tag->script[0] && tag->region[0])
++    {
++        wcscpy( tag->script, L"Hans" );
++        for (i = 0; i < ARRAY_SIZE(hant_regions); i++)
++            if (!wcsicmp( tag->region, hant_regions[i] )) wcscpy( tag->script, L"Hant" );
++    }
++}
++
++/* Documented: 1.0 for the same language, 0.0 for no match. The steps in between are our own. */
++static double tag_distance( const WCHAR *str1, const WCHAR *str2 )
++{
++    struct tag tag1, tag2;
++
++    if (!wcsicmp( str1, str2 )) return 1.0;
++    parse_tag( str1, &tag1 );
++    parse_tag( str2, &tag2 );
++    if (wcsicmp( tag1.language, tag2.language )) return 0.0;
++    if (tag1.script[0] && tag2.script[0] && wcsicmp( tag1.script, tag2.script )) return 0.0;
++    if (!wcsicmp( tag1.region, tag2.region )) return 0.95;
++    if (!tag1.region[0] || !tag2.region[0]) return 0.9;
++    return 0.8;
++}
++
++/***********************************************************************
++ *           GetDistanceOfClosestLanguageInList (bcp47mrm.@)
++ */
++HRESULT WINAPI GetDistanceOfClosestLanguageInList( const WCHAR *language, const WCHAR *list, WCHAR delimiter,
++                                                   double *closest )
++{
++    WCHAR entry[LOCALE_NAME_MAX_LENGTH];
++    unsigned int len;
++
++    TRACE( "language %s, list %s, delimiter %#x, closest %p.\n", debugstr_w( language ), debugstr_w( list ),
++           delimiter, closest );
++
++    if (!closest) return E_INVALIDARG;
++    *closest = 0.0;
++    if (!list || !IsWellFormedTag( language )) return E_INVALIDARG;
++
++    while (*list)
++    {
++        for (len = 0; list[len] && list[len] != delimiter; len++) ;
++        if (len && len < ARRAY_SIZE(entry))
++        {
++            memcpy( entry, list, len * sizeof(WCHAR) );
++            entry[len] = 0;
++            if (IsWellFormedTag( entry )) *closest = max( *closest, tag_distance( language, entry ) );
++        }
++        list += len;
++        /* without a delimiter the entries are strings and an empty one ends the list */
++        if (*list || !delimiter) list++;
++    }
++    return *closest > 0.0 ? S_OK : HRESULT_FROM_WIN32( ERROR_NO_MATCH );
++}

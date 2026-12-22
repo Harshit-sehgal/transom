@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 12:10:58 +0530
+Subject: [PATCH] dcomp: Paint the colour brushes of Windows.UI.Composition.
+
+Menus of WinUI 3 get their background this way.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index e0f45578de0e7ee0d8b4eea5e487cbe01780fd12..8752135d990ff7d120a7d5de4325d53e8ab9cc1a 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -276,6 +276,7 @@ HRESULT create_rectangle_clip(IDCompositionRectangleClip **clip);
+ HRESULT create_matrix_transform(IDCompositionMatrixTransform **transform);
+ HRESULT create_matrix_transform_3d(IDCompositionMatrixTransform3D **transform);
+ BOOL dcomp_clip_get_rect(IUnknown *clip, D2D_RECT_F *rect);
++BOOL dcomp_clip_get_radius(IUnknown *clip, float radius[8]);
+ BOOL dcomp_transform_get_matrix(IUnknown *transform, D2D_MATRIX_3X2_F *matrix);
+ enum { DCOMP_TRANSFORM_TRANSLATE, DCOMP_TRANSFORM_SCALE, DCOMP_TRANSFORM_ROTATE, DCOMP_TRANSFORM_SKEW,
+        DCOMP_TRANSFORM_TRANSLATE_3D, DCOMP_TRANSFORM_SCALE_3D, DCOMP_TRANSFORM_ROTATE_3D };
+diff --git a/dlls/dcomp/dcomp_private_iface.idl b/dlls/dcomp/dcomp_private_iface.idl
+index 3e19e4c3159e7b9df6efdedd32fb6739537b6fea..bff11b9035edd60472a719dcbead8c34da5d5b7b 100644
+--- a/dlls/dcomp/dcomp_private_iface.idl
++++ b/dlls/dcomp/dcomp_private_iface.idl
+@@ -445,3 +445,17 @@ interface IWineDCompHwndSurface : IUnknown
+      * in any process publishes its frames through it. Not duplicated. */
+     HRESULT GetHandle([out] HANDLE *handle);
+ }
++
++/* Wine-internal.  A colour brush of Windows.UI.Composition (dlls/windows.ui.composition), for
++ * which DirectComposition has no public content: a rectangle of one colour, not premultiplied,
++ * of size + relative_size * (the size of the parent visual). */
++[
++    object,
++    uuid(7c2a90b4-51de-4f0f-9c63-8e1f5a2b7d90),
++    local,
++    pointer_default(unique)
++]
++interface IWineDCompSolidColor : IUnknown
++{
++    HRESULT GetFill([out] DWORD *argb, [out, size_is(2)] float *size, [out, size_is(2)] float *relative_size);
++}
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 6a68a16ac71f0b6ac99d95e3c84630d700490dde..fad0c51f6030ae9e3e1fd15863405085238a4241 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -689,9 +689,136 @@ done:
+     return d3d;
+ }
+ 
++/* What a visual inherits for a solid colour content (do_composite_solid()): the size that relative
++ * sizes refer to, and the nearest clip with rounded corners, in the coordinates of the target. */
++struct composite_parent
++{
++    float width, height;
++    BOOL rounded;
++    RECT round_rect;
++    float radius[8]; /* x/y for top-left, top-right, bottom-left, bottom-right */
++};
++
++/* How much of pixel x,y the rounded rectangle covers, 0.0 to 1.0. */
++static float dcomp_rounded_coverage(const struct composite_parent *parent, int x, int y)
++{
++    const RECT *r = &parent->round_rect;
++    float px = x + 0.5f, py = y + 0.5f, dx, dy;
++    unsigned int i;
++
++    for (i = 0; i < 4; ++i)
++    {
++        float rx = parent->radius[i * 2], ry = parent->radius[i * 2 + 1];
++
++        if (rx <= 0.0f || ry <= 0.0f) continue;
++        dx = (i & 1) ? px - (r->right - rx) : r->left + rx - px;
++        dy = (i & 2) ? py - (r->bottom - ry) : r->top + ry - py;
++        if (dx <= 0.0f || dy <= 0.0f) continue;
++        dx = sqrtf(dx * dx / (rx * rx) + dy * dy / (ry * ry));
++        return max(0.0f, min(1.0f, 0.5f - (dx - 1.0f) * min(rx, ry)));
++    }
++    return 1.0f;
++}
++
++static DWORD dcomp_premultiply(DWORD argb, float opacity)
++{
++    float alpha = (argb >> 24) * opacity;
++
++    return (DWORD)(alpha + 0.5f) << 24
++            | (DWORD)(((argb >> 16) & 0xff) * alpha / 255.0f + 0.5f) << 16
++            | (DWORD)(((argb >> 8) & 0xff) * alpha / 255.0f + 0.5f) << 8
++            | (DWORD)((argb & 0xff) * alpha / 255.0f + 0.5f);
++}
++
++/* ponytail: only solid colours get rounded corners, layers with pixels of their own are still cut
++ * square. XAML rounds those itself. */
++static void do_composite_solid(const struct composition_target *target, DWORD argb, float width, float height,
++                               const D2D_MATRIX_3X2_F *matrix, const RECT *clip, float opacity,
++                               const struct composite_parent *parent)
++{
++    RECT rect, bounds = {0, 0, target->back_size.cx, target->back_size.cy};
++    BOOL rounded = parent->rounded;
++    DWORD *bits, pixel;
++    int x, y, w, h;
++
++    dcomp_transform_rect(matrix, 0.0f, 0.0f, width, height, &rect);
++    if (clip) IntersectRect(&rect, &rect, clip);
++    if (!IntersectRect(&rect, &rect, &bounds) || !(argb >> 24)) return;
++    opacity = max(0.0f, min(1.0f, opacity));
++    w = rect.right - rect.left;
++    h = rect.bottom - rect.top;
++
++    if (dcomp_gpu_enabled() && !target->remote)
++    {
++        struct composition_target *gpu_target = (struct composition_target *)target;
++        D3D11_TEXTURE2D_DESC desc = {1, 1, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
++                D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE};
++        D3D11_SUBRESOURCE_DATA data = {0};
++        ID3D11Texture2D *texture;
++        ID3D11Device *device;
++        HRESULT hr;
++
++        if (!target->gpu)
++        {
++            /* see do_composite_dxgi_surface() */
++            if (!(device = dcomp_device_surface_d3d_device(impl_from_IDCompositionDevice(target->device)))) return;
++            hr = dcomp_gpu_begin_frame(gpu_target, device, &target->back_size);
++            if (SUCCEEDED(hr)) dcomp_gpu_pin(gpu_target);
++            ID3D11Device_Release(device);
++        }
++        else hr = dcomp_gpu_begin_frame(gpu_target, NULL, &target->back_size);
++        if (FAILED(hr) || !(device = dcomp_gpu_device(gpu_target))) return;
++
++        /* one pixel is enough, unless the corners are round */
++        if (rounded)
++        {
++            desc.Width = w;
++            desc.Height = h;
++        }
++        if (!(bits = malloc((size_t)desc.Width * desc.Height * 4))) return;
++        if (rounded)
++        {
++            for (y = 0; y < h; ++y)
++                for (x = 0; x < w; ++x)
++                    bits[(size_t)y * w + x] = dcomp_premultiply(argb,
++                            dcomp_rounded_coverage(parent, rect.left + x, rect.top + y));
++        }
++        else bits[0] = dcomp_premultiply(argb, 1.0f);
++        data.pSysMem = bits;
++        data.SysMemPitch = desc.Width * 4;
++        if (SUCCEEDED(hr = ID3D11Device_CreateTexture2D(device, &desc, &data, &texture)))
++        {
++            dcomp_gpu_draw(gpu_target, texture, 0, &rect, clip, opacity);
++            ID3D11Texture2D_Release(texture);
++        }
++        else ERR("Failed to create a %ux%u colour texture, hr %#lx.\n", desc.Width, desc.Height, hr);
++        free(bits);
++        return;
++    }
++
++    if (!target->back_bits) return;
++    GdiFlush();
++    for (y = rect.top; y < rect.bottom; ++y)
++    {
++        bits = (DWORD *)target->back_bits + (size_t)y * target->back_size.cx;
++        for (x = rect.left; x < rect.right; ++x)
++        {
++            DWORD dst = bits[x], inverse, i;
++
++            pixel = dcomp_premultiply(argb, opacity * (rounded ? dcomp_rounded_coverage(parent, x, y) : 1.0f));
++            inverse = 255 - (pixel >> 24);
++            for (i = 0; i < 32; i += 8)
++                pixel += ((((dst >> i) & 0xff) * inverse + 127) / 255) << i;
++            bits[x] = pixel;
++        }
++    }
++}
++
+ static HRESULT do_composite(const struct composition_target *target, struct composition_visual *visual,
+-                            const D2D_MATRIX_3X2_F *parent_matrix, const RECT *parent_clip, float parent_opacity)
++                            const D2D_MATRIX_3X2_F *parent_matrix, const RECT *parent_clip, float parent_opacity,
++                            const struct composite_parent *parent)
+ {
++    struct composite_parent self = *parent;
+     struct composition_visual *child_visual;
+     IDXGISurface *dxgi_surface = NULL;
+     D2D_MATRIX_3X2_F matrix, content_matrix, swapchain_matrix;
+@@ -719,14 +846,25 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+         clip = &clip_rect;
+         if (IsRectEmpty(clip))
+             return S_OK;
++        if (!visual->has_clip_rect && dcomp_clip_get_radius(visual->clip_object, self.radius))
++        {
++            unsigned int i;
++
++            self.rounded = TRUE;
++            dcomp_transform_rect(&matrix, clip_f.left, clip_f.top, clip_f.right, clip_f.bottom, &self.round_rect);
++            for (i = 0; i < 8; ++i)
++                self.radius[i] *= fabsf((i & 1) ? matrix._22 : matrix._11);
++        }
+     }
++    self.width = visual->size_x + visual->relative_size_x * parent->width;
++    self.height = visual->size_y + visual->relative_size_y * parent->height;
+ 
+     if (visual->shared_visual_handle)
+     {
+         struct dcomp_remote_frame frame;
+         struct composition_visual *root = dcomp_shared_visual_resolve(visual, &frame);
+         if (root)
+-            do_composite(target, root, &matrix, clip, opacity);
++            do_composite(target, root, &matrix, clip, opacity, &self);
+         else if (frame.pixels)
+             do_composite_remote_frame(target, visual, &frame, &matrix, clip, opacity);
+     }
+@@ -786,6 +924,15 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+         {
+             /* the window draws itself (surface.c create_surface_from_hwnd()) */
+         }
++        else if (IsEqualGUID(&visual->content_iid, &IID_IWineDCompSolidColor))
++        {
++            float size[2], relative_size[2];
++            DWORD argb;
++
++            IWineDCompSolidColor_GetFill((IWineDCompSolidColor *)visual->content, &argb, size, relative_size);
++            do_composite_solid(target, argb, size[0] + relative_size[0] * parent->width,
++                    size[1] + relative_size[1] * parent->height, &matrix, clip, opacity, &self);
++        }
+         else
+         {
+             FIXME("content_iid %s is unsupported.\n", wine_dbgstr_guid(&visual->content_iid));
+@@ -801,7 +948,7 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+ 
+     LIST_FOR_EACH_ENTRY(child_visual, &visual->child_visuals, struct composition_visual, entry)
+     {
+-        do_composite(target, child_visual, &matrix, clip, opacity);
++        do_composite(target, child_visual, &matrix, clip, opacity, &self);
+     }
+ 
+     return S_OK;
+@@ -813,6 +960,7 @@ static void dcomp_composite_embedded_children(const struct composition_target *t
+ static void dcomp_composite_embedded_window(const struct composition_target *target, HWND hwnd, const RECT *clip)
+ {
+     static const BOOL layers[] = {FALSE, TRUE};
++    struct composite_parent parent = {0};
+     struct composition_target *child;
+     D2D_MATRIX_3X2_F matrix;
+     unsigned int i;
+@@ -823,11 +971,13 @@ static void dcomp_composite_embedded_window(const struct composition_target *tar
+     matrix = dcomp_identity_matrix;
+     matrix._31 = rect.left;
+     matrix._32 = rect.top;
++    parent.width = rect.right - rect.left;
++    parent.height = rect.bottom - rect.top;
+     if (!IntersectRect(&rect, &rect, clip)) return;
+     for (i = 0; i < ARRAY_SIZE(layers); ++i)
+     {
+         if ((child = dcomp_window_target(hwnd, layers[i])) && child->root && dcomp_target_get_host(child) == target)
+-            do_composite(target, impl_from_IDCompositionVisual(child->root), &matrix, &rect, 1.0f);
++            do_composite(target, impl_from_IDCompositionVisual(child->root), &matrix, &rect, 1.0f, &parent);
+     }
+     dcomp_composite_embedded_children(target, hwnd, &rect);
+ }
+@@ -844,11 +994,12 @@ static void dcomp_composite_embedded_children(const struct composition_target *t
+ /* Compose a window target: its own tree, then, bottom to top, the targets it hosts. */
+ static HRESULT do_composite_window(const struct composition_target *target, const SIZE *size)
+ {
++    struct composite_parent parent = {size->cx, size->cy};
+     RECT client = {0, 0, size->cx, size->cy};
+     HWND hwnd = target->hwnd;
+     HRESULT hr;
+ 
+-    if (FAILED(hr = do_composite(target, impl_from_IDCompositionVisual(target->root), &dcomp_identity_matrix, NULL, 1.0f)))
++    if (FAILED(hr = do_composite(target, impl_from_IDCompositionVisual(target->root), &dcomp_identity_matrix, NULL, 1.0f, &parent)))
+         return hr;
+     /* the target's own tree decides which device the compositor lives on */
+     if (dcomp_gpu_enabled() && !target->gpu) return hr;
+@@ -970,6 +1121,7 @@ static void dcomp_visual_tree_bounds(struct composition_visual *visual, const D2
+ static BOOL dcomp_remote_compose(struct composition_target *target)
+ {
+     struct composition_visual *root = impl_from_IDCompositionVisual(target->root);
++    struct composite_parent parent = {0}; /* ponytail: the size is in the other process, relative sizes are 0 */
+     D2D_MATRIX_3X2_F matrix = dcomp_identity_matrix;
+     RECT bounds = {0};
+     POINT offset = {0};
+@@ -993,7 +1145,7 @@ static BOOL dcomp_remote_compose(struct composition_target *target)
+     memset(target->back_bits, 0, (size_t)size.cx * size.cy * 4);
+     matrix._31 = (float)-offset.x;
+     matrix._32 = (float)-offset.y;
+-    if (FAILED(target->last_composite_hr = do_composite(target, root, &matrix, NULL, 1.0f)))
++    if (FAILED(target->last_composite_hr = do_composite(target, root, &matrix, NULL, 1.0f, &parent)))
+         return FALSE;
+     return dcomp_remote_publish(target, target->back_bits, &size, &offset);
+ }
+diff --git a/dlls/dcomp/transform.c b/dlls/dcomp/transform.c
+index aa2566f02a5155e6dca6e19d32b3c13048fffc16..f6d6232e14ee705c049a4e71f2efb2225498a210 100644
+--- a/dlls/dcomp/transform.c
++++ b/dlls/dcomp/transform.c
+@@ -174,12 +174,22 @@ BOOL dcomp_clip_get_rect(IUnknown *unknown, D2D_RECT_F *rect)
+         return FALSE;
+     clip = impl_from_IDCompositionRectangleClip((IDCompositionRectangleClip *)unknown);
+     *rect = clip->rect;
+-    if (clip->radius[0] || clip->radius[1] || clip->radius[2] || clip->radius[3]
+-            || clip->radius[4] || clip->radius[5] || clip->radius[6] || clip->radius[7])
+-        WARN("Rounded corners are ignored.\n");
+     return TRUE;
+ }
+ 
++/* The corner radii (in the order of struct composition_rectangle_clip), FALSE for square corners. */
++BOOL dcomp_clip_get_radius(IUnknown *unknown, float radius[8])
++{
++    static const float square[8];
++    struct composition_rectangle_clip *clip;
++
++    if (!unknown || ((IDCompositionRectangleClip *)unknown)->lpVtbl != &rectangle_clip_vtbl)
++        return FALSE;
++    clip = impl_from_IDCompositionRectangleClip((IDCompositionRectangleClip *)unknown);
++    memcpy(radius, clip->radius, sizeof(clip->radius));
++    return memcmp(radius, square, sizeof(square));
++}
++
+ /* ---------------------------------------------------------------- 2D matrix transform */
+ 
+ struct composition_matrix_transform
+diff --git a/dlls/dcomp/visual.c b/dlls/dcomp/visual.c
+index e5ca62f949dc532d887450a536197c6b9b75e2b1..8a3f875b6759de7ff28d3df239bf04ec46c535b9 100644
+--- a/dlls/dcomp/visual.c
++++ b/dlls/dcomp/visual.c
+@@ -305,6 +305,7 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisualUnknown *i
+     ID2D1DeviceContext *device_context = NULL;
+     IWineDCompHandleSurface *handle_surface;
+     IWineDCompHwndSurface *hwnd_surface;
++    IWineDCompSolidColor *solid_color;
+     IDXGISwapChain1 *dxgi_swapchain;
+     IDCompositionSurface *suface;
+     IDXGIDevice *dxgi_device = NULL;
+@@ -412,6 +413,11 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisualUnknown *i
+                 ERR("Cannot duplicate the window's shared visual handle, error %lu.\n", GetLastError());
+             dcomp_remote_view_release(visual);
+         }
++        else if (SUCCEEDED(IUnknown_QueryInterface(content, &IID_IWineDCompSolidColor, (void **)&solid_color)))
++        {
++            iid = &IID_IWineDCompSolidColor;
++            IWineDCompSolidColor_Release(solid_color);
++        }
+         else
+         {
+             FIXME("Only IDXGISwapChain1 or IDCompositionSurface are currently supported.\n");
+diff --git a/dlls/windows.ui.composition/private.h b/dlls/windows.ui.composition/private.h
+index 5762a04b873dfd4101017c36735d9c341ab4f49f..aa3ae3018b8ad3143248697cbcaa2a5f0f644c72 100644
+--- a/dlls/windows.ui.composition/private.h
++++ b/dlls/windows.ui.composition/private.h
+@@ -126,6 +126,10 @@ struct IDCompositionDesktopDevicePartner
+ 
+ /* Compositor extension interfaces the App SDK's switcher proxy asks for.
+  * Answering the QI is enough; the methods are never reached at this tier. */
++/* How a colour brush reaches dlls/dcomp, which has no public content for one: pass an object with
++ * this interface (dlls/dcomp/dcomp_private_iface.idl) to IDCompositionVisual::SetContent(). */
++DEFINE_GUID(IID_IWineDCompSolidColor, 0x7c2a90b4,0x51de,0x4f0f,0x9c,0x63,0x8e,0x1f,0x5a,0x2b,0x7d,0x90);
++
+ DEFINE_GUID(IID_ICompositorPrivate,   0x509eab63,0x6a73,0x4493,0xb7,0xfe,0x80,0x00,0x6d,0xf8,0x79,0xc2);
+ DEFINE_GUID(IID_ICompositorPartner,   0x9cbd9312,0x070d,0x4588,0x9b,0xf3,0xbb,0xf5,0x28,0xcf,0x3e,0x84);
+ DEFINE_GUID(IID_ICompositorRestricted,0x36af3eb2,0x0371,0x49d7,0x9b,0xb8,0x9c,0x94,0x14,0xa9,0x22,0x9c);
+diff --git a/dlls/windows.ui.composition/visual.c b/dlls/windows.ui.composition/visual.c
+index 68acf194ec14016dd4203e37748073d68341a9a8..5ca09e233101b1f6d808cfdccee918ac99f0b120 100644
+--- a/dlls/windows.ui.composition/visual.c
++++ b/dlls/windows.ui.composition/visual.c
+@@ -586,6 +586,99 @@ static HRESULT WINAPI visual_put_offset( IVisual *iface, Vector3 value )
+     return visual_record_dcomp_result( "SetOffsetX/SetOffsetY", hr );
+ }
+ 
++/* The content of a sprite visual with a colour brush.  It never changes, so the composition thread
++ * can read it at any time; visual_update_fill() makes a new one. */
++typedef struct IWineDCompSolidColor IWineDCompSolidColor;
++struct IWineDCompSolidColorVtbl
++{
++    HRESULT (STDMETHODCALLTYPE *QueryInterface)( IWineDCompSolidColor *iface, REFIID iid, void **out );
++    ULONG (STDMETHODCALLTYPE *AddRef)( IWineDCompSolidColor *iface );
++    ULONG (STDMETHODCALLTYPE *Release)( IWineDCompSolidColor *iface );
++    HRESULT (STDMETHODCALLTYPE *GetFill)( IWineDCompSolidColor *iface, DWORD *argb, float *size, float *relative_size );
++};
++struct IWineDCompSolidColor
++{
++    const struct IWineDCompSolidColorVtbl *lpVtbl;
++};
++
++struct solid_color
++{
++    IWineDCompSolidColor IWineDCompSolidColor_iface;
++    LONG ref;
++    DWORD argb;
++    Vector2 size;
++    Vector2 relative_size;
++};
++
++static struct solid_color *impl_from_IWineDCompSolidColor( IWineDCompSolidColor *iface )
++{
++    return CONTAINING_RECORD( iface, struct solid_color, IWineDCompSolidColor_iface );
++}
++
++static ULONG STDMETHODCALLTYPE solid_color_AddRef( IWineDCompSolidColor *iface )
++{
++    return InterlockedIncrement( &impl_from_IWineDCompSolidColor( iface )->ref );
++}
++
++static ULONG STDMETHODCALLTYPE solid_color_Release( IWineDCompSolidColor *iface )
++{
++    struct solid_color *impl = impl_from_IWineDCompSolidColor( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT STDMETHODCALLTYPE solid_color_QueryInterface( IWineDCompSolidColor *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWineDCompSolidColor ))
++    {
++        solid_color_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static HRESULT STDMETHODCALLTYPE solid_color_GetFill( IWineDCompSolidColor *iface, DWORD *argb, float *size, float *relative_size )
++{
++    struct solid_color *impl = impl_from_IWineDCompSolidColor( iface );
++
++    *argb = impl->argb;
++    size[0] = impl->size.X;
++    size[1] = impl->size.Y;
++    relative_size[0] = impl->relative_size.X;
++    relative_size[1] = impl->relative_size.Y;
++    return S_OK;
++}
++
++static const struct IWineDCompSolidColorVtbl solid_color_vtbl =
++{
++    solid_color_QueryInterface,
++    solid_color_AddRef,
++    solid_color_Release,
++    solid_color_GetFill,
++};
++
++/* Give the dcomp visual the colour of the brush, in the size of the visual. */
++static void visual_update_fill( struct composition_visual *impl )
++{
++    struct solid_color *fill = NULL;
++
++    if (!impl->dcomp_visual || impl->kind != COMPOSITION_SPRITE_VISUAL) return;
++    if (impl->has_brush_color)
++    {
++        if (!(fill = calloc( 1, sizeof(*fill) ))) return;
++        fill->IWineDCompSolidColor_iface.lpVtbl = &solid_color_vtbl;
++        fill->ref = 1;
++        fill->argb = impl->brush_color.A << 24 | impl->brush_color.R << 16 | impl->brush_color.G << 8 | impl->brush_color.B;
++        fill->size = impl->size;
++        fill->relative_size = impl->relative_size_adjustment;
++    }
++    visual_record_dcomp_result( "SetContent", IDCompositionVisual2_SetContent( impl->dcomp_visual, (IUnknown *)fill ) );
++    if (fill) solid_color_Release( &fill->IWineDCompSolidColor_iface );
++}
++
+ /* No public IDCompositionVisual method sets opacity (IDCompositionVisual3, which
+  * Wine's dcomp does not implement, has SetOpacity).  FIXME: record-only. */
+ static HRESULT WINAPI visual_put_opacity( IVisual *iface, FLOAT value )
+@@ -601,10 +694,7 @@ static HRESULT WINAPI visual_put_opacity( IVisual *iface, FLOAT value )
+ /* dcompi!ExternalTargetImpl<DesktopWindowTarget>::EnsureSystemBackdropVisual
+  * (rva 0xc698b) calls this with the target's pixel size right after
+  * CreateSpriteVisual, and treats a failure as fatal (__LINE__ 0x182).
+- * dlls/dcomp has no public size property -- the private
+- * IDCompositionVisualUnknown slots 36/37 (SetSizeX/SetSizeY, named in
+- * survey/impl-presentation.md section 2.3) are declared only inside dlls/dcomp
+- * -- and do_composite() ignores the size anyway, so record it.  FIXME. */
++ * Only the fill of a sprite visual uses it. */
+ static HRESULT WINAPI visual_put_size( IVisual *iface, Vector2 value )
+ {
+     struct composition_visual *impl = impl_from_IVisual( iface );
+@@ -612,6 +702,7 @@ static HRESULT WINAPI visual_put_size( IVisual *iface, Vector2 value )
+     TRACE( "iface %p, value {%f, %f}.\n", iface, value.X, value.Y );
+ 
+     impl->size = value;
++    visual_update_fill( impl );
+     return S_OK;
+ }
+ 
+@@ -731,8 +822,8 @@ static const struct IVisualVtbl visual_vtbl =
+  * RelativeOffsetAdjustment, RelativeSizeAdjustment (order verified against the
+  * SDK projection's metadata).  The App SDK's ContentExternalBackdropLink::
+  * EnsureSystemBackdropVisual fail-fasts if a system Visual does not answer it.
+- * The values are stored only; the dcomp visual underneath has no relative
+- * layout, so they do not affect what is composed.
++ * The size adjustment counts for the fill of a sprite visual; the other values
++ * are stored only.
+  */
+ DEFINE_IINSPECTABLE( visual2, IVisual2, struct composition_visual, IVisual_iface )
+ 
+@@ -782,8 +873,8 @@ static HRESULT WINAPI visual2_put_RelativeSizeAdjustment( IVisual2 *iface, Vecto
+ {
+     struct composition_visual *impl = impl_from_IVisual2( iface );
+     TRACE( "iface %p, value (%f, %f).\n", iface, value.X, value.Y );
+-    if (value.X || value.Y) FIXME( "relative size adjustment (%f, %f) is stored but not applied.\n", value.X, value.Y );
+     impl->relative_size_adjustment = value;
++    visual_update_fill( impl );
+     return S_OK;
+ }
+ 
+@@ -856,24 +947,17 @@ static HRESULT WINAPI sprite_visual_get_Brush( ISpriteVisual *iface, ICompositio
+ }
+ 
+ /*
+- * FIXME: record-only.  Every brush is reduced to the one colour it would paint
++ * Every brush is reduced to the one colour it would paint
+  * (composition_brush_resolve_color(): a CompositionColorBrush's Color, or the
+  * colour an effect brush's graph resolves to -- the Mica fallback colour on the
+- * App SDK's crossfade brush), and that colour is kept in @brush_color.  Painting
+- * it would mean giving the dcomp visual a surface, but the desktop-device
+- * surface path of dlls/dcomp is still a stub (desktop_device_CreateSurface,
+- * device.c:1161) and IDCompositionDevice2::CreateSurfaceFactory needs a D3D
+- * rendering device, which the App SDK never hands to this compositor (it passes
+- * NULL to CreateInteropCompositor); DirectComposition has no colour-brush
+- * content of its own.  The only brushes the App SDK puts here are the Mica
+- * fallback colour and its crossfade, so the cost of getting this wrong is a
+- * missing tint, not a missing window.
++ * App SDK's crossfade brush), and dlls/dcomp paints that colour.
++ * FIXME: a later change of the colour of the brush is not seen.
+  */
+ static HRESULT WINAPI sprite_visual_put_Brush( ISpriteVisual *iface, ICompositionBrush *value )
+ {
+     struct composition_visual *impl = impl_from_ISpriteVisual( iface );
+ 
+-    FIXME( "iface %p, value %p semi-stub!\n", iface, value );
++    TRACE( "iface %p, value %p.\n", iface, value );
+ 
+     if (value) ICompositionBrush_AddRef( value );
+     if (impl->brush) ICompositionBrush_Release( impl->brush );
+@@ -885,6 +969,7 @@ static HRESULT WINAPI sprite_visual_put_Brush( ISpriteVisual *iface, ICompositio
+                impl->brush_color.R, impl->brush_color.G, impl->brush_color.B );
+     else
+         TRACE( "brush %p resolves to no colour (transparent).\n", value );
++    visual_update_fill( impl );
+     return S_OK;
+ }
+ 

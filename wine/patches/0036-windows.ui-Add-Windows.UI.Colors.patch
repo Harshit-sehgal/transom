@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 11:01:46 +0530
+Subject: [PATCH] windows.ui: Add Windows.UI.Colors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index 9f1e7875b6c5fac8056ab49c25bb0dbac8c24c9c..a87fc7aba6295b3a5261dea0548d39e28cd4e36f 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -4,6 +4,7 @@ IMPORTS = combase advapi32 user32
+ SOURCES = \
+ 	accessibilitysettings.c \
+ 	classes.idl \
++	colors.c \
+ 	corewindow.c \
+ 	fontweights.c \
+ 	inputpane.c \
+diff --git a/dlls/windows.ui/classes.idl b/dlls/windows.ui/classes.idl
+index f5bf47c8ccd257255a796e55106c2b92bd25671f..374e3c46c46f31c88763cb9f28e3a37d9369fa99 100644
+--- a/dlls/windows.ui/classes.idl
++++ b/dlls/windows.ui/classes.idl
+@@ -40,6 +40,10 @@ namespace Windows.Devices.Input {
+     runtimeclass KeyboardCapabilities;
+ }
+ 
++namespace Windows.UI {
++    runtimeclass Colors;
++}
++
+ namespace Windows.UI.Core {
+     runtimeclass CoreWindow;
+ }
+diff --git a/dlls/windows.ui/colors.c b/dlls/windows.ui/colors.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfdb824b71f5ac041a337aaa1dbedb07c72fb7f8
+--- /dev/null
++++ b/dlls/windows.ui/colors.c
+@@ -0,0 +1,284 @@
++/* WinRT Windows.UI.Colors Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++/* name, alpha, red, green, blue; in the order of the interface */
++#define COLORS \
++    X( AliceBlue, 0xff, 0xf0, 0xf8, 0xff ) \
++    X( AntiqueWhite, 0xff, 0xfa, 0xeb, 0xd7 ) \
++    X( Aqua, 0xff, 0x00, 0xff, 0xff ) \
++    X( Aquamarine, 0xff, 0x7f, 0xff, 0xd4 ) \
++    X( Azure, 0xff, 0xf0, 0xff, 0xff ) \
++    X( Beige, 0xff, 0xf5, 0xf5, 0xdc ) \
++    X( Bisque, 0xff, 0xff, 0xe4, 0xc4 ) \
++    X( Black, 0xff, 0x00, 0x00, 0x00 ) \
++    X( BlanchedAlmond, 0xff, 0xff, 0xeb, 0xcd ) \
++    X( Blue, 0xff, 0x00, 0x00, 0xff ) \
++    X( BlueViolet, 0xff, 0x8a, 0x2b, 0xe2 ) \
++    X( Brown, 0xff, 0xa5, 0x2a, 0x2a ) \
++    X( BurlyWood, 0xff, 0xde, 0xb8, 0x87 ) \
++    X( CadetBlue, 0xff, 0x5f, 0x9e, 0xa0 ) \
++    X( Chartreuse, 0xff, 0x7f, 0xff, 0x00 ) \
++    X( Chocolate, 0xff, 0xd2, 0x69, 0x1e ) \
++    X( Coral, 0xff, 0xff, 0x7f, 0x50 ) \
++    X( CornflowerBlue, 0xff, 0x64, 0x95, 0xed ) \
++    X( Cornsilk, 0xff, 0xff, 0xf8, 0xdc ) \
++    X( Crimson, 0xff, 0xdc, 0x14, 0x3c ) \
++    X( Cyan, 0xff, 0x00, 0xff, 0xff ) \
++    X( DarkBlue, 0xff, 0x00, 0x00, 0x8b ) \
++    X( DarkCyan, 0xff, 0x00, 0x8b, 0x8b ) \
++    X( DarkGoldenrod, 0xff, 0xb8, 0x86, 0x0b ) \
++    X( DarkGray, 0xff, 0xa9, 0xa9, 0xa9 ) \
++    X( DarkGreen, 0xff, 0x00, 0x64, 0x00 ) \
++    X( DarkKhaki, 0xff, 0xbd, 0xb7, 0x6b ) \
++    X( DarkMagenta, 0xff, 0x8b, 0x00, 0x8b ) \
++    X( DarkOliveGreen, 0xff, 0x55, 0x6b, 0x2f ) \
++    X( DarkOrange, 0xff, 0xff, 0x8c, 0x00 ) \
++    X( DarkOrchid, 0xff, 0x99, 0x32, 0xcc ) \
++    X( DarkRed, 0xff, 0x8b, 0x00, 0x00 ) \
++    X( DarkSalmon, 0xff, 0xe9, 0x96, 0x7a ) \
++    X( DarkSeaGreen, 0xff, 0x8f, 0xbc, 0x8f ) \
++    X( DarkSlateBlue, 0xff, 0x48, 0x3d, 0x8b ) \
++    X( DarkSlateGray, 0xff, 0x2f, 0x4f, 0x4f ) \
++    X( DarkTurquoise, 0xff, 0x00, 0xce, 0xd1 ) \
++    X( DarkViolet, 0xff, 0x94, 0x00, 0xd3 ) \
++    X( DeepPink, 0xff, 0xff, 0x14, 0x93 ) \
++    X( DeepSkyBlue, 0xff, 0x00, 0xbf, 0xff ) \
++    X( DimGray, 0xff, 0x69, 0x69, 0x69 ) \
++    X( DodgerBlue, 0xff, 0x1e, 0x90, 0xff ) \
++    X( Firebrick, 0xff, 0xb2, 0x22, 0x22 ) \
++    X( FloralWhite, 0xff, 0xff, 0xfa, 0xf0 ) \
++    X( ForestGreen, 0xff, 0x22, 0x8b, 0x22 ) \
++    X( Fuchsia, 0xff, 0xff, 0x00, 0xff ) \
++    X( Gainsboro, 0xff, 0xdc, 0xdc, 0xdc ) \
++    X( GhostWhite, 0xff, 0xf8, 0xf8, 0xff ) \
++    X( Gold, 0xff, 0xff, 0xd7, 0x00 ) \
++    X( Goldenrod, 0xff, 0xda, 0xa5, 0x20 ) \
++    X( Gray, 0xff, 0x80, 0x80, 0x80 ) \
++    X( Green, 0xff, 0x00, 0x80, 0x00 ) \
++    X( GreenYellow, 0xff, 0xad, 0xff, 0x2f ) \
++    X( Honeydew, 0xff, 0xf0, 0xff, 0xf0 ) \
++    X( HotPink, 0xff, 0xff, 0x69, 0xb4 ) \
++    X( IndianRed, 0xff, 0xcd, 0x5c, 0x5c ) \
++    X( Indigo, 0xff, 0x4b, 0x00, 0x82 ) \
++    X( Ivory, 0xff, 0xff, 0xff, 0xf0 ) \
++    X( Khaki, 0xff, 0xf0, 0xe6, 0x8c ) \
++    X( Lavender, 0xff, 0xe6, 0xe6, 0xfa ) \
++    X( LavenderBlush, 0xff, 0xff, 0xf0, 0xf5 ) \
++    X( LawnGreen, 0xff, 0x7c, 0xfc, 0x00 ) \
++    X( LemonChiffon, 0xff, 0xff, 0xfa, 0xcd ) \
++    X( LightBlue, 0xff, 0xad, 0xd8, 0xe6 ) \
++    X( LightCoral, 0xff, 0xf0, 0x80, 0x80 ) \
++    X( LightCyan, 0xff, 0xe0, 0xff, 0xff ) \
++    X( LightGoldenrodYellow, 0xff, 0xfa, 0xfa, 0xd2 ) \
++    X( LightGreen, 0xff, 0x90, 0xee, 0x90 ) \
++    X( LightGray, 0xff, 0xd3, 0xd3, 0xd3 ) \
++    X( LightPink, 0xff, 0xff, 0xb6, 0xc1 ) \
++    X( LightSalmon, 0xff, 0xff, 0xa0, 0x7a ) \
++    X( LightSeaGreen, 0xff, 0x20, 0xb2, 0xaa ) \
++    X( LightSkyBlue, 0xff, 0x87, 0xce, 0xfa ) \
++    X( LightSlateGray, 0xff, 0x77, 0x88, 0x99 ) \
++    X( LightSteelBlue, 0xff, 0xb0, 0xc4, 0xde ) \
++    X( LightYellow, 0xff, 0xff, 0xff, 0xe0 ) \
++    X( Lime, 0xff, 0x00, 0xff, 0x00 ) \
++    X( LimeGreen, 0xff, 0x32, 0xcd, 0x32 ) \
++    X( Linen, 0xff, 0xfa, 0xf0, 0xe6 ) \
++    X( Magenta, 0xff, 0xff, 0x00, 0xff ) \
++    X( Maroon, 0xff, 0x80, 0x00, 0x00 ) \
++    X( MediumAquamarine, 0xff, 0x66, 0xcd, 0xaa ) \
++    X( MediumBlue, 0xff, 0x00, 0x00, 0xcd ) \
++    X( MediumOrchid, 0xff, 0xba, 0x55, 0xd3 ) \
++    X( MediumPurple, 0xff, 0x93, 0x70, 0xdb ) \
++    X( MediumSeaGreen, 0xff, 0x3c, 0xb3, 0x71 ) \
++    X( MediumSlateBlue, 0xff, 0x7b, 0x68, 0xee ) \
++    X( MediumSpringGreen, 0xff, 0x00, 0xfa, 0x9a ) \
++    X( MediumTurquoise, 0xff, 0x48, 0xd1, 0xcc ) \
++    X( MediumVioletRed, 0xff, 0xc7, 0x15, 0x85 ) \
++    X( MidnightBlue, 0xff, 0x19, 0x19, 0x70 ) \
++    X( MintCream, 0xff, 0xf5, 0xff, 0xfa ) \
++    X( MistyRose, 0xff, 0xff, 0xe4, 0xe1 ) \
++    X( Moccasin, 0xff, 0xff, 0xe4, 0xb5 ) \
++    X( NavajoWhite, 0xff, 0xff, 0xde, 0xad ) \
++    X( Navy, 0xff, 0x00, 0x00, 0x80 ) \
++    X( OldLace, 0xff, 0xfd, 0xf5, 0xe6 ) \
++    X( Olive, 0xff, 0x80, 0x80, 0x00 ) \
++    X( OliveDrab, 0xff, 0x6b, 0x8e, 0x23 ) \
++    X( Orange, 0xff, 0xff, 0xa5, 0x00 ) \
++    X( OrangeRed, 0xff, 0xff, 0x45, 0x00 ) \
++    X( Orchid, 0xff, 0xda, 0x70, 0xd6 ) \
++    X( PaleGoldenrod, 0xff, 0xee, 0xe8, 0xaa ) \
++    X( PaleGreen, 0xff, 0x98, 0xfb, 0x98 ) \
++    X( PaleTurquoise, 0xff, 0xaf, 0xee, 0xee ) \
++    X( PaleVioletRed, 0xff, 0xdb, 0x70, 0x93 ) \
++    X( PapayaWhip, 0xff, 0xff, 0xef, 0xd5 ) \
++    X( PeachPuff, 0xff, 0xff, 0xda, 0xb9 ) \
++    X( Peru, 0xff, 0xcd, 0x85, 0x3f ) \
++    X( Pink, 0xff, 0xff, 0xc0, 0xcb ) \
++    X( Plum, 0xff, 0xdd, 0xa0, 0xdd ) \
++    X( PowderBlue, 0xff, 0xb0, 0xe0, 0xe6 ) \
++    X( Purple, 0xff, 0x80, 0x00, 0x80 ) \
++    X( Red, 0xff, 0xff, 0x00, 0x00 ) \
++    X( RosyBrown, 0xff, 0xbc, 0x8f, 0x8f ) \
++    X( RoyalBlue, 0xff, 0x41, 0x69, 0xe1 ) \
++    X( SaddleBrown, 0xff, 0x8b, 0x45, 0x13 ) \
++    X( Salmon, 0xff, 0xfa, 0x80, 0x72 ) \
++    X( SandyBrown, 0xff, 0xf4, 0xa4, 0x60 ) \
++    X( SeaGreen, 0xff, 0x2e, 0x8b, 0x57 ) \
++    X( SeaShell, 0xff, 0xff, 0xf5, 0xee ) \
++    X( Sienna, 0xff, 0xa0, 0x52, 0x2d ) \
++    X( Silver, 0xff, 0xc0, 0xc0, 0xc0 ) \
++    X( SkyBlue, 0xff, 0x87, 0xce, 0xeb ) \
++    X( SlateBlue, 0xff, 0x6a, 0x5a, 0xcd ) \
++    X( SlateGray, 0xff, 0x70, 0x80, 0x90 ) \
++    X( Snow, 0xff, 0xff, 0xfa, 0xfa ) \
++    X( SpringGreen, 0xff, 0x00, 0xff, 0x7f ) \
++    X( SteelBlue, 0xff, 0x46, 0x82, 0xb4 ) \
++    X( Tan, 0xff, 0xd2, 0xb4, 0x8c ) \
++    X( Teal, 0xff, 0x00, 0x80, 0x80 ) \
++    X( Thistle, 0xff, 0xd8, 0xbf, 0xd8 ) \
++    X( Tomato, 0xff, 0xff, 0x63, 0x47 ) \
++    X( Transparent, 0x00, 0xff, 0xff, 0xff ) \
++    X( Turquoise, 0xff, 0x40, 0xe0, 0xd0 ) \
++    X( Violet, 0xff, 0xee, 0x82, 0xee ) \
++    X( Wheat, 0xff, 0xf5, 0xde, 0xb3 ) \
++    X( White, 0xff, 0xff, 0xff, 0xff ) \
++    X( WhiteSmoke, 0xff, 0xf5, 0xf5, 0xf5 ) \
++    X( Yellow, 0xff, 0xff, 0xff, 0x00 ) \
++    X( YellowGreen, 0xff, 0x9a, 0xcd, 0x32 )
++
++struct colors_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IColorsStatics IColorsStatics_iface;
++};
++
++static inline struct colors_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct colors_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct colors_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IColorsStatics ))
++    {
++        *out = &impl->IColorsStatics_iface;
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Colors,
++                                ARRAY_SIZE(RuntimeClass_Windows_UI_Colors) - 1, class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* the class has only static members */
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( colors_statics, IColorsStatics, struct colors_statics, IActivationFactory_iface )
++
++#define X( name, a, r, g, b ) \
++static HRESULT WINAPI colors_statics_get_##name( IColorsStatics *iface, Color *value ) \
++{ \
++    static const Color color = { a, r, g, b }; \
++    TRACE( "iface %p, value %p.\n", iface, value ); \
++    *value = color; \
++    return S_OK; \
++}
++COLORS
++#undef X
++
++static const struct IColorsStaticsVtbl colors_statics_vtbl =
++{
++    colors_statics_QueryInterface,
++    colors_statics_AddRef,
++    colors_statics_Release,
++    /* IInspectable methods */
++    colors_statics_GetIids,
++    colors_statics_GetRuntimeClassName,
++    colors_statics_GetTrustLevel,
++    /* IColorsStatics methods */
++#define X( name, a, r, g, b ) colors_statics_get_##name,
++    COLORS
++#undef X
++};
++
++static struct colors_statics colors_statics =
++{
++    { &factory_vtbl },
++    { &colors_statics_vtbl },
++};
++
++IActivationFactory *colors_factory = &colors_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index 62b7b4ccd12dde6626a79e2d647bf8e388fca35e..435afe529138fab6b581964cf4fba0c27a407952 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -50,6 +50,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_ViewManagement_InputPane ))
+         IActivationFactory_QueryInterface( inputpane_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Colors ))
++        IActivationFactory_QueryInterface( colors_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreWindow ))
+         IActivationFactory_QueryInterface( corewindow_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index 6e386084cad9c84088f02b1058c380aba2df6b71..22e06413683da52b35f62b9db42d56d1394e929d 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -51,6 +51,7 @@ extern IActivationFactory *inputpane_factory;
+ extern IActivationFactory *jumplist_factory;
+ extern IActivationFactory *keyboardcapabilities_factory;
+ extern IActivationFactory *corewindow_factory;
++extern IActivationFactory *colors_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \

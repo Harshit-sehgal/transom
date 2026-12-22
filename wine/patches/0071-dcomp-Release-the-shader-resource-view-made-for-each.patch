@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 07:47:10 +0530
+Subject: [PATCH] dcomp: Release the shader resource view made for each drawn
+ texture.
+
+The compositor made one view per draw and only unbound it, so every frame leaked a view and the texture memory it
+holds (about 4 MB a minute on an idle Dia window, 16 MB with software rendering).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/gpu.c b/dlls/dcomp/gpu.c
+index 13aa3b111e9e72cec4a5982d3d310b52559e0ee4..ac1836f40b7bf7a53ed0e6c21d54ca67298f3dd3 100644
+--- a/dlls/dcomp/gpu.c
++++ b/dlls/dcomp/gpu.c
+@@ -699,6 +699,8 @@ void dcomp_gpu_draw(struct composition_target *target, ID3D11Texture2D *texture,
+     ID3D11DeviceContext_RSSetScissorRects(gpu->deferred, 1, &scissor);
+     ID3D11DeviceContext_PSSetShaderResources(gpu->deferred, 0, 1, &srv);
+     ID3D11DeviceContext_Draw(gpu->deferred, 4, 0);
++    /* the recorded frame holds its own reference to the view */
++    ID3D11ShaderResourceView_Release(srv);
+     srv = NULL;
+     ID3D11DeviceContext_PSSetShaderResources(gpu->deferred, 0, 1, &srv);
+     ID3D11Texture2D_Release(own);

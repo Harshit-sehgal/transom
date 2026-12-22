@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 16:12:52 +0530
+Subject: [PATCH] winex11: Make sure that the X server attached our shared
+ memory segment.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index d65b98d13251994fc9176fc6eb552f8abc07f42c..0ed5ccf5158ba8b46088a3338d321c7a22147749 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1622,13 +1622,23 @@ static XImage *create_shm_image( const XVisualInfo *vis, int width, int height,
+     shminfo->shmaddr = shmat( shminfo->shmid, 0, 0 );
+     if (shminfo->shmaddr != (char *)-1)
+     {
++        struct shmid_ds info;
+         BOOL ok;
+ 
+         shminfo->readOnly = True;
+         X11DRV_expect_error( gdi_display, xshm_error_handler, NULL );
+         ok = (XShmAttach( gdi_display, shminfo ) != 0);
+         XSync( gdi_display, False );
+-        if (!X11DRV_check_error() && ok)
++        if (X11DRV_check_error()) ok = FALSE;
++        /* in a sandbox with its own IPC namespace the server may find somebody else's segment under this id,
++         * so make sure that it is attached to ours */
++        if (ok && (shmctl( shminfo->shmid, IPC_STAT, &info ) || info.shm_nattch < 2))
++        {
++            WARN( "server attached a different segment, not using shared memory\n" );
++            XShmDetach( gdi_display, shminfo );
++            ok = FALSE;
++        }
++        if (ok)
+         {
+             image->data = shminfo->shmaddr;
+             shmctl( shminfo->shmid, IPC_RMID, 0 );

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 15:06:03 +0530
+Subject: [PATCH] combase: Forward the OLE clipboard functions to ole32.
+
+WinUI's text controls look them up here. Without them they fall back to delayed rendering in a window that never answers, so copied text was lost.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/combase/combase.spec b/dlls/combase/combase.spec
+index a5d4a6ffab3cecf097f743b658469fd70502fd2a..28dfdeb107b9fcdbae11f7acafbe2aa348714c13 100644
+--- a/dlls/combase/combase.spec
++++ b/dlls/combase/combase.spec
+@@ -283,6 +283,13 @@
+ @ stub NdrExtStubInitialize
+ @ stub NdrOleDllGetClassObject
+ @ stub NdrpFindInterface
++# WinUI's text controls look these up here
++@ stdcall OleFlushClipboard() ole32.OleFlushClipboard
++@ stdcall OleGetClipboard(ptr) ole32.OleGetClipboard
++@ stdcall OleInitialize(ptr) ole32.OleInitialize
++@ stdcall OleIsCurrentClipboard(ptr) ole32.OleIsCurrentClipboard
++@ stdcall OleSetClipboard(ptr) ole32.OleSetClipboard
++@ stdcall OleUninitialize() ole32.OleUninitialize
+ @ stdcall ProgIDFromCLSID(ptr ptr)
+ @ stdcall PropVariantClear(ptr)
+ @ stdcall PropVariantCopy(ptr ptr)

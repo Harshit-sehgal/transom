@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 00:50:00 +0530
+Subject: [PATCH] ntdll: Open files by their \Device\HarddiskVolume name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d99a9a1033db07a9ec49b18df33b89def9f8bcc8..9d81ae07bd4fd3f92ad6394d255a23b40745beab 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -4032,6 +4032,60 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
+     nt_name->Buffer[len - 1] = 0;
+ }
+ 
++/***********************************************************************
++ *           get_volume_redirect
++ *
++ * Replace the \\Device\\HarddiskVolume<n> that GetFinalPathNameByHandle( VOLUME_NAME_NT ) and QueryDosDevice()
++ * return, also after \\??\\GLOBALROOT, with the drive it belongs to: the volume devices can't open files.
++ */
++static void get_volume_redirect( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redir )
++{
++    static const WCHAR globalrootW[] = {'\\','?','?','\\','G','L','O','B','A','L','R','O','O','T'};
++    static const WCHAR volumeW[] = {'\\','D','e','v','i','c','e','\\','H','a','r','d','d','i','s','k','V','o','l','u','m','e'};
++    const WCHAR *name = attr->ObjectName->Buffer;
++    ULONG i, len = attr->ObjectName->Length / sizeof(WCHAR), vol_len;
++    WCHAR driveW[] = {'\\','?','?','\\','A',':',0}, buffer[64];
++    UNICODE_STRING str, target;
++    OBJECT_ATTRIBUTES link_attr;
++    HANDLE handle;
++
++    if (attr->RootDirectory) return;
++    if (len > ARRAY_SIZE(globalrootW) && !wcsnicmp( name, globalrootW, ARRAY_SIZE(globalrootW) ))
++    {
++        name += ARRAY_SIZE(globalrootW);
++        len -= ARRAY_SIZE(globalrootW);
++    }
++    if (len <= ARRAY_SIZE(volumeW) || wcsnicmp( name, volumeW, ARRAY_SIZE(volumeW) )) return;
++    for (vol_len = ARRAY_SIZE(volumeW); vol_len < len && name[vol_len] != '\\'; vol_len++) /* nothing */;
++    if (vol_len == len) return;  /* the volume itself */
++
++    for (i = 0; i < MAX_DOS_DRIVES; i++)
++    {
++        NTSTATUS status;
++
++        driveW[4] = 'A' + i;
++        init_unicode_string( &str, driveW );
++        InitializeObjectAttributes( &link_attr, &str, OBJ_CASE_INSENSITIVE, 0, NULL );
++        if (NtOpenSymbolicLinkObject( &handle, SYMBOLIC_LINK_QUERY, &link_attr )) continue;
++        target.Buffer = buffer;
++        target.Length = 0;
++        target.MaximumLength = sizeof(buffer);
++        status = NtQuerySymbolicLinkObject( handle, &target, NULL );
++        NtClose( handle );
++        if (status || target.Length != vol_len * sizeof(WCHAR) || wcsnicmp( buffer, name, vol_len )) continue;
++
++        len -= vol_len;
++        redir->Length = (ARRAY_SIZE(driveW) - 1 + len) * sizeof(WCHAR);
++        redir->MaximumLength = redir->Length + sizeof(WCHAR);
++        if (!(redir->Buffer = malloc( redir->MaximumLength ))) return;
++        memcpy( redir->Buffer, driveW, sizeof(driveW) - sizeof(WCHAR) );
++        memcpy( redir->Buffer + ARRAY_SIZE(driveW) - 1, name + vol_len, len * sizeof(WCHAR) );
++        redir->Buffer[redir->Length / sizeof(WCHAR)] = 0;
++        attr->ObjectName = redir;
++        return;
++    }
++}
++
+ /***********************************************************************
+  *           get_nt_and_unix_names
+  *
+@@ -4077,7 +4131,13 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
+     else
+     {
+ #ifndef _WIN64
++        WCHAR *prev;
++#endif
++        get_volume_redirect( attr, nt_name );
++#ifndef _WIN64
++        prev = nt_name->Buffer;
+         get_redirect( attr, nt_name );
++        if (prev != nt_name->Buffer) free( prev );
+ #endif
+         status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
+     }

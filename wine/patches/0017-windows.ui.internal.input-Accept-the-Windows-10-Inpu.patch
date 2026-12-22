@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 06:00:37 +0530
+Subject: [PATCH] windows.ui.internal.input: Accept the Windows 10 InputSite
+ interface ids.
+
+
+diff --git a/dlls/windows.ui.internal.input/inputsite.c b/dlls/windows.ui.internal.input/inputsite.c
+index 0cc1ea1fb7f670ee4cb5724119fbe65f9eb70f24..90be855a3baf251dbe4cc08fc314ddc8a79535ac 100644
+--- a/dlls/windows.ui.internal.input/inputsite.c
++++ b/dlls/windows.ui.internal.input/inputsite.c
+@@ -121,6 +121,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(inputsite);
+  * the site itself is enough. */
+ DEFINE_GUID(IID_input_object, 0xcfb32fa7,0x5399,0x5f3d,0x82,0xba,0x96,0x41,0xf1,0x06,0xff,0xcd);
+ 
++/* Windows 10's ids for the statics (same single method) and the site's default interface, as measured by
++ * the WineExplorer project; a FrameworkUdk that finds no system copy of itself asks for these. */
++DEFINE_GUID(IID_IInputSiteStatics_win10, 0x8ca0442d,0xae80,0x47b0,0xaf,0x23,0x81,0x3f,0xc1,0xda,0x9c,0xd0);
++DEFINE_GUID(IID_input_site_win10, 0xf77d91d0,0x46ca,0x4464,0x99,0xc1,0x89,0x02,0xae,0xd1,0x76,0x80);
++
+ /*
+  * ActivationConfigurationInputObject instance.
+  *
+@@ -311,6 +316,7 @@ static HRESULT WINAPI site_QueryInterface( IInspectable *iface, REFIID iid, void
+     if (IsEqualGUID( iid, &IID_IUnknown )
+             || IsEqualGUID( iid, &IID_IInspectable )
+             || IsEqualGUID( iid, &IID_IAgileObject )
++            || IsEqualGUID( iid, &IID_input_site_win10 )
+             || IsEqualGUID( iid, &IID_input_object ))
+     {
+         IInspectable_AddRef( (*(IInspectable **)out = &impl->IInspectable_iface) );
+@@ -423,7 +429,7 @@ static HRESULT WINAPI site_factory_QueryInterface( IActivationFactory *iface, RE
+         return S_OK;
+     }
+ 
+-    if (IsEqualGUID( iid, &IID_IInputSiteStatics ))
++    if (IsEqualGUID( iid, &IID_IInputSiteStatics ) || IsEqualGUID( iid, &IID_IInputSiteStatics_win10 ))
+     {
+         IInspectable_AddRef( (*(IInspectable **)out = (IInspectable *)&impl->IInputSiteStatics_iface) );
+         return S_OK;

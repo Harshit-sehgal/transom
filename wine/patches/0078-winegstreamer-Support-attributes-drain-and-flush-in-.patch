@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 10:40:35 +0530
+Subject: [PATCH] winegstreamer: Support attributes, drain and flush in the AAC
+ decoder.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/winegstreamer/aac_decoder.c b/dlls/winegstreamer/aac_decoder.c
+index d56d9329a04229bb76bd77d0a99666a1199fde3a..0ecf9a24fd3ae6b5e4ff3dddb90acd25b5469a04 100644
+--- a/dlls/winegstreamer/aac_decoder.c
++++ b/dlls/winegstreamer/aac_decoder.c
+@@ -65,6 +65,7 @@ struct aac_decoder
+ 
+     IMFMediaType *input_type;
+     IMFMediaType *output_type;
++    IMFAttributes *attributes;
+ 
+     wg_transform_t wg_transform;
+     struct wg_sample_queue *wg_sample_queue;
+@@ -131,6 +132,7 @@ static ULONG WINAPI transform_Release(IMFTransform *iface)
+         if (decoder->output_type)
+             IMFMediaType_Release(decoder->output_type);
+         wg_sample_queue_destroy(decoder->wg_sample_queue);
++        IMFAttributes_Release(decoder->attributes);
+         free(decoder);
+     }
+ 
+@@ -191,8 +193,15 @@ static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD i
+ 
+ static HRESULT WINAPI transform_GetAttributes(IMFTransform *iface, IMFAttributes **attributes)
+ {
++    struct aac_decoder *decoder = impl_from_IMFTransform(iface);
++
+     TRACE("iface %p, attributes %p.\n", iface, attributes);
+-    return E_NOTIMPL;
++
++    if (!attributes)
++        return E_POINTER;
++
++    IMFAttributes_AddRef((*attributes = decoder->attributes));
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI transform_GetInputStreamAttributes(IMFTransform *iface, DWORD id, IMFAttributes **attributes)
+@@ -524,8 +533,21 @@ static HRESULT WINAPI transform_ProcessEvent(IMFTransform *iface, DWORD id, IMFM
+ 
+ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
+ {
+-    FIXME("iface %p, message %#x, param %p stub!\n", iface, message, (void *)param);
+-    return S_OK;
++    struct aac_decoder *decoder = impl_from_IMFTransform(iface);
++
++    TRACE("iface %p, message %#x, param %p.\n", iface, message, (void *)param);
++
++    switch (message)
++    {
++        case MFT_MESSAGE_COMMAND_DRAIN:
++            return decoder->wg_transform ? wg_transform_drain(decoder->wg_transform) : MF_E_TRANSFORM_TYPE_NOT_SET;
++
++        case MFT_MESSAGE_COMMAND_FLUSH:
++            return decoder->wg_transform ? wg_transform_flush(decoder->wg_transform) : MF_E_TRANSFORM_TYPE_NOT_SET;
++
++        default:
++            return S_OK;
++    }
+ }
+ 
+ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+@@ -630,8 +652,12 @@ HRESULT aac_decoder_create(REFIID riid, void **ret)
+     decoder->input_types = (WAVEFORMATEXTENSIBLE *)aac_decoder_input_types;
+     decoder->input_type_count = ARRAY_SIZE(aac_decoder_input_types);
+ 
+-    if (FAILED(hr = wg_sample_queue_create(&decoder->wg_sample_queue)))
++    if (FAILED(hr = MFCreateAttributes(&decoder->attributes, 1))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE, FALSE))
++            || FAILED(hr = wg_sample_queue_create(&decoder->wg_sample_queue)))
+     {
++        if (decoder->attributes)
++            IMFAttributes_Release(decoder->attributes);
+         free(decoder);
+         return hr;
+     }

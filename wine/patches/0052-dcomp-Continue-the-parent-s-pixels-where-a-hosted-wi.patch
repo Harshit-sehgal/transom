@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 16:00:41 +0530
+Subject: [PATCH] dcomp: Continue the parent's pixels where a hosted window has
+ none.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 9eaba7dcfd1f52dbc6a8522ed4cbaa118691dcdd..9273320b8b78bfe3f21a58385d09377bc0bab36e 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1435,10 +1435,37 @@ static void dcomp_commit_watchdog(struct composition_device *device)
+ #endif
+ }
+ 
++/* The host's frame ends at the host's window. WinUI 3's caption buttons begin one row above the content,
++ * where DWM draws the edge of the window frame. Nothing paints that row here, the parent is clipped by
++ * the button: continue what the parent has beside it. */
++static void dcomp_paint_outside_host(HWND hwnd, HWND host)
++{
++    HWND parent = GetAncestor(hwnd, GA_PARENT);
++    COLORREF color = CLR_INVALID;
++    RECT rect, host_rect;
++    HDC dc;
++
++    if (!parent || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &rect) || !GetWindowRect(host, &host_rect)
++            || host_rect.top <= rect.top || host_rect.top >= rect.bottom)
++        return;
++    MapWindowPoints(NULL, hwnd, (POINT *)&host_rect, 2);
++    MapWindowPoints(NULL, parent, (POINT *)&rect, 2);
++    if ((dc = GetDC(parent)))
++    {
++        color = GetPixel(dc, rect.left - 1, rect.top);
++        ReleaseDC(parent, dc);
++    }
++    if (color == CLR_INVALID || !(dc = GetDC(hwnd))) return;
++    SetRect(&rect, 0, 0, rect.right - rect.left, host_rect.top);
++    SetBkColor(dc, color);
++    ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &rect, NULL, 0, NULL);
++    ReleaseDC(hwnd, dc);
++}
++
+ static DWORD WINAPI composite_thread_proc(void *iface)
+ {
+     struct composition_device *device = impl_from_IDCompositionDevice(iface);
+-    struct composition_target *target;
++    struct composition_target *target, *host;
+     unsigned int count, composed, refresh_period, min_period;
+     UINT last_batch_id = ~0u;
+     DWORD last_composite = 0, wait;
+@@ -1530,8 +1557,9 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                 continue;
+             }
+ 
+-            if (dcomp_target_get_host(target))
++            if ((host = dcomp_target_get_host(target)))
+             {
++                if (changed) dcomp_paint_outside_host(target->hwnd, host->hwnd);
+                 /* the thread that composes the host draws it; tell it about new content */
+                 dcomp_gpu_release(target);
+                 if (committed && frame_event) SetEvent(frame_event);

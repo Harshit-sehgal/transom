@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 04:40:47 +0530
+Subject: [PATCH] bcp47mrm, elscore: New DLLs, the last two that Dia imports
+ and Wine lacks.
+
+
+diff --git a/configure.ac b/configure.ac
+index 62163d6f1f713c785175b62b4073f68ce16ce92b..bab51052c3743b536921d62df60b2da2eb554a75 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2439,6 +2439,7 @@ WINE_CONFIG_MAKEFILE(dlls/avifile.dll16)
+ WINE_CONFIG_MAKEFILE(dlls/avrt)
+ WINE_CONFIG_MAKEFILE(dlls/bcp47langs)
+ WINE_CONFIG_MAKEFILE(dlls/bcp47langs/tests)
++WINE_CONFIG_MAKEFILE(dlls/bcp47mrm)
+ WINE_CONFIG_MAKEFILE(dlls/bcrypt)
+ WINE_CONFIG_MAKEFILE(dlls/bcrypt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bcryptprimitives)
+@@ -2687,6 +2688,7 @@ WINE_CONFIG_MAKEFILE(dlls/dxgi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dxtrans)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2/tests)
++WINE_CONFIG_MAKEFILE(dlls/elscore)
+ WINE_CONFIG_MAKEFILE(dlls/edputil)
+ WINE_CONFIG_MAKEFILE(dlls/esent)
+ WINE_CONFIG_MAKEFILE(dlls/evr)
+diff --git a/dlls/bcp47mrm/Makefile.in b/dlls/bcp47mrm/Makefile.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fd3d30596147f56f51627323fae0e33afdd30b6
+--- /dev/null
++++ b/dlls/bcp47mrm/Makefile.in
+@@ -0,0 +1,4 @@
++MODULE    = bcp47mrm.dll
++
++SOURCES = \
++	main.c
+diff --git a/dlls/bcp47mrm/bcp47mrm.spec b/dlls/bcp47mrm/bcp47mrm.spec
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff9d854bc1ac1140021bb9ad63f481a8315d5ee5
+--- /dev/null
++++ b/dlls/bcp47mrm/bcp47mrm.spec
+@@ -0,0 +1,2 @@
++@ stub GetDistanceOfClosestLanguageInList
++@ stdcall IsWellFormedTag(wstr)
+diff --git a/dlls/bcp47mrm/main.c b/dlls/bcp47mrm/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffaf6a0836baab69bdb8b928f5f93639c9d03877
+--- /dev/null
++++ b/dlls/bcp47mrm/main.c
+@@ -0,0 +1,75 @@
++/*
++ * BCP-47 language tag matching for resource lookup
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bcp47mrm);
++
++static BOOL is_alpha( WCHAR c )
++{
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
++}
++
++static BOOL is_alnum( WCHAR c )
++{
++    return is_alpha( c ) || (c >= '0' && c <= '9');
++}
++
++/***********************************************************************
++ *           IsWellFormedTag (bcp47mrm.@)
++ *
++ * Checks the shape of the subtags (RFC 5646, 2.1), but not the order of script, region and variants.
++ */
++BOOL WINAPI IsWellFormedTag( const WCHAR *tag )
++{
++    BOOL first = TRUE, private_use = FALSE, need_more = FALSE;
++    unsigned int len;
++    const WCHAR *p = tag;
++
++    TRACE( "tag %s.\n", debugstr_w( tag ) );
++
++    if (!tag) return FALSE;
++    for (;;)
++    {
++        BOOL alpha = TRUE;
++
++        for (len = 0; is_alnum( p[len] ); len++) if (!is_alpha( p[len] )) alpha = FALSE;
++        if (!len || len > 8 || (p[len] && p[len] != '-')) return FALSE;
++        if (first && !alpha) return FALSE;
++
++        if (private_use) need_more = FALSE;
++        else if (len == 1)
++        {
++            /* an extension or private use singleton; only x and i can start a tag */
++            private_use = (p[0] | 0x20) == 'x';
++            if (need_more || (first && !private_use && (p[0] | 0x20) != 'i')) return FALSE;
++            need_more = TRUE;
++        }
++        else need_more = FALSE;
++
++        first = FALSE;
++        if (!p[len]) return !need_more;
++        p += len + 1;
++    }
++}
+diff --git a/dlls/elscore/Makefile.in b/dlls/elscore/Makefile.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf84f4fb4ad8bb03ba0072bdd515a0578615a6f9
+--- /dev/null
++++ b/dlls/elscore/Makefile.in
+@@ -0,0 +1,4 @@
++MODULE    = elscore.dll
++
++SOURCES = \
++	main.c
+diff --git a/dlls/elscore/elscore.spec b/dlls/elscore/elscore.spec
+new file mode 100644
+index 0000000000000000000000000000000000000000..7aa91b51912f566bc3f7f45907bf602d0a289918
+--- /dev/null
++++ b/dlls/elscore/elscore.spec
+@@ -0,0 +1,5 @@
++@ stub MappingDoAction
++@ stdcall MappingFreePropertyBag(ptr)
++@ stdcall MappingFreeServices(ptr)
++@ stdcall MappingGetServices(ptr ptr ptr)
++@ stdcall MappingRecognizeText(ptr wstr long long ptr ptr)
+diff --git a/dlls/elscore/main.c b/dlls/elscore/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..798ac9f37bd38a3a58816ba9604ec41fec10e375
+--- /dev/null
++++ b/dlls/elscore/main.c
+@@ -0,0 +1,70 @@
++/*
++ * Extended Linguistic Services
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(elscore);
++
++/***********************************************************************
++ *           MappingGetServices (elscore.@)
++ *
++ * No linguistic services are installed, so every enumeration is empty.
++ */
++HRESULT WINAPI MappingGetServices( void *options, void **services, DWORD *count )
++{
++    FIXME( "options %p, services %p, count %p: no services.\n", options, services, count );
++
++    if (!services || !count) return E_INVALIDARG;
++    *services = NULL;
++    *count = 0;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           MappingFreeServices (elscore.@)
++ */
++HRESULT WINAPI MappingFreeServices( void *services )
++{
++    TRACE( "services %p.\n", services );
++    return services ? E_INVALIDARG : S_OK;
++}
++
++/***********************************************************************
++ *           MappingRecognizeText (elscore.@)
++ */
++HRESULT WINAPI MappingRecognizeText( void *service, const WCHAR *text, DWORD length, DWORD index,
++                                     void *options, void *bag )
++{
++    FIXME( "service %p, text %s, index %lu, options %p, bag %p stub!\n", service,
++           debugstr_wn( text, length ), index, options, bag );
++    return E_NOTIMPL;
++}
++
++/***********************************************************************
++ *           MappingFreePropertyBag (elscore.@)
++ */
++HRESULT WINAPI MappingFreePropertyBag( void *bag )
++{
++    TRACE( "bag %p.\n", bag );
++    return S_OK;
++}

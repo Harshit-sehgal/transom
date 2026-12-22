@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 14:24:00 +0530
+Subject: [PATCH] dcomp: Show full screen overlays with alpha and compose on
+ commits of other devices.
+
+Dia's welcome film is a transparent window over the whole screen; it was black and drawn twice a second.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 8b338facb5b806543629c5eb0b72298807df1737..c5943f9b217d6fe26aab7b32d72498a025edef05 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -91,6 +91,9 @@ struct composition_target
+     IDCompositionVisual *root;
+     BOOL topmost;
+     BOOL alpha;                  /* composed with per-pixel alpha: presented as a layered window */
++    HWND layered_hwnd;           /* alpha: the window that shows the frames, hwnd or its top-level window */
++    DWORD layered_tick;          /* when layered_hwnd was last made a layered window */
++    unsigned int opaque_frames;  /* frames in a row without a transparent pixel, see dcomp_target_update_overlay() */
+     HWND hwnd;
+     HANDLE shared_visual_handle;
+     /* The shared visual handle was created by another process (WebView2 visual hosting: the
+@@ -149,6 +152,8 @@ ID3D11Texture2D *dcomp_remote_view_texture(struct composition_visual *visual, ID
+ void dcomp_target_release_back_buffer(struct composition_target *target);
+ BOOL dcomp_target_prepare_back_buffer(struct composition_target *target, const SIZE *size);
+ struct composition_target *dcomp_window_target(HWND hwnd, BOOL topmost);
++void dcomp_target_set_layered(struct composition_target *target, BOOL layered);
++void dcomp_target_update_overlay(struct composition_target *target, const SIZE *size);
+ struct composition_target *dcomp_target_get_host(const struct composition_target *target);
+ void dcomp_target_present_alpha(struct composition_target *target, const void *bits, UINT pitch, const SIZE *size);
+ void dcomp_surface_commit(struct composition_surface *surface);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index fffa6467751577858c13b777c1f05a7a25ad8dd6..0defc7842754f04397c3a2283c42dd85065afcbf 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1254,8 +1254,21 @@ static void dcomp_target_update_layered(struct composition_target *target)
+             }
+         }
+     }
+-    if (!UpdateLayeredWindow(target->hwnd, NULL, NULL, NULL, target->back_dc, &src, 0, &blend, ULW_ALPHA))
++    if (target->layered_hwnd)
++    {
++        const BYTE *bits = target->back_bits;
++        size_t i, count = (size_t)target->back_size.cx * target->back_size.cy;
++
++        for (i = 0; i < count && bits[i * 4 + 3] == 0xff; i += 61) ;
++        target->opaque_frames = i < count ? 0 : target->opaque_frames + 1;
++    }
++    if (!UpdateLayeredWindow(target->layered_hwnd ? target->layered_hwnd : target->hwnd, NULL, NULL, NULL, target->back_dc, &src, 0, &blend, ULW_ALPHA))
++    {
+         WARN("UpdateLayeredWindow failed on %p, error %lu.\n", target->hwnd, GetLastError());
++        /* the application changed the style or the attributes meanwhile */
++        if (target->layered_hwnd && GetTickCount() - target->layered_tick > 250)
++            dcomp_target_set_layered(target, TRUE);
++    }
+ }
+ 
+ void dcomp_target_present_alpha(struct composition_target *target, const void *bits, UINT pitch, const SIZE *size)
+@@ -1453,6 +1466,8 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                     if (dcomp_remote_compose(target)) composed++;
+                     composite_stats.compose += dcomp_qpc() - tc;
+                 }
++                /* the thread that composes the referencing tree learns about new content from the event */
++                else if (committed && !target->remote && frame_event) SetEvent(frame_event);
+                 count++;    /* in-process: composed as part of the tree that references the handle; keep the thread alive */
+                 continue;
+             }
+@@ -1483,6 +1498,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                         changed = TRUE;
+                     }
+                     target->back_size = size;
++                    dcomp_target_update_overlay(target, &size);
+                     if (!changed)
+                     {
+                         count++;
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index cd43c9c89579575c9b7bb6adec5d4d55ef76a787..ac73e0e598a773c5bcc35ec90c3f78dc6a650415 100644
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -51,6 +51,62 @@ static BOOL target_wants_alpha(HWND hwnd)
+     return TRUE;
+ }
+ 
++static DWORD CALLBACK set_layered_proc(void *arg)
++{
++    HWND hwnd = (HWND)((ULONG_PTR)arg & ~(ULONG_PTR)1);
++    DWORD ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
++
++    /* winex11 does not show a WS_EX_NOREDIRECTIONBITMAP window without a target, unless it is marked */
++    if ((ULONG_PTR)arg & 1) SetPropW(hwnd, L"wine_window_child_composed", hwnd);
++    else RemovePropW(hwnd, L"wine_window_child_composed");
++    /* A window that had SetLayeredWindowAttributes() refuses UpdateLayeredWindow() until the style is set again */
++    if (((ULONG_PTR)arg & 1) && (ex_style & WS_EX_LAYERED))
++        SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & ~WS_EX_LAYERED);
++    SetWindowLongW(hwnd, GWL_EXSTYLE, (ULONG_PTR)arg & 1 ? ex_style | WS_EX_LAYERED : ex_style & ~WS_EX_LAYERED);
++    return 0;
++}
++
++/* Not in the caller's thread: the style messages go to the window's thread, which may be waiting for our lock. */
++void dcomp_target_set_layered(struct composition_target *target, BOOL layered)
++{
++    target->layered_tick = GetTickCount();
++    QueueUserWorkItem(set_layered_proc, (void *)((ULONG_PTR)target->layered_hwnd | !!layered), WT_EXECUTEDEFAULT);
++}
++
++/* DWM blends every window that draws only through composition over what lies behind it. Reading the
++ * frames back for that costs too much for ordinary windows, which fill themselves. A frameless
++ * window over a whole monitor can be an overlay though, and would hide the desktop (Dia shows its
++ * welcome film in one). Such a window starts with alpha, and loses it when its frames turn out to
++ * stay opaque for some seconds (full screen video; the film starts opaque and then shrinks). Call with dcomp_lock() held. */
++void dcomp_target_update_overlay(struct composition_target *target, const SIZE *size)
++{
++    HWND top = GetAncestor(target->hwnd, GA_ROOT);
++    MONITORINFO info = {sizeof(info)};
++    BOOL overlay, alpha;
++    RECT rect;
++
++    if (target->alpha && !target->layered_hwnd)
++        return; /* a popup, see target_wants_alpha() */
++
++    overlay = top && IsWindowVisible(top) && (GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)
++            && GetWindowRect(top, &rect) && rect.right - rect.left == size->cx && rect.bottom - rect.top == size->cy
++            && GetMonitorInfoW(MonitorFromWindow(top, MONITOR_DEFAULTTONEAREST), &info) && EqualRect(&rect, &info.rcMonitor);
++    if (!overlay)
++        target->opaque_frames = 0;
++    alpha = overlay && target->opaque_frames < 600;
++    if (alpha == target->alpha)
++        return;
++
++    TRACE("Target %p on window %p, alpha %d.\n", target, top, alpha);
++    if (alpha)
++        target->layered_hwnd = top;
++    dcomp_target_set_layered(target, alpha);
++    if (!alpha)
++        target->layered_hwnd = NULL;
++    target->alpha = alpha;
++    dcomp_gpu_release(target);
++}
++
+ static const WCHAR *wine_window_topmost_composed = L"wine_window_topmost_composed";
+ static const WCHAR *wine_window_non_topmost_composed = L"wine_window_non_topmost_composed";
+ 
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index cf9b09f2e6e4f124fb78ae79be0bf65cf7b5b298..8e4ae1cad92f90a9501172a152604b0ef144d6ba 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3184,6 +3184,9 @@ done:
+ static const WCHAR topmost_composed_prop[] = {'w','i','n','e','_','w','i','n','d','o','w','_','t','o','p','m','o','s','t','_','c','o','m','p','o','s','e','d',0};
+ static const WCHAR non_topmost_composed_prop[] = {'w','i','n','e','_','w','i','n','d','o','w','_','n','o','n','_','t','o','p','m','o','s','t','_','c','o','m','p','o','s','e','d',0};
+ 
++/* a window that shows the frames of a composition target on its child (target.c set_layered_proc()) */
++static const WCHAR child_composed_prop[] = {'w','i','n','e','_','w','i','n','d','o','w','_','c','h','i','l','d','_','c','o','m','p','o','s','e','d',0};
++
+ BOOL X11DRV_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects )
+ {
+     struct x11drv_win_data *data = get_win_data( hwnd );
+@@ -3312,7 +3315,8 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+      * and mapping it shows an unpainted X window - WebView2's browser keeps such a transparent
+      * popup over its host for input. */
+     if ((new_style & WS_VISIBLE) && (ex_style & WS_EX_NOREDIRECTIONBITMAP)
+-        && !NtUserGetProp( hwnd, topmost_composed_prop ) && !NtUserGetProp( hwnd, non_topmost_composed_prop ))
++        && !NtUserGetProp( hwnd, topmost_composed_prop ) && !NtUserGetProp( hwnd, non_topmost_composed_prop )
++        && !NtUserGetProp( hwnd, child_composed_prop ))
+     {
+         WARN( "win %p/%lx has no redirection bitmap and no composition target, not mapping\n", hwnd, data->whole_window );
+         new_style &= ~WS_VISIBLE;

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# export-patches SOURCE_REPO [REV]: rewrite wine/patches from a git repository of the patched Wine source.
+#   0000-wine-uwp-base.patch.xz   pristine Wine tarball -> the repository's first commit
+#   0001-....patch, 0002-...      one file per later commit up to REV (default HEAD), as git format-patch writes them
+#   TREE                          git tree id of REV, so fetch-wine --check can prove a rebuilt source tree is identical
+# SOURCE_REPO is only read. Author lines with an address that is not a placeholder become
+# "Transom contributors <noreply@example.invalid>".
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+src=${1:?usage: export-patches SOURCE_REPO [REV]} rev=${2:-HEAD}
+out=$here/wine/patches
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@example.invalid GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@example.invalid
+
+# a scratch bare repository: our commits, plus the pristine tarball tree
+g=$tmp/g.git
+git init -q --bare "$g"
+git -C "$g" fetch -q "$src" "$rev:refs/heads/src"
+if [ -n "$(git -C "$g" rev-list --merges src)" ]; then echo "export-patches: history has merge commits" >&2; exit 1; fi
+base=$(git -C "$g" rev-list --max-parents=0 src)
+[ "$(echo "$base" | wc -l)" = 1 ] || { echo "export-patches: more than one root commit" >&2; exit 1; }
+
+"$here/scripts/fetch-wine" --no-patches "$tmp/pristine" >&2
+ptree=$(cd "$tmp/pristine" && GIT_DIR=$g GIT_INDEX_FILE=$tmp/idx GIT_WORK_TREE=$PWD bash -c 'git add -A -f . && git write-tree')
+
+stage=$tmp/out
+mkdir "$stage"
+# 0000: everything the base commit has that the tarball does not (wine-uwp), compressed because it is large
+git -C "$g" -c core.quotepath=false diff --no-ext-diff --no-textconv --no-renames --binary --full-index \
+  "$ptree" "$base^{tree}" > "$tmp/0000.patch"
+if [ "$(stat -c %s "$tmp/0000.patch")" -gt 5000000 ]; then
+  xz -9e -T1 -c "$tmp/0000.patch" > "$stage/0000-wine-uwp-base.patch.xz"
+else
+  cp "$tmp/0000.patch" "$stage/0000-wine-uwp-base.patch"
+fi
+git -C "$g" format-patch -q --start-number 1 --no-numbered --no-stat --no-signature --zero-commit --full-index --binary \
+  --no-renames -o "$stage" "$base..src" >/dev/null
+git -C "$g" rev-parse "src^{tree}" > "$stage/TREE"
+
+# keep personal addresses out of the published series
+for f in "$stage"/0*.patch; do
+  awk 'hdr == 0 && /^From: / { match($0, /<[^>]*>/); a = substr($0, RSTART + 1, RLENGTH - 2)
+         if (a !~ /@(localhost|example\.invalid|users\.noreply\.github\.com)$/) { print "From: Transom contributors <noreply@example.invalid>"; hdr = 2; next } }
+       /^$/ { hdr = 1 } { print }' "$f" > "$f.new"
+  cmp -s "$f" "$f.new" || echo "export-patches: author rewritten in $(basename "$f")" >&2
+  mv "$f.new" "$f"
+done
+
+rm -f "$out"/0*.patch "$out"/0*.patch.xz "$out"/TREE
+cp "$stage"/* "$out"/
+set -- "$out"/0*
+echo "export-patches: $# patches, tree $(cat "$out/TREE") ($(git -C "$g" rev-parse --short "src"))"

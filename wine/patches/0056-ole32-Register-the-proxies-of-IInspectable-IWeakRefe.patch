@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 22:15:30 +0530
+Subject: [PATCH] ole32: Register the proxies of IInspectable, IWeakReference
+ and IActivationFactory.
+
+widl writes no interface registrations for a file that does not name the proxy/stub factory, so no Windows Runtime interface could be called in another apartment or process. Windows App SDK's RedirectActivationToAsync failed on it: a second start of an app was lost.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ole32/inspectable_guid.c b/dlls/ole32/inspectable_guid.c
+index 838e47fa25374a3efbaaf8affd5a18c23562e46f..5073edbeb9630f22e2f4330661134534f2c6b41a 100644
+--- a/dlls/ole32/inspectable_guid.c
++++ b/dlls/ole32/inspectable_guid.c
+@@ -18,3 +18,6 @@
+ #include "windef.h"
+ #include "guiddef.h"
+ const GUID IID_IInspectable = { 0xaf86e2e0, 0xb12d, 0x4c6a, { 0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90 } };
++const GUID IID_IActivationFactory = { 0x00000035, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
++const GUID IID_IWeakReference = { 0x00000037, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
++const GUID IID_IWeakReferenceSource = { 0x00000038, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+diff --git a/dlls/ole32/ole32_activation.idl b/dlls/ole32/ole32_activation.idl
+index a155805a32cc50de352a652486abd4b35848dcc8..53203754fedc44af6fc1b54c88fff1b6cc2289f8 100644
+--- a/dlls/ole32/ole32_activation.idl
++++ b/dlls/ole32/ole32_activation.idl
+@@ -11,8 +11,14 @@
+  * version 2.1 of the License, or (at your option) any later version.
+  */
+ 
+-#pragma makedep ident
+ #pragma makedep proxy
+ #pragma makedep register
+ 
+ #include "activation.idl"
++
++/* widl registers interfaces only for a file that names their proxy/stub factory */
++[
++    threading(both),
++    uuid(00000320-0000-0000-c000-000000000046)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }
+diff --git a/dlls/ole32/ole32_inspectable.idl b/dlls/ole32/ole32_inspectable.idl
+index be4d224d106c28366bb4fc1b3adb46ff3f959bc7..a0c0aa5a91d96c373b4e5d0430116b2958cdf6f0 100644
+--- a/dlls/ole32/ole32_inspectable.idl
++++ b/dlls/ole32/ole32_inspectable.idl
+@@ -14,3 +14,10 @@
+ #pragma makedep register
+ 
+ #include "inspectable.idl"
++
++/* widl registers interfaces only for a file that names their proxy/stub factory */
++[
++    threading(both),
++    uuid(00000320-0000-0000-c000-000000000046)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }
+diff --git a/dlls/ole32/ole32_weakreference.idl b/dlls/ole32/ole32_weakreference.idl
+index 1676623e283feebe209e092e9ba61ed3efafec53..6d6349189a24bda2ddcd36e691838e4e495527f2 100644
+--- a/dlls/ole32/ole32_weakreference.idl
++++ b/dlls/ole32/ole32_weakreference.idl
+@@ -11,8 +11,14 @@
+  * version 2.1 of the License, or (at your option) any later version.
+  */
+ 
+-#pragma makedep ident
+ #pragma makedep proxy
+ #pragma makedep register
+ 
+ #include "weakreference.idl"
++
++/* widl registers interfaces only for a file that names their proxy/stub factory */
++[
++    threading(both),
++    uuid(00000320-0000-0000-c000-000000000046)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }

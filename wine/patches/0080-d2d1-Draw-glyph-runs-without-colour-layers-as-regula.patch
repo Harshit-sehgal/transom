@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 10:55:59 +0530
+Subject: [PATCH] d2d1: Draw glyph runs without colour layers as regular ones.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index bfb13b6426e36cd008882739c05668eb53fbe1b7..e84470764aa166ba7e8285a33b90e51c3f015155 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -5486,6 +5486,13 @@ static HRESULT STDMETHODCALLTYPE d2d_text_renderer_DrawGlyphRun(IDWriteTextRende
+         hr = IDWriteFactory2_TranslateColorGlyphRun(dwrite_factory, baseline_origin_x, baseline_origin_y,
+                 glyph_run, glyph_run_desc, measuring_mode, (DWRITE_MATRIX *)&render_target->drawing_state.transform, 0, &layers);
+         IDWriteFactory2_Release(dwrite_factory);
++        if (hr == DWRITE_E_NOCOLOR)
++        {
++            d2d_device_context_draw_glyph_run(render_target, baseline_origin, glyph_run, glyph_run_desc,
++                    brush, measuring_mode);
++            ID2D1Brush_Release(brush);
++            return S_OK;
++        }
+         if (FAILED(hr))
+         {
+             ERR("Failed to create colour glyph run enumerator, hr %#lx.\n", hr);

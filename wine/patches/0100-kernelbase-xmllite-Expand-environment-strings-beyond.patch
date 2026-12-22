@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 00:36:32 +0530
+Subject: [PATCH] kernelbase, xmllite: Expand environment strings beyond 32k
+ characters, report the end of input inside an element.
+
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 7a39973aafaa4b48e3737f4f68fd199b2cfe71be..5fcc9a1c22241ef46db8a180d75ea6d89fd73e78 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -1582,24 +1582,13 @@ cleanup:
+  */
+ DWORD WINAPI DECLSPEC_HOTPATCH ExpandEnvironmentStringsW( LPCWSTR src, LPWSTR dst, DWORD len )
+ {
+-    UNICODE_STRING us_src, us_dst;
+     NTSTATUS status;
+-    DWORD res;
++    SIZE_T res = 0;
+ 
+     TRACE( "(%s %p %lu)\n", debugstr_w(src), dst, len );
+ 
+-    RtlInitUnicodeString( &us_src, src );
+-
+-    /* make sure we don't overflow the maximum UNICODE_STRING size */
+-    len = min( len, UNICODE_STRING_MAX_CHARS );
+-
+-    us_dst.Length = 0;
+-    us_dst.MaximumLength = len * sizeof(WCHAR);
+-    us_dst.Buffer = dst;
+-
+-    res = 0;
+-    status = RtlExpandEnvironmentStrings_U( NULL, &us_src, &us_dst, &res );
+-    res /= sizeof(WCHAR);
++    /* not through a UNICODE_STRING: Windows expands strings beyond its 32k characters (WinUI 3 app manifests are) */
++    status = RtlExpandEnvironmentStrings( NULL, (WCHAR *)src, src ? wcslen( src ) : 0, dst, len, &res );
+     if (status != STATUS_BUFFER_TOO_SMALL)
+     {
+         if(!set_ntstatus( status ))
+diff --git a/dlls/xmllite/reader.c b/dlls/xmllite/reader.c
+index cb7a244ef4535c1618e16a85bdceeb91c8fe9e64..546de7fdac0b6e8ea5e0d93f9178f7f08a2cf7c3 100644
+--- a/dlls/xmllite/reader.c
++++ b/dlls/xmllite/reader.c
+@@ -2453,12 +2453,15 @@ static HRESULT reader_parse_chardata(xmlreader *reader)
+     {
+         start = reader->resume[XmlReadResume_Body];
+         ptr = reader_get_ptr(reader);
++        /* the input ended inside an element: without an error callers would read this node for ever */
++        if (!*ptr && !is_reader_pending(reader)) return MX_E_INPUTEND;
+     }
+     else
+     {
+         reader_shrink(reader);
+         ptr = reader_get_ptr(reader);
+         start = reader_get_cur(reader);
++        if (!*ptr && !is_reader_pending(reader)) return MX_E_INPUTEND;
+         /* There's no text */
+         if (!*ptr || *ptr == '<') return S_OK;
+         reader->nodetype = is_wchar_space(*ptr) ? XmlNodeType_Whitespace : XmlNodeType_Text;

@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 13:19:48 +0530
+Subject: [PATCH] d2d1: Keep recorded commands in place and measure command
+ lists.
+
+The commands point into their own data, which moved whenever the list grew.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/d2d1/command_list.c b/dlls/d2d1/command_list.c
+index b84eb74ba6f18623574cd3872c27fbcada3f52d9..ac5d652b98131873e03774a32e7d67d26d1a4fcb 100644
+--- a/dlls/d2d1/command_list.c
++++ b/dlls/d2d1/command_list.c
+@@ -55,7 +55,6 @@ enum d2d_command_type
+ struct d2d_command
+ {
+     enum d2d_command_type op;
+-    size_t size;
+ };
+ 
+ struct d2d_command_set_antialias_mode
+@@ -268,7 +267,9 @@ static ULONG STDMETHODCALLTYPE d2d_command_list_Release(ID2D1CommandList *iface)
+         for (i = 0; i < command_list->objects_count; ++i)
+             IUnknown_Release(command_list->objects[i]);
+         free(command_list->objects);
+-        free(command_list->data);
++        for (i = 0; i < command_list->commands_count; ++i)
++            free(command_list->commands[i]);
++        free(command_list->commands);
+         free(command_list);
+     }
+ 
+@@ -287,8 +288,9 @@ static void STDMETHODCALLTYPE d2d_command_list_GetFactory(ID2D1CommandList *ifac
+ static HRESULT STDMETHODCALLTYPE d2d_command_list_Stream(ID2D1CommandList *iface, ID2D1CommandSink *sink)
+ {
+     struct d2d_command_list *command_list = impl_from_ID2D1CommandList(iface);
+-    const void *data, *end;
++    const void *data;
+     HRESULT hr;
++    size_t i;
+ 
+     TRACE("iface %p, sink %p.\n", iface, sink);
+ 
+@@ -297,11 +299,9 @@ static HRESULT STDMETHODCALLTYPE d2d_command_list_Stream(ID2D1CommandList *iface
+     if (FAILED(hr = ID2D1CommandSink_BeginDraw(sink)))
+         return hr;
+ 
+-    data = command_list->data;
+-    end = (char *)command_list->data + command_list->size;
+-    while (data < end)
++    for (i = 0; i < command_list->commands_count; ++i)
+     {
+-        const struct d2d_command *command = data;
++        const struct d2d_command *command = data = command_list->commands[i];
+ 
+         switch (command->op)
+         {
+@@ -491,8 +491,6 @@ static HRESULT STDMETHODCALLTYPE d2d_command_list_Stream(ID2D1CommandList *iface
+         }
+ 
+         if (FAILED(hr)) return hr;
+-
+-        data = (char *)data + command->size;
+     }
+ 
+     return ID2D1CommandSink_EndDraw(sink);
+@@ -538,6 +536,115 @@ HRESULT d2d_command_list_create(ID2D1Factory *factory, struct d2d_command_list *
+     return S_OK;
+ }
+ 
++/* The area that is drawn to. Clips are not applied, that only makes it larger.
++ * ponytail: text, images, sprites, meshes and masks are not measured, add them when an application records those. */
++HRESULT d2d_command_list_get_bounds(const struct d2d_command_list *command_list, D2D1_RECT_F *bounds)
++{
++    D2D1_MATRIX_3X2_F transform = {{{1.0f, 0.0f, 0.0f, 1.0f}}};
++    BOOL empty = TRUE;
++    HRESULT hr;
++    size_t j;
++
++    memset(bounds, 0, sizeof(*bounds));
++
++    for (j = 0; j < command_list->commands_count; ++j)
++    {
++        const struct d2d_command *command = command_list->commands[j];
++        D2D1_POINT_2F corner;
++        float stroke = 0.0f;
++        D2D1_RECT_F rect;
++        unsigned int i;
++
++        switch (command->op)
++        {
++            case D2D_COMMAND_SET_ANTIALIAS_MODE:
++            case D2D_COMMAND_SET_TAGS:
++            case D2D_COMMAND_SET_TEXT_ANTIALIAS_MODE:
++            case D2D_COMMAND_SET_TEXT_RENDERING_PARAMS:
++            case D2D_COMMAND_SET_PRIMITIVE_BLEND:
++            case D2D_COMMAND_SET_UNIT_MODE:
++            case D2D_COMMAND_PUSH_CLIP:
++            case D2D_COMMAND_PUSH_LAYER:
++            case D2D_COMMAND_POP_CLIP:
++            case D2D_COMMAND_POP_LAYER:
++                continue;
++
++            case D2D_COMMAND_SET_TRANSFORM:
++                transform = ((const struct d2d_command_set_transform *)command)->transform;
++                continue;
++
++            case D2D_COMMAND_DRAW_BITMAP:
++            {
++                const struct d2d_command_draw_bitmap *c = (const struct d2d_command_draw_bitmap *)command;
++
++                if (c->perspective_transform)
++                    goto unsupported;
++                if (c->dst_rect)
++                    rect = *c->dst_rect;
++                else
++                {
++                    D2D1_SIZE_F size = ID2D1Bitmap_GetSize(c->bitmap);
++                    rect.left = rect.top = 0.0f;
++                    rect.right = size.width;
++                    rect.bottom = size.height;
++                }
++                break;
++            }
++
++            case D2D_COMMAND_FILL_RECTANGLE:
++                rect = ((const struct d2d_command_fill_rectangle *)command)->rect;
++                break;
++
++            case D2D_COMMAND_DRAW_RECTANGLE:
++                rect = ((const struct d2d_command_draw_rectangle *)command)->rect;
++                stroke = ((const struct d2d_command_draw_rectangle *)command)->stroke_width;
++                break;
++
++            case D2D_COMMAND_FILL_GEOMETRY:
++                if (FAILED(hr = ID2D1Geometry_GetBounds(((const struct d2d_command_fill_geometry *)command)->geometry,
++                        NULL, &rect)))
++                    return hr;
++                break;
++
++            case D2D_COMMAND_DRAW_GEOMETRY:
++            {
++                const struct d2d_command_draw_geometry *c = (const struct d2d_command_draw_geometry *)command;
++
++                if (FAILED(hr = ID2D1Geometry_GetWidenedBounds(c->geometry, c->stroke_width, c->stroke_style,
++                        NULL, D2D1_DEFAULT_FLATTENING_TOLERANCE, &rect)))
++                    return hr;
++                break;
++            }
++
++            default:
++            unsupported:
++                FIXME("Unable to measure command %#x.\n", command->op);
++                return E_NOTIMPL;
++        }
++
++        if (rect.left > rect.right || rect.top > rect.bottom)
++            continue;
++
++        for (i = 0; i < 4; ++i)
++        {
++            float x = i & 1 ? rect.right + stroke / 2.0f : rect.left - stroke / 2.0f;
++            float y = i & 2 ? rect.bottom + stroke / 2.0f : rect.top - stroke / 2.0f;
++
++            d2d_point_transform(&corner, &transform, x, y);
++            if (empty)
++            {
++                bounds->left = bounds->right = corner.x;
++                bounds->top = bounds->bottom = corner.y;
++                empty = FALSE;
++            }
++            else
++                d2d_rect_expand(bounds, &corner);
++        }
++    }
++
++    return S_OK;
++}
++
+ struct d2d_command_list *unsafe_impl_from_ID2D1CommandList(ID2D1CommandList *iface)
+ {
+     if (!iface)
+@@ -550,13 +657,12 @@ static void * d2d_command_list_require_space(struct d2d_command_list *command_li
+ {
+     struct d2d_command *command;
+ 
+-    if (!d2d_array_reserve(&command_list->data, &command_list->capacity, command_list->size + size, 1))
++    if (!d2d_array_reserve((void **)&command_list->commands, &command_list->commands_capacity,
++            command_list->commands_count + 1, sizeof(*command_list->commands)))
+         return NULL;
+ 
+-    command = (struct d2d_command *)((char *)command_list->data + command_list->size);
+-    command->size = size;
+-
+-    command_list->size += size;
++    if ((command = malloc(size)))
++        command_list->commands[command_list->commands_count++] = command;
+ 
+     return command;
+ }
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 0a20473ba69fc8e74a261ff1c61cfe3a24ed472d..041d986319f344bd9a18694439c0015b6c77dff8 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -982,9 +982,10 @@ struct d2d_command_list
+     enum d2d_command_list_state state;
+     unsigned int flags;
+ 
+-    size_t size;
+-    size_t capacity;
+-    void *data;
++    /* Allocated one by one, they contain pointers to their own data. */
++    size_t commands_count;
++    size_t commands_capacity;
++    struct d2d_command **commands;
+ 
+     size_t objects_count;
+     size_t objects_capacity;
+@@ -993,6 +994,7 @@ struct d2d_command_list
+ 
+ HRESULT d2d_command_list_create(ID2D1Factory *factory, struct d2d_command_list **command_list);
+ struct d2d_command_list *unsafe_impl_from_ID2D1CommandList(ID2D1CommandList *iface);
++HRESULT d2d_command_list_get_bounds(const struct d2d_command_list *command_list, D2D1_RECT_F *bounds);
+ void d2d_command_list_begin_draw(struct d2d_command_list *command_list, const struct d2d_device_context *context);
+ void d2d_command_list_set_antialias_mode(struct d2d_command_list *command_list, D2D1_ANTIALIAS_MODE mode);
+ void d2d_command_list_set_primitive_blend(struct d2d_command_list *command_list,
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 9a09d9935898f69ea55685f23987a499cd273730..38acbea837334e838752709bafead88d7ad68b3c 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -4311,6 +4311,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetImageLocalBounds(ID2D1Dev
+         ID2D1Image *image, D2D1_RECT_F *local_bounds)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    ID2D1CommandList *command_list;
+     D2D_SIZE_U pixel_size;
+     ID2D1Bitmap *bitmap;
+     D2D_SIZE_F size;
+@@ -4343,6 +4344,13 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetImageLocalBounds(ID2D1Dev
+ 
+         return S_OK;
+     }
++    else if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1CommandList, (void **)&command_list)))
++    {
++        HRESULT hr = d2d_command_list_get_bounds(unsafe_impl_from_ID2D1CommandList(command_list), local_bounds);
++
++        ID2D1CommandList_Release(command_list);
++        return hr;
++    }
+     else
+     {
+         FIXME("Unable to get local bounds of image %p.\n", image);

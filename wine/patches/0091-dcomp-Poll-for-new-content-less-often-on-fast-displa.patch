@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Tue, 15 Dec 2026 17:24:54 +0530
+Subject: [PATCH] dcomp: Poll for new content less often on fast displays when
+ nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 22768b010274051ead940975166bfc65ff518961..db01279f339f6160ad3ed445798b99ecc70d07c6 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1431,7 +1431,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+     struct composition_target *target, *host;
+     unsigned int count, composed, refresh_period, min_period;
+     UINT last_batch_id = ~0u;
+-    DWORD last_composite = 0, last_scan = 0, wait;
++    DWORD last_composite = 0, last_scan = 0, last_change = 0, wait;
+     HANDLE frame_event;
+     BOOL has_window_target = FALSE;
+ 
+@@ -1466,9 +1466,12 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+              * shared visual) sees the same global frame event as the game's presents: pace it
+              * to the refresh rate, its frames are a CPU read-back anyway. */
+             unsigned int period = has_window_target ? min_period : max(refresh_period, 16);
++            /* Frames signal the event, commits and remote frames are polled for. With nothing new for a
++             * while there is no need to do that at the full rate of a fast panel. */
++            unsigned int poll = now - last_change > 100 ? max(refresh_period, 16) : refresh_period;
+             if (now - last_composite < period)
+                 Sleep(period - (now - last_composite));
+-            wait = frame_event ? WaitForSingleObject(frame_event, refresh_period) : (Sleep(refresh_period), WAIT_TIMEOUT);
++            wait = frame_event ? WaitForSingleObject(frame_event, poll) : (Sleep(poll), WAIT_TIMEOUT);
+             if (has_window_target) composite_stats.wait += dcomp_qpc() - tw;
+         }
+         if (device->exit_thread)
+@@ -1499,6 +1502,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+         else if (device->batch_id != last_batch_id) composite_stats.by_commit++;
+         else if (changed) composite_stats.by_timeout++;
+         committed = device->batch_id != last_batch_id;
++        if (wait == WAIT_OBJECT_0 || committed || remote) last_change = GetTickCount();
+         last_batch_id = device->batch_id;
+ 
+         count = 0;

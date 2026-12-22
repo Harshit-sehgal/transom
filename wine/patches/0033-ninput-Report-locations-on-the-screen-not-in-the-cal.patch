@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 10:55:29 +0530
+Subject: [PATCH] ninput: Report locations on the screen, not in the caller's
+ window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ninput/Makefile.in b/dlls/ninput/Makefile.in
+index 00f49f545b8028e2871782ded6363d90e9a753d4..946476e5d9381c6af609b2af5dd08a539cb2023e 100644
+--- a/dlls/ninput/Makefile.in
++++ b/dlls/ninput/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = ninput.dll
++IMPORTS   = user32
+ IMPORTLIB = ninput
+ 
+ SOURCES = \
+diff --git a/dlls/ninput/main.c b/dlls/ninput/main.c
+index f3249be7c6b9f0d38989b3ea1f474d4112745f95..9ad9b1dc4712ecc8fd8fd39c2fa1e2840d419930 100644
+--- a/dlls/ninput/main.c
++++ b/dlls/ninput/main.c
+@@ -87,13 +87,24 @@ static struct tracked_pointer *find_pointer(struct interaction_context *context,
+ 
+ static POINT pointer_location(const struct interaction_context *context, const POINTER_INFO *info)
+ {
+-    /* Documented default unit is HIMETRIC, but Windows.UI.Xaml (the one consumer here) never
+-     * sets the unit property and feeds the deltas straight into DIP-based manipulation
+-     * events: a 160 px drag reported in HIMETRIC (4233) panned the graph by 26 screens.
+-     * Report pixels unless the caller asked for HIMETRIC explicitly. */
+-    if (context->units == 2 && (info->ptHimetricLocation.x || info->ptHimetricLocation.y))
+-        return info->ptHimetricLocation;
+-    return info->ptPixelLocation;
++    /* Documented default unit is HIMETRIC, but neither Windows.UI.Xaml nor the Windows App SDK sets
++     * the unit property, and both take the output as screen pixels: a 160 px drag reported in
++     * HIMETRIC (4233) panned the graph by 26 screens. Report pixels unless the caller asked for
++     * HIMETRIC explicitly.
++     *
++     * The Windows App SDK passes pixels relative to its window, with a HIMETRIC location still
++     * relative to the screen, and takes the window's position off the output again: so the HIMETRIC
++     * location is the one to go by. The scale is the one of NtUserGetPointerInfoList(). */
++    POINT pos = info->ptHimetricLocation;
++
++    if (!pos.x && !pos.y) return info->ptPixelLocation;
++    if (context->units != 2)
++    {
++        UINT dpi = GetDpiForSystem();
++        pos.x = MulDiv(pos.x, dpi, 2540);
++        pos.y = MulDiv(pos.y, dpi, 2540);
++    }
++    return pos;
+ }
+ 
+ static void send_manipulation(struct interaction_context *context, const POINTER_INFO *info,

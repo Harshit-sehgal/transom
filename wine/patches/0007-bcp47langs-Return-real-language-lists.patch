@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 04:37:15 +0530
+Subject: [PATCH] bcp47langs: Return real language lists.
+
+
+diff --git a/dlls/bcp47langs/Makefile.in b/dlls/bcp47langs/Makefile.in
+index ee013421c3b730270da1531461fe6fe42751f5aa..dfe109169514f6d4b0afa7f4ee8456fc78bda986 100644
+--- a/dlls/bcp47langs/Makefile.in
++++ b/dlls/bcp47langs/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = bcp47langs.dll
+ IMPORTLIB = bcp47langs
++IMPORTS   = combase
+ 
+ SOURCES = \
+ 	main.c
+diff --git a/dlls/bcp47langs/bcp47langs.spec b/dlls/bcp47langs/bcp47langs.spec
+index 1904021219f3244b7e1def5f126bdcbfc14da6aa..714f7d2b53e5ce227d52aa92b85a67dd98492536 100644
+--- a/dlls/bcp47langs/bcp47langs.spec
++++ b/dlls/bcp47langs/bcp47langs.spec
+@@ -31,7 +31,7 @@
+ @ stub DllGetActivationFactory
+ @ stub DllGetClassObject
+ @ stub GetApplicationLanguageOverride
+-@ stub GetApplicationLanguages
++@ stdcall GetApplicationLanguages(long long ptr)
+ @ stub GetApplicationManifestLanguages
+ @ stub GetAppropriateUserLocaleForUserLanguages
+ @ stub GetAppropriateUserPreferredAndDisplayLanguagesForUser
+@@ -53,7 +53,7 @@
+ @ stub GetUserLanguagesForUser
+ @ stub GetUserLocaleFromLanguageProfileOptOut
+ @ stub IsTransientLcid
+-@ stub LanguageListAsMuiForm
++@ stdcall LanguageListAsMuiForm(long ptr long ptr)
+ @ stub LcidFromBcp47
+ @ stub RemoveInputsForAllLanguagesInternal
+ @ stub RemoveUserLanguageInputMethods
+diff --git a/dlls/bcp47langs/main.c b/dlls/bcp47langs/main.c
+index ab0a0b59b91b493486a685fa6b8c87c0b52a282c..c5712a469bae66670063537e85121a78e8f84e1a 100644
+--- a/dlls/bcp47langs/main.c
++++ b/dlls/bcp47langs/main.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -57,8 +58,48 @@ HRESULT WINAPI GetFontFallbackLanguageList(const WCHAR *lang, size_t buffer_leng
+     return S_OK;
+ }
+ 
++/* The user's display languages, most preferred first, as one delimited string. */
++static HRESULT get_display_languages(WCHAR delim, HSTRING *langs)
++{
++    ULONG i, count, len = 0;
++    WCHAR *buffer;
++    HRESULT hr;
++
++    if (!langs) return E_INVALIDARG;
++    *langs = NULL;
++    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, NULL, &len))
++        return HRESULT_FROM_WIN32(GetLastError());
++    if (!(buffer = malloc(len * sizeof(*buffer)))) return E_OUTOFMEMORY;
++    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, buffer, &len))
++        hr = HRESULT_FROM_WIN32(GetLastError());
++    else
++    {
++        /* the list ends with two terminators, or is empty */
++        while (len && !buffer[len - 1]) len--;
++        for (i = 0; i < len; i++) if (!buffer[i]) buffer[i] = delim;
++        hr = WindowsCreateString(buffer, len, langs);
++    }
++    free(buffer);
++    return hr;
++}
++
+ HRESULT WINAPI GetUserLanguages(WCHAR delim, HSTRING *langs)
+ {
+-    FIXME("%lc, %p\n", delim, langs);
+-    return S_OK;
++    TRACE("%#x, %p\n", delim, langs);
++    return get_display_languages(delim, langs);
++}
++
++/* Undocumented. FIXME: Windows narrows the list to the languages the application's manifest declares. */
++HRESULT WINAPI GetApplicationLanguages(ULONG unknown, WCHAR delim, HSTRING *langs)
++{
++    TRACE("%#lx, %#x, %p\n", unknown, delim, langs);
++    return get_display_languages(delim, langs);
++}
++
++/* Undocumented. The names we hand out above come from the MUI functions already. */
++HRESULT WINAPI LanguageListAsMuiForm(WCHAR delim, HSTRING langs, ULONG unknown, HSTRING *mui_langs)
++{
++    TRACE("%#x, %s, %#lx, %p\n", delim, debugstr_w(WindowsGetStringRawBuffer(langs, NULL)), unknown, mui_langs);
++    if (!mui_langs) return E_INVALIDARG;
++    return WindowsDuplicateString(langs, mui_langs);
+ }

@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 04:48:12 +0530
+Subject: [PATCH] windows.ui: Add the JumpList statics; jump lists are not
+ supported.
+
+
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index a2eae427a7460f209b5b1088f267b769dced63c7..e24c6887a02aaa6871dc3073a3b81c904d48f066 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -6,6 +6,7 @@ SOURCES = \
+ 	classes.idl \
+ 	corewindow.c \
+ 	inputpane.c \
++	jumplist.c \
+ 	main.c \
+ 	uisettings.c \
+ 	uiviewsettings.c \
+diff --git a/dlls/windows.ui/classes.idl b/dlls/windows.ui/classes.idl
+index 0f79fdc8f6139d35aa599266354dc41fc6a49674..7ef8840d85f58fadbc790a8718c06d415fbd2929 100644
+--- a/dlls/windows.ui/classes.idl
++++ b/dlls/windows.ui/classes.idl
+@@ -34,11 +34,16 @@ import "windows.ui.core.idl";
+ import "windows.ui.input.idl";
+ import "windows.ui.windowmanagement.idl";
+ import "windows.ui.viewmanagement.idl";
++import "windows.ui.startscreen.idl";
+ 
+ namespace Windows.UI.Core {
+     runtimeclass CoreWindow;
+ }
+ 
++namespace Windows.UI.StartScreen {
++    runtimeclass JumpList;
++}
++
+ namespace Windows.UI.ViewManagement {
+     runtimeclass AccessibilitySettings;
+     runtimeclass UISettings;
+diff --git a/dlls/windows.ui/jumplist.c b/dlls/windows.ui/jumplist.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffde086ecc6dac2eaf7f3203b7e870973071edce
+--- /dev/null
++++ b/dlls/windows.ui/jumplist.c
+@@ -0,0 +1,150 @@
++/* WinRT Windows.UI.StartScreen.JumpList Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++struct jumplist_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IJumpListStatics IJumpListStatics_iface;
++    LONG ref;
++};
++
++static inline struct jumplist_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct jumplist_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct jumplist_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IJumpListStatics ))
++    {
++        *out = &impl->IJumpListStatics_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct jumplist_statics *impl = impl_from_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct jumplist_statics *impl = impl_from_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    FIXME( "iface %p, instance %p stub!\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IJumpListStatics, struct jumplist_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_LoadCurrentAsync( IJumpListStatics *iface, IInspectable **operation )
++{
++    FIXME( "iface %p, operation %p stub!\n", iface, operation );
++    if (operation) *operation = NULL;
++    return E_NOTIMPL;
++}
++
++/* There is no taskbar that could show a jump list. */
++static HRESULT WINAPI statics_IsSupported( IJumpListStatics *iface, boolean *result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++    *result = FALSE;
++    return S_OK;
++}
++
++static const struct IJumpListStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IJumpListStatics methods */
++    statics_LoadCurrentAsync,
++    statics_IsSupported,
++};
++
++static struct jumplist_statics jumplist_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++    1,
++};
++
++IActivationFactory *jumplist_factory = &jumplist_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index 9c766610dd6996ecb109a5f27d7cfb1255882e3e..2c47a7b3249590ace068e3f3bad3d852b52c8a06 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -53,6 +53,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreWindow ))
+         IActivationFactory_QueryInterface( corewindow_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_StartScreen_JumpList ))
++        IActivationFactory_QueryInterface( jumplist_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index 64566fd053ca54923be00430fceafd88200981d7..3f51100f261833b9b959fe8d557bcbfab7b8a01a 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -38,10 +38,14 @@
+ #define WIDL_using_Windows_UI_ViewManagement
+ #include "windows.ui.viewmanagement.h"
+ 
++#define WIDL_using_Windows_UI_StartScreen
++#include "windows.ui.startscreen.h"
++
+ extern IActivationFactory *accessibilitysettings_factory;
+ extern IActivationFactory *uisettings_factory;
+ extern IActivationFactory *uiviewsettings_factory;
+ extern IActivationFactory *inputpane_factory;
++extern IActivationFactory *jumplist_factory;
+ extern IActivationFactory *corewindow_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 758b7928eedaafbfd31d2efd528a3131fc69e186..418b73095f1130eb54eb4321c3c4a009225b45e3 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1115,6 +1115,7 @@ SOURCES = \
+ 	windows.ui.text.core.idl \
+ 	windows.ui.text.idl \
+ 	windows.ui.viewmanagement.core.idl \
++	windows.ui.startscreen.idl \
+ 	windows.ui.viewmanagement.idl \
+ 	windows.ui.windowmanagement.idl \
+ 	windows.ui.xaml.hosting.desktopwindowxamlsource.idl \
+diff --git a/include/windows.ui.startscreen.idl b/include/windows.ui.startscreen.idl
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fe6411b38c5c30a6274097b73e9a8dc713fee9c
+--- /dev/null
++++ b/include/windows.ui.startscreen.idl
+@@ -0,0 +1,54 @@
++/*
++ * Only the interfaces that are needed so far.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++
++namespace Windows.UI.StartScreen {
++    interface IJumpListStatics;
++
++    runtimeclass JumpList;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.UI.StartScreen.JumpList),
++        uuid(a7e0c681-e67e-4b74-8250-3f322c4d92c3)
++    ]
++    interface IJumpListStatics : IInspectable
++    {
++        /* Windows.Foundation.IAsyncOperation<Windows.UI.StartScreen.JumpList *> */
++        HRESULT LoadCurrentAsync([out, retval] IInspectable **operation);
++        HRESULT IsSupported([out, retval] boolean *result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.StartScreen.IJumpListStatics, Windows.Foundation.UniversalApiContract, 2.0),
++        threading(both)
++    ]
++    runtimeclass JumpList
++    {
++    }
++}

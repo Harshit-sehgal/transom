@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 09:02:50 +0530
+Subject: [PATCH] dcomp: Blend child composition windows into the frame of the
+ window behind them.
+
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index d5c5f6655cb682126aaa9eba8a5065093135f8a2..e0f45578de0e7ee0d8b4eea5e487cbe01780fd12 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -147,6 +147,8 @@ ID3D11Texture2D *dcomp_remote_view_texture(struct composition_visual *visual, ID
+ 
+ void dcomp_target_release_back_buffer(struct composition_target *target);
+ BOOL dcomp_target_prepare_back_buffer(struct composition_target *target, const SIZE *size);
++struct composition_target *dcomp_window_target(HWND hwnd, BOOL topmost);
++struct composition_target *dcomp_target_get_host(const struct composition_target *target);
+ void dcomp_target_present_alpha(struct composition_target *target, const void *bits, UINT pitch, const SIZE *size);
+ void dcomp_surface_commit(struct composition_surface *surface);
+ IDXGISurface *dcomp_surface_get_composited_dxgi_surface(struct composition_surface *surface);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 10e7f812ad1132ef451fad5997f25759d64b3f0c..aa1726ff29514e8c5103416823a83ce7fd655921 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -807,6 +807,58 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+     return S_OK;
+ }
+ 
++static void dcomp_composite_embedded_children(const struct composition_target *target, HWND parent, const RECT *clip);
++
++/* Draw the targets of hwnd, and of the windows below it, that target hosts (dcomp_target_get_host()). */
++static void dcomp_composite_embedded_window(const struct composition_target *target, HWND hwnd, const RECT *clip)
++{
++    static const BOOL layers[] = {FALSE, TRUE};
++    struct composition_target *child;
++    D2D_MATRIX_3X2_F matrix;
++    unsigned int i;
++    RECT rect;
++
++    if (!IsWindowVisible(hwnd) || !GetClientRect(hwnd, &rect)) return;
++    MapWindowPoints(hwnd, target->hwnd, (POINT *)&rect, 2);
++    matrix = dcomp_identity_matrix;
++    matrix._31 = rect.left;
++    matrix._32 = rect.top;
++    if (!IntersectRect(&rect, &rect, clip)) return;
++    for (i = 0; i < ARRAY_SIZE(layers); ++i)
++    {
++        if ((child = dcomp_window_target(hwnd, layers[i])) && child->root && dcomp_target_get_host(child) == target)
++            do_composite(target, impl_from_IDCompositionVisual(child->root), &matrix, &rect, 1.0f);
++    }
++    dcomp_composite_embedded_children(target, hwnd, &rect);
++}
++
++static void dcomp_composite_embedded_children(const struct composition_target *target, HWND parent, const RECT *clip)
++{
++    HWND hwnd;
++
++    if (!(hwnd = GetWindow(parent, GW_CHILD))) return;
++    for (hwnd = GetWindow(hwnd, GW_HWNDLAST); hwnd; hwnd = GetWindow(hwnd, GW_HWNDPREV))
++        dcomp_composite_embedded_window(target, hwnd, clip);
++}
++
++/* Compose a window target: its own tree, then, bottom to top, the targets it hosts. */
++static HRESULT do_composite_window(const struct composition_target *target, const SIZE *size)
++{
++    RECT client = {0, 0, size->cx, size->cy};
++    HWND hwnd = target->hwnd;
++    HRESULT hr;
++
++    if (FAILED(hr = do_composite(target, impl_from_IDCompositionVisual(target->root), &dcomp_identity_matrix, NULL, 1.0f)))
++        return hr;
++    /* the target's own tree decides which device the compositor lives on */
++    if (dcomp_gpu_enabled() && !target->gpu) return hr;
++    dcomp_composite_embedded_children(target, hwnd, &client);
++    if (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)
++        while ((hwnd = GetWindow(hwnd, GW_HWNDPREV)))
++            dcomp_composite_embedded_window(target, hwnd, &client);
++    return hr;
++}
++
+ /* The bounds of a visual tree's content, in the coordinate space parent_matrix maps to: what
+  * a target made from a shared visual handle has to compose for another process, which sees
+  * only the pixels (dcomp_remote_compose() below). */
+@@ -1151,7 +1203,6 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+ {
+     struct composition_device *device = impl_from_IDCompositionDevice(iface);
+     struct composition_target *target;
+-    struct composition_visual *visual;
+     unsigned int count, composed, refresh_period, min_period;
+     UINT last_batch_id = ~0u;
+     DWORD last_composite = 0, wait;
+@@ -1180,7 +1231,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+ 
+     while (TRUE)
+     {
+-        BOOL changed;
++        BOOL changed, committed;
+         DWORD now = GetTickCount();
+ 
+         {
+@@ -1200,7 +1251,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+         dcomp_lock();
+         has_window_target = FALSE;
+         LIST_FOR_EACH_ENTRY(target, &device->targets, struct composition_target, entry)
+-            if (!target->shared_visual_handle) has_window_target = TRUE;
++            if (!target->shared_visual_handle && !dcomp_target_get_host(target)) has_window_target = TRUE;
+         /* Consume the frame before composing so a present during the composite sets it again. */
+         if (wait == WAIT_OBJECT_0 && has_window_target && frame_event)
+             ResetEvent(frame_event);
+@@ -1211,6 +1262,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+         if (wait == WAIT_OBJECT_0 && has_window_target) composite_stats.by_event++;
+         else if (device->batch_id != last_batch_id) composite_stats.by_commit++;
+         else if (changed) composite_stats.by_timeout++;
++        committed = device->batch_id != last_batch_id;
+         last_batch_id = device->batch_id;
+         dcomp_commit_watchdog(device);   /* TEMP DIAG */
+ 
+@@ -1240,7 +1292,15 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                 continue;
+             }
+ 
+-            visual = impl_from_IDCompositionVisual(target->root);
++            if (dcomp_target_get_host(target))
++            {
++                /* the thread that composes the host draws it; tell it about new content */
++                dcomp_gpu_release(target);
++                if (committed && frame_event) SetEvent(frame_event);
++                count++;
++                continue;
++            }
++
+             {
+                 RECT client;
+                 SIZE size;
+@@ -1261,7 +1321,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                     }
+                     {
+                         LONGLONG tc = dcomp_qpc();
+-                        target->last_composite_hr = do_composite(target, visual, &dcomp_identity_matrix, NULL, 1.0f);
++                        target->last_composite_hr = do_composite_window(target, &size);
+                         composite_stats.compose += dcomp_qpc() - tc;
+                     }
+                     if (SUCCEEDED(target->last_composite_hr))
+@@ -1297,7 +1357,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                     DWORD *px = target->back_bits, *end = px + (size_t)size.cx * size.cy;
+                     for (; px < end; ++px) *px = target->alpha ? 0 : 0xff000000;
+                 }
+-                if (SUCCEEDED(do_composite(target, visual, &dcomp_identity_matrix, NULL, 1.0f)))
++                if (SUCCEEDED(do_composite_window(target, &size)))
+                 {
+                     dcomp_target_present_back_buffer(target);
+                     count++;
+diff --git a/dlls/dcomp/gpu.c b/dlls/dcomp/gpu.c
+index a5a7517c1cb5ccec2d29178035ca37eea862a944..bf5c17e1a8b91b7e46f555c200a18de08ee28477 100644
+--- a/dlls/dcomp/gpu.c
++++ b/dlls/dcomp/gpu.c
+@@ -510,6 +510,53 @@ static ID3D11Texture2D *dcomp_gpu_open_shared(struct dcomp_gpu *gpu, ID3D11Textu
+     return opened;
+ }
+ 
++/* The last resort for a texture of another device that cannot be shared: a copy made by the CPU.
++ * ponytail: copied again for every frame; fine for what needs it (caption buttons, 46x32 pixels),
++ * keep the copy until the surface changes if something large ever comes through here. */
++static ID3D11Texture2D *dcomp_gpu_copy_through_memory(struct dcomp_gpu *gpu, ID3D11Device *device,
++        ID3D11Texture2D *texture, unsigned int subresource)
++{
++    ID3D11Texture2D *staging, *copy = NULL;
++    D3D11_SUBRESOURCE_DATA data = {0};
++    D3D11_MAPPED_SUBRESOURCE map;
++    ID3D11DeviceContext *context;
++    D3D11_TEXTURE2D_DESC desc;
++    HRESULT hr;
++
++    ID3D11Texture2D_GetDesc(texture, &desc);
++    if (desc.SampleDesc.Count > 1) return NULL;
++    desc.Width = max(1, desc.Width >> (subresource % max(desc.MipLevels, 1)));
++    desc.Height = max(1, desc.Height >> (subresource % max(desc.MipLevels, 1)));
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Usage = D3D11_USAGE_STAGING;
++    desc.BindFlags = 0;
++    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    desc.MiscFlags = 0;
++    if (FAILED(hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &staging)))
++    {
++        ERR("Failed to create a staging texture, hr %#lx.\n", hr);
++        return NULL;
++    }
++    ID3D11Device_GetImmediateContext(device, &context);
++    ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)staging, 0, 0, 0, 0,
++            (ID3D11Resource *)texture, subresource, NULL);
++    if (SUCCEEDED(hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map)))
++    {
++        data.pSysMem = map.pData;
++        data.SysMemPitch = map.RowPitch;
++        desc.Usage = D3D11_USAGE_IMMUTABLE;
++        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        desc.CPUAccessFlags = 0;
++        hr = ID3D11Device_CreateTexture2D(gpu->device, &desc, &data, &copy);
++        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
++    }
++    if (FAILED(hr)) ERR("Failed to copy texture %p, hr %#lx.\n", texture, hr);
++    ID3D11DeviceContext_Release(context);
++    ID3D11Texture2D_Release(staging);
++    return copy;
++}
++
+ static ID3D11Texture2D *dcomp_gpu_sampleable_copy(struct dcomp_gpu *gpu, ID3D11Texture2D *texture,
+         unsigned int subresource, const D3D11_TEXTURE2D_DESC *src_desc)
+ {
+@@ -591,7 +638,9 @@ void dcomp_gpu_draw(struct composition_target *target, ID3D11Texture2D *texture,
+         }
+         if (!gpu->pinned && !gpu->rebind_device && gpu->rebinds < 1)
+             ID3D11Device_AddRef(gpu->rebind_device = device);
+-        return;
++        if (!gpu->pinned || !(own = dcomp_gpu_copy_through_memory(gpu, device, texture, subresource)))
++            return;
++        subresource = 0;
+     }
+     if (own == texture)
+         ID3D11Texture2D_AddRef(own);
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index 72d9a14308dee5341674cc7b704a2c13873ca6d1..840a7e760abdbbcc92a67246d8bd766e449cc71b 100644
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -54,6 +54,58 @@ static BOOL target_wants_alpha(HWND hwnd)
+ static const WCHAR *wine_window_topmost_composed = L"wine_window_topmost_composed";
+ static const WCHAR *wine_window_non_topmost_composed = L"wine_window_non_topmost_composed";
+ 
++/* The window target on hwnd in this process. Call with dcomp_lock() held: target_Release() removes
++ * the property before it takes the lock, so a target found here lives until the lock is released. */
++struct composition_target *dcomp_window_target(HWND hwnd, BOOL topmost)
++{
++    DWORD pid = 0;
++
++    GetWindowThreadProcessId(hwnd, &pid);
++    if (pid != GetCurrentProcessId()) return NULL;
++    return GetPropW(hwnd, topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed);
++}
++
++static struct composition_target *window_frame_target(HWND hwnd)
++{
++    struct composition_target *target;
++
++    if ((target = dcomp_window_target(hwnd, FALSE)) && target->root) return target;
++    if ((target = dcomp_window_target(hwnd, TRUE)) && target->root) return target;
++    return NULL;
++}
++
++/* The target whose frame draws this one, or NULL if it has a frame of its own. DWM blends a child
++ * window that draws only through composition over whatever lies behind it: its parent, or a sibling
++ * (WinUI 3's caption buttons lie over the window's content). Windows cannot be blended that way
++ * here, so the target behind composes the child's tree into its own frame, see
++ * dcomp_composite_embedded(). Call with dcomp_lock() held. */
++struct composition_target *dcomp_target_get_host(const struct composition_target *target)
++{
++    struct composition_target *host = NULL, *other;
++    HWND hwnd = target->hwnd, parent;
++    RECT rect, other_rect;
++    POINT center;
++
++    if (!hwnd || target->shared_visual_handle || !(GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)
++            || !(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP))
++        return NULL;
++
++    for (parent = hwnd; (GetWindowLongW(parent, GWL_STYLE) & WS_CHILD) && (parent = GetAncestor(parent, GA_PARENT));)
++        if ((other = window_frame_target(parent))) return other;
++
++    if (!GetWindowRect(hwnd, &rect)) return NULL;
++    center.x = (rect.left + rect.right) / 2;
++    center.y = (rect.top + rect.bottom) / 2;
++    while ((hwnd = GetWindow(hwnd, GW_HWNDNEXT)))
++    {
++        if (IsWindowVisible(hwnd) && (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)
++                && GetWindowRect(hwnd, &other_rect) && PtInRect(&other_rect, center)
++                && (other = window_frame_target(hwnd)))
++            host = other;
++    }
++    return host;
++}
++
+ static HRESULT STDMETHODCALLTYPE target_QueryInterface(IDCompositionTarget *iface, REFIID iid, void **out)
+ {
+     TRACE("iface %p, iid %s, out %p!\n", iface, debugstr_guid(iid), out);
+@@ -220,7 +272,7 @@ HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost
+         FIXME("Target %p on owned composition popup %p: presenting through a layered window.\n", target, hwnd);
+ 
+     prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
+-    SetPropW(target->hwnd, prop, (HANDLE)1);
++    SetPropW(target->hwnd, prop, target);
+     /* winex11 keeps a WS_EX_NOREDIRECTIONBITMAP window unmapped until it has a composition
+      * target: let it re-evaluate now that it has one */
+     if ((GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) && IsWindowVisible(hwnd))

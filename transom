@@ -1,0 +1,1989 @@
+#!/usr/bin/python3 -I
+"""transom: install and run Windows apps on Linux, each one in its own sandbox and Wine prefix.
+
+  transom install FILE [--name NAME] [--portable] [--with FRAMEWORK.appx]... [-- INSTALLER-ARGS]
+                                                         .msix .msixbundle .appx .exe .msi .zip
+  transom install RECIPE [--name NAME]                   a program from recipes/RECIPE.json, for example: transom install aside
+  transom run NAME [ENTRY] [--] [ARGS or FILES or LINKS]...
+  transom exec NAME WINDOWS-PROGRAM [ARGS]...            for example: transom exec dia winecfg
+  transom update [NAME... | --all] [--quiet]             look for a new version and install it, as Windows does
+  transom auto-update on|off|status                      check every few hours (a systemd user timer)
+  transom list | stop NAME | logs NAME | doctor | --version
+  transom remove NAME [--yes]                            deletes the app and its data (asks first)
+  transom import-winapp NAME                             copies an app of the older tool "winapp"
+
+An app sees its own folder, your Downloads folder, the display, sound, graphics and the network: not the rest of
+your home folder. Settings are in app.json in the app's folder: "share" (more folders), "env", "block_hosts",
+"args" (extra arguments for every start), "browser" (true: the menu entry offers http and https links),
+"camera" and "microphone" (true lets the app use them; they are off unless you say so), "downloads" ("rw", "ro" or false),
+"network" (false: no network at all), "x11" ("isolated": the app gets its own X server, so it cannot watch the
+other windows or the keyboard), "notifications" (false), "hangwatch" (true writes C:\\hang-DATE.txt in the app's prefix
+when a window stops answering: what each thread was doing, for finding the bug). See docs/SECURITY-notes.md.
+"""
+import configparser, contextlib, errno, fcntl, glob, hashlib, json, os, re, select, shlex, shutil, signal, socket, stat, struct
+import subprocess, sys, tempfile, threading, time
+import urllib.parse, urllib.request, unicodedata, zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HOME = Path.home()
+LAUNCHER = Path(os.path.realpath(__file__))     # menu entries and timers must name the real file, not a link to it
+HERE = LAUNCHER.parent
+sys.path.insert(0, str(HERE / 'lib'))           # python3 -I leaves the folder of the script out
+# install.sh puts the launcher in BASE/lib, beside BASE/runtime: that BASE is meant when nothing else is said
+BASE = Path(os.environ.get('TRANSOM_HOME') or (HERE.parent if HERE.name == 'lib' and (HERE.parent / 'runtime').is_dir() else
+                                               HOME / '.local/share/transom'))
+RUNTIME, APPS = BASE / 'runtime', BASE / 'apps'
+MENU = Path(os.environ.get('TRANSOM_MENU') or HOME / '.local/share/applications')
+RUN = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+SHIM, RECIPES = HERE / 'shim', HERE / 'recipes'
+VERSION = (HERE / 'VERSION').read_text().strip() if (HERE / 'VERSION').is_file() else 'from the source folder'
+VCLIBS = 'https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx'
+# Microsoft's shader compiler, from the Windows 8.1 SDK (the source winetricks uses), and its sha256
+D3DCOMPILER = ('https://download.microsoft.com/download/B/0/C/B0C80BA3-8AD6-4958-810B-6882485230B5/standalonesdk/'
+               'Installers/61d57a7a82309cd161a854a6f4619e52.cab', 'fil3585cb2ea5db13cc0838f8d06b5c9679',
+               'e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4')
+GIB = 1 << 30
+# Link types that an app must not take over from the desktop's own programs (a browser app may have http and https)
+KEEP_SCHEMES = {'file', 'http', 'https', 'mailto', 'ftp', 'ftps', 'sftp', 'ssh', 'telnet', 'tel', 'sms', 'irc', 'ircs', 'data',
+                'javascript', 'about', 'blob', 'ws', 'wss', 'smb', 'nfs', 'vnc', 'rdp', 'magnet', 'webcal', 'xmpp', 'sip', 'sips',
+                'git', 'news', 'nntp', 'gopher', 'geo', 'trash', 'recent', 'computer', 'network', 'help', 'info'}
+# Folders of /etc with secrets that a user may be able to read; the rest of /etc is what programs need to run
+ETC_HIDE = ('ssh', 'NetworkManager', 'wireguard', 'openvpn', 'ssl/private', 'sudoers.d', 'cups', 'apt/auth.conf.d', 'ppp',
+            'samba', 'polkit-1', 'security', 'credstore', 'krb5.conf.d')
+
+# Web pages and apps ask for Windows fonts by name. Free fonts of the same letter widths (or the nearest look) stand in.
+# WinUI only draws emoji made of coloured outlines, as Windows has them; Mozilla's font is of that kind, Noto's is not.
+FONTS = {'Arial': ('Liberation Sans', 'Arimo'), 'Times New Roman': ('Liberation Serif', 'Tinos'),
+         'Courier New': ('Liberation Mono', 'Cousine'), 'Consolas': ('DejaVu Sans Mono', 'Noto Sans Mono'),
+         'Segoe UI': ('Noto Sans', 'Open Sans'), 'Segoe UI Emoji': ('/usr/lib/firefox/fonts/TwemojiMozilla.ttf',
+                                                              '/usr/lib/thunderbird/fonts/TwemojiMozilla.ttf', 'Noto Color Emoji'),
+         'Segoe UI Symbol': ('Noto Sans Symbols2', 'DejaVu Sans'), 'Verdana': ('DejaVu Sans',),
+         'Calibri': ('Carlito',), 'Cambria': ('Caladea',), 'Georgia': ('Gelasio', 'Noto Serif')}
+
+# What a new prefix needs beyond Wine's own defaults.
+REG = r'''REGEDIT4
+
+[HKEY_CURRENT_USER\Software\Wine\Drivers]
+"Graphics"="x11"
+
+[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
+"d3dcompiler_47"="native,builtin"
+"winemenubuilder.exe"="builtin"
+
+[HKEY_CURRENT_USER\Software\Wine\WineDbg]
+"ShowCrashDialog"=dword:00000000
+
+[HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements]
+''' + ''.join(f'"Segoe UI{s}"="Noto Sans"\n' for s in ('', ' Light', ' Semibold', ' Semilight', ' Variable',
+                                                        ' Variable Display', ' Variable Small', ' Variable Text'))
+# Where classic programs find the characters that their own font lacks.
+LINKS = '\0'.join(('DejaVuSans.ttf,DejaVu Sans', 'NotoSansCJK-Regular.ttc,Noto Sans CJK JP',
+                   'NotoSansSymbols2-Regular.ttf,Noto Sans Symbols2')) + '\0\0'
+REG += '\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]\n' + ''.join(
+    f'"{f}"=hex(7):{LINKS.encode().hex(",")}\n' for f in ('Tahoma', 'Noto Sans', 'Microsoft Sans Serif', 'Arial', 'Verdana'))
+
+
+def plain(text):
+    """Text for the terminal: names and logs come from the apps, and control characters could retitle the window, fill the
+    clipboard or hide lines"""
+    return re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', str(text))
+
+
+def die(msg):
+    sys.exit(plain(f'transom: {msg}'))
+
+
+def warn(msg):
+    print(plain(f'transom: {msg}'), file=sys.stderr)
+
+
+def read_log(app, limit=4 << 20):
+    """The end of the log of the last run, as plain text. The app writes it: it can be of any size and content"""
+    with open(app.dir / 'last-run.log', 'rb') as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - limit))
+        return plain(f.read(limit).decode('utf-8', 'replace'))
+
+
+# Everything below that reads or writes inside an app's folders goes through these. The app can put any link, pipe or
+# huge file there with its own Linux system calls, and the launcher (outside the sandbox) must not be led to a file of the user.
+
+def open_under(root, path, flags=os.O_RDONLY):
+    """Open path below root, one step at a time without following a link on the way (no race with a running app).
+    A pipe does not block; a link at the end is an error."""
+    parts = Path(path).relative_to(root).parts
+    if '..' in parts or not parts:
+        raise ValueError(path)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for p in parts[:-1]:
+            nfd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def read_under(root, path, limit=1 << 20):
+    """The bytes of a regular file below root, or None: links, devices, pipes and files over limit are refused"""
+    try:
+        fd = open_under(root, path)
+    except (OSError, ValueError):
+        return None
+    with os.fdopen(fd, 'rb') as f:
+        data = f.read(limit + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+    return data if data is not None and len(data) <= limit else None
+
+
+def write_under(root, path, src):
+    """Write bytes (or copy a file object) to path below root. No link on the way is followed, and a link at the end is
+    replaced, not written through: the app may have put one there."""
+    parts = Path(path).relative_to(root).parts
+    if '..' in parts or not parts:
+        raise ValueError(path)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for p in parts[:-1]:
+            try:
+                os.mkdir(p, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nfd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        tmp = f'.transom-{os.urandom(6).hex()}'
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd), 'wb') as f:
+            f.write(src) if isinstance(src, bytes) else shutil.copyfileobj(src, f)
+        os.replace(tmp, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def list_under(root, path):
+    """[(name, is_folder)] of a folder below root; links are not followed and show as files. [] when it is not there."""
+    try:
+        fd = open_under(root, path, os.O_RDONLY | os.O_DIRECTORY) if Path(path) != Path(root) else os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except (OSError, ValueError):
+        return []
+    try:
+        return [(n, stat.S_ISDIR(os.stat(n, dir_fd=fd, follow_symlinks=False).st_mode)) for n in os.listdir(fd)]
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+
+
+def extract_zip(z, dest, limit=8 * GIB):
+    """Unpack a zip below dest the safe way: no '..', no absolute names, no links, no write through a link of the app"""
+    infos = [i for i in z.infolist() if not i.is_dir() and not stat.S_ISLNK(i.external_attr >> 16)]
+    if sum(i.file_size for i in infos) > limit:
+        die('this file is too big to unpack')
+    need_space(dest, sum(i.file_size for i in infos) + GIB // 4, 'unpacking this file')
+    dest.mkdir(parents=True, exist_ok=True)
+    for i in infos:
+        name = Path(i.filename.replace('\\', '/'))
+        if name.is_absolute() or '..' in name.parts or not name.parts or '\0' in i.filename:
+            continue
+        try:
+            with z.open(i) as f:
+                write_under(dest, dest / name, f)
+        except OSError as e:        # a link of the app is in the way: that file is left out
+            warn(f'not unpacked: {i.filename} ({e.strerror})')
+
+
+def free_space(path):
+    p = Path(path)
+    while not p.exists():
+        p = p.parent
+    return shutil.disk_usage(p).free
+
+
+def need_space(path, nbytes, what):
+    if free_space(path) < nbytes:
+        die(f'not enough free disk space for {what}: {free_space(path) >> 20} MB free in {path}, about {nbytes >> 20} MB needed. '
+            'Free some space and try again.')
+
+
+
+def fit_emoji(tables):
+    """Make Mozilla's emoji font usable where Windows' is. It gets a space, as WinUI draws the space between two emoji with
+    the emoji font (glyph 2, empty and not in use, a quarter of an em wide). It loses its digits, # and *, which are blank
+    and would hide numbers on pages that name this font first. Joiners, selectors and the blank keycap get no width."""
+    cmap, hmtx, loca = tables[b'cmap'], tables[b'hmtx'], tables.get(b'loca', b'')
+    em, = struct.unpack('>H', tables[b'head'][18:20])
+    long, = struct.unpack('>H', tables[b'head'][50:52])
+    ends = struct.unpack('>2I', loca[8:16]) if long else struct.unpack('>2H', loca[4:8]) if loca else (0, 1)
+    subs = [(o, *struct.unpack('>2HI', cmap[o:o + 8])) for o in range(4, 4 + 8 * struct.unpack('>H', cmap[2:4])[0], 8)]
+    sub = next((off for _, plat, enc, off in subs if (plat, enc) == (3, 10) and cmap[off:off + 2] == b'\0\x0c'), None)
+    if sub is None or ends[0] != ends[1]:
+        return
+    count, = struct.unpack('>I', cmap[sub + 12:sub + 16])
+    groups = [struct.unpack('>3I', cmap[o:o + 12]) for o in range(sub + 16, sub + 16 + 12 * count, 12)]
+    if any(first <= 0x20 <= last or glyph <= 2 <= glyph + last - first for first, last, glyph in groups):
+        return
+    count, = struct.unpack('>H', tables[b'maxp'][4:6])
+    wide, = struct.unpack('>H', tables[b'hhea'][34:36])     # glyphs from here on share the last width: give each its own
+    metrics = [hmtx[4 * g:4 * g + 4] if g < wide else hmtx[4 * wide - 4:4 * wide - 2] + hmtx[2 * wide + 2 * g:2 * wide + 2 * g + 2]
+               for g in range(count)]
+    for char in (0x200d, 0x20e3, 0xfe0f):
+        for first, last, glyph in groups:
+            if first <= char <= last:
+                metrics[char - first + glyph] = bytes(4)
+    metrics[2] = struct.pack('>2H', em // 4, 0)
+    groups = sorted([g for g in groups if g[0] > 0x39] + [(0x20, 0x20, 2), (0xa0, 0xa0, 2)])
+    new = struct.pack('>2H3I', 12, 0, 16 + 12 * len(groups), 0, len(groups)) + b''.join(struct.pack('>3I', *g) for g in groups)
+    cmap = bytearray(cmap + bytes(-len(cmap) % 4))
+    for o, plat, enc, off in subs:
+        if off == sub:
+            cmap[o + 4:o + 8] = struct.pack('>I', len(cmap))
+    tables[b'cmap'], tables[b'hmtx'] = bytes(cmap) + new, b''.join(metrics)
+    tables[b'hhea'] = tables[b'hhea'][:34] + struct.pack('>H', count)
+
+
+def rename_font(data, family, style):
+    """The same TrueType font under another name. Chromium reads the name in the file itself and drops a font whose name
+    is not the one the page asked for, so a replacement entry in the registry is not enough."""
+    tables = {data[o:o + 4]: data[slice(*(lambda a, n: (a, a + n))(*struct.unpack('>2I', data[o + 8:o + 16])))]
+              for o in range(12, 12 + 16 * struct.unpack('>H', data[4:6])[0], 16)}
+    full = family if style == 'Regular' else f'{family} {style}'
+    names = {1: family, 2: style, 3: f'transom {full}', 4: full, 5: 'Version 1.0', 6: full.replace(' ', '')}
+    old, (count, start) = tables[b'name'], struct.unpack('>2H', tables[b'name'][2:6])
+    for o in range(6, 6 + 12 * count, 12):      # keep the copyright and the licence
+        plat, enc, lang, ident, size, off = struct.unpack('>6H', old[o:o + 12])
+        if (plat, enc, lang) == (3, 1, 0x409) and ident in (0, 13, 14):
+            names[ident] = old[start + off:start + off + size].decode('utf-16-be')
+    records, text = b'', b''
+    for ident, value in sorted(names.items()):
+        value = value.encode('utf-16-be')
+        records += struct.pack('>6H', 3, 1, 0x409, ident, len(value), len(text))
+        text += value
+    tables[b'name'] = struct.pack('>3H', 0, len(names), 6 + len(records)) + records + text
+    tables[b'head'] = tables[b'head'][:8] + bytes(4) + tables[b'head'][12:]
+    tables.pop(b'DSIG', None)
+    if family.endswith('Emoji'):
+        fit_emoji(tables)
+
+    def checksum(b):
+        b += bytes(-len(b) % 4)
+        return sum(struct.unpack(f'>{len(b) // 4}I', b)) & 0xffffffff
+    n, log = len(tables), len(tables).bit_length() - 1
+    head, body = data[:4] + struct.pack('>4H', n, 16 << log, log, 16 * n - (16 << log)), b''
+    for tag, t in sorted(tables.items()):
+        if tag == b'head':
+            fix = 12 + 16 * n + len(body) + 8
+        head += tag + struct.pack('>3I', checksum(t), 12 + 16 * n + len(body), len(t))
+        body += t + bytes(-len(t) % 4)
+    out = bytearray(head + body)
+    out[fix:fix + 4] = struct.pack('>I', (0xb1b0afba - checksum(bytes(out))) & 0xffffffff)
+    return bytes(out)
+
+
+def make_fonts():
+    """Fill BASE/fonts with the fonts in FONTS that this computer has no font for yet. Every sandbox sees that folder."""
+    if not shutil.which('fc-match'):
+        return
+    dest = BASE / 'fonts'
+    dest.mkdir(parents=True, exist_ok=True)
+    for family, stand_ins in FONTS.items():
+        for style in ('Regular',) if family.endswith(('Emoji', 'Symbol')) else ('Regular', 'Bold', 'Italic', 'Bold Italic'):
+            out = dest / f'{family} {style}.ttf'
+            if out.exists() and out.stat().st_size:     # a power cut can leave an empty file
+                continue
+            for name in (family, *stand_ins):
+                weight, slant = 200 if 'Bold' in style else 80, 100 if 'Italic' in style else 0
+                r = ([name, '0', 'False', str(weight), '0', name] if name[0] == '/' and Path(name).is_file() else
+                     subprocess.run(['fc-match', '-f', '%{family}|%{index}|%{variable}|%{weight}|%{slant}|%{file}',
+                                     f'{name}:weight={weight}:slant={slant}'], capture_output=True, text=True).stdout.split('|', 5))
+                if (len(r) < 6 or name.replace(' ', '') not in r[0].replace(' ', '').split(',')
+                        or r[1:4] != ['0', 'False', str(weight)] or (r[4] != '0') != bool(slant)):
+                    continue
+                if name == family:      # the real font is installed
+                    break
+                data = Path(r[5]).read_bytes()
+                if data[:4] != b'\0\1\0\0':
+                    continue
+                tmp = out.with_suffix(f'.{os.getpid()}.tmp')
+                with tmp.open('wb') as f:
+                    f.write(rename_font(data, family, style))
+                    f.flush()
+                    os.fsync(f.fileno())
+                tmp.replace(out)
+                break
+
+
+NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,39}')       # no dot: menu files are called transom-NAME.ENTRY.desktop
+
+
+class App:
+    def __init__(self, name):
+        if not NAME.fullmatch(name):
+            die(f'bad app name {name!r}: use 1 to 40 of a-z 0-9 _ - and start with a letter or digit')
+        self.name, self.dir = name, APPS / name
+        self.prefix, self.home, self.data = self.dir / 'prefix', self.dir / 'home', self.dir / 'data'
+        self.updates = self.dir / 'updates'     # beside the folders of the app, so that the app cannot change what is in it
+        # lock, fifos, the D-Bus proxy: out of the app's reach. Another TRANSOM_HOME can have an app of the same name
+        self.inside = RUN / ('transom' if BASE == HOME / '.local/share/transom' else
+                             'transom-' + hashlib.sha256(str(BASE).encode()).hexdigest()[:8]) / name
+        self.conf_file = self.dir / 'app.json'
+        self.joined = False                     # the last sandbox() call gave its line to a sandbox that was already open
+
+    @property
+    def conf(self):
+        return json.loads(self.conf_file.read_text())
+
+    def save(self, conf):
+        tmp = self.conf_file.with_suffix('.tmp')
+        with tmp.open('w') as f:
+            f.write(json.dumps(conf, indent=2) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(self.conf_file)
+
+    def unix(self, path):
+        """Unix path of a path in C:"""
+        return self.prefix / 'drive_c' / path.split(':', 1)[-1].replace('\\', '/').lstrip('/')
+
+
+def inside(p, *roots):
+    return any(p == r or p.is_relative_to(r) for r in roots)
+
+
+def unsafe_share(p):
+    """Why an app must not get this folder or file with write access, or None. It could plant a program that the user starts
+    later (menu entry, autostart, shell start-up file, this tool itself), or it holds the keys and sockets of the session."""
+    p = Path(os.path.realpath(p))
+    guarded = [BASE, MENU, HERE, RUN, HOME / '.local/bin', HOME / '.local/share/applications', HOME / '.ssh', HOME / '.gnupg',
+               HOME / '.config/autostart', HOME / '.config/systemd', HOME / '.config/environment.d', HOME / '.bashrc',
+               HOME / '.profile', HOME / '.bash_profile', HOME / '.bash_login', HOME / '.zshrc', HOME / '.zshenv', HOME / '.xprofile',
+               HOME / '.pam_environment', HOME / '.bash_logout', HOME / '.xinitrc', HOME / '.xsession', HOME / '.xsessionrc',
+               HOME / '.gitconfig', HOME / '.vimrc', HOME / '.config', HOME / '.local', Path('/proc'), Path('/sys'), Path('/dev'), Path('/run'), Path('/etc'), Path('/usr'), Path('/boot')]
+    for g in guarded:
+        g = Path(os.path.realpath(g))
+        if inside(p, g) or g.is_relative_to(p):
+            return f'{p} holds or is part of {g}'
+    if p.is_dir() and p.is_relative_to(home := Path(os.path.realpath(HOME))) and p.relative_to(home).parts[0].startswith('.'):
+        return f'{p} is in a hidden folder, where programs keep their settings'
+
+
+def downloads(conf=None):
+    """The user's Downloads folder, if the app may see it ("downloads": "rw" (default), "ro", false) and it exists"""
+    if (conf or {}).get('downloads', 'rw') in (False, 'false', 'no', 'off', 'none'):
+        return None
+    try:
+        out = subprocess.run(['xdg-user-dir', 'DOWNLOAD'], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        out = ''
+    for c in (out, str(HOME / 'Downloads')):
+        d = Path(c) if c else None
+        if d and d.is_dir() and os.path.realpath(d) != os.path.realpath(HOME) and not unsafe_share(d):
+            return d
+
+
+# Calls that no Windows program needs and that only widen the kernel's attack surface (x86-64 numbers). Making new user
+# namespaces is stopped by bwrap --disable-userns, not here. Not userfaultfd: Wine uses it (write watches).
+DENY_CALLS = {246: 'kexec_load', 320: 'kexec_file_load', 321: 'bpf', 298: 'perf_event_open', 248: 'add_key',
+              249: 'request_key', 250: 'keyctl', 425: 'io_uring_setup', 426: 'io_uring_enter', 427: 'io_uring_register',
+              165: 'mount', 166: 'umount2', 155: 'pivot_root', 167: 'swapon', 168: 'swapoff', 169: 'reboot', 175: 'init_module',
+              176: 'delete_module', 313: 'finit_module', 163: 'acct', 164: 'settimeofday', 179: 'quotactl', 212: 'lookup_dcookie',
+              304: 'open_by_handle_at', 430: 'fsopen', 431: 'fsconfig', 432: 'fsmount', 433: 'fspick', 429: 'move_mount',
+              428: 'open_tree', 442: 'mount_setattr'}
+TIOCSTI, TIOCLINUX = 0x5412, 0x541c     # put characters into a terminal's input
+
+
+def seccomp_program():
+    """A BPF filter for bwrap --seccomp (x86-64 only, else None): the calls in DENY_CALLS and the ioctls that type into a
+    terminal fail with EPERM. Other kinds of system calls (32-bit, x32) are refused, but for two."""
+    if os.uname().machine != 'x86_64':
+        return None
+    LD, JEQ, JGE, RET, EPERM, ALLOW = 0x20, 0x15, 0x35, 0x06, 0x00050001, 0x7fff0000
+    # first the kind of call, then its number. Wine itself is 64-bit, but to run 32-bit Windows programs it makes two calls
+    # the 32-bit way: modify_ldt (123) and set_thread_area (243). Without them a new prefix hangs.
+    prog = [(LD, 0, 0, 4), (JEQ, 6, 0, 0xc000003e), (JEQ, 0, 3, 0x40000003), (LD, 0, 0, 0), (JEQ, 2, 0, 123), (JEQ, 1, 0, 243),
+            (RET, 0, 0, EPERM), (RET, 0, 0, ALLOW), (LD, 0, 0, 0)]
+    checks = [(JGE, 0x40000000)] + [(JEQ, n) for n in DENY_CALLS]
+    deny = len(prog) + len(checks) + 5              # index of the last line
+    for code, k in checks:
+        prog.append((code, deny - len(prog) - 1, 0, k))
+    prog += [(JEQ, 0, 3, 16), (LD, 0, 0, 24)]       # ioctl: look at its request (the second argument)
+    for k in (TIOCSTI, TIOCLINUX):
+        prog.append((JEQ, deny - len(prog) - 1, 0, k))
+    prog += [(RET, 0, 0, ALLOW), (RET, 0, 0, EPERM)]
+    assert len(prog) == deny + 1
+    return b''.join(struct.pack('<HBBI', *i) for i in prog)
+
+
+def nested_x(app, conf):
+    """Start an X server of its own for the app (Xephyr in a window of the desktop, or Xwayland where there is no X desktop).
+    Returns (process, ':N'). The app then cannot watch the keys and windows of the other programs."""
+    r, w = os.pipe()
+    size = '1280x800'
+    if os.environ.get('DISPLAY') and shutil.which('Xephyr'):
+        cmd = ['Xephyr', '-displayfd', str(w), '-nolisten', 'tcp', '-screen', size, '-resizeable', '-title', f'{app.name} (isolated)']
+    elif os.environ.get('WAYLAND_DISPLAY') and shutil.which('Xwayland'):
+        cmd = ['Xwayland', '-displayfd', str(w), '-nolisten', 'tcp', '-geometry', size]
+    else:
+        die('"x11": "isolated" needs Xephyr (on an X desktop) or Xwayland (on a Wayland desktop). Install xserver-xephyr.')
+    p = subprocess.Popen(cmd, pass_fds=[w], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         preexec_fn=child_dies_with_us)
+    os.close(w)
+    n = b''
+    while not n.endswith(b'\n') and select.select([r], [], [], 15)[0]:
+        chunk = os.read(r, 16)
+        if not chunk:
+            break
+        n += chunk
+    os.close(r)
+    if not re.fullmatch(rb'\d+\n', n):
+        p.kill()
+        die(f'{cmd[0]} did not start, so "x11": "isolated" cannot be used')
+    return p, ':' + n.decode().strip()
+
+
+def xauth_entries(data, number):
+    """The cookies of X display `number` in an Xauthority file, made valid for any host name: the file also holds those of
+    other displays (ssh -X, VNC), and Xlib looks for the name of this computer, which is another one in the sandbox"""
+    out, i = b'', 0
+    try:
+        while i < len(data):
+            family, parts = data[i:i + 2], []
+            i += 2
+            for _ in range(4):      # address, display number, name, cookie
+                n, = struct.unpack('>H', data[i:i + 2])
+                parts.append(data[i + 2:i + 2 + n])
+                i += 2 + n
+            if family in (b'\x01\x00', b'\xff\xff') and parts[1] in (b'', number.encode()) and i <= len(data):
+                out += b'\xff\xff' + b''.join(struct.pack('>H', len(p)) + p for p in (b'', *parts[1:]))
+    except struct.error:
+        pass
+    return out
+
+
+def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, seccomp_fd=None):
+    """The sandbox command line. inside = directory for the control fifo, the D-Bus proxy and the hosts file."""
+    lang = os.environ.get('LANG', '')
+    env = {
+        # USER names the Windows user, and so the folder with the app's settings and sign-ins: it must never change
+        'HOME': app.home, 'USER': conf.get('user') or os.environ.get('USER') or 'user', 'LANG': lang if re.search(r'utf-?8', lang, re.I) else 'C.UTF-8',
+        'PATH': f'/run/transom-shim:{RUNTIME}/bin:/usr/bin:/bin', 'XDG_RUNTIME_DIR': RUN, 'XDG_CURRENT_DESKTOP': 'GNOME',
+        'WINEPREFIX': app.prefix, 'WINEDEBUG': '-all,err+all', 'WINEDLLOVERRIDES': 'mshtml=', 'XDG_DATA_HOME': app.home / '.local/share',
+        'DBUS_SESSION_BUS_ADDRESS': f'unix:path={RUN}/bus',
+        'WINAPP_MEDIA': 'Z:' + str(app.data / 'media').replace('/', '\\'),
+    }
+    for k in ('XCURSOR_THEME', 'XCURSOR_SIZE', 'TZ'):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    if re.search(r'utf-?8', os.environ.get('LC_ALL', ''), re.I):
+        env['LC_ALL'] = os.environ['LC_ALL']
+    display = xdisplay or ('' if conf.get('x11') == 'isolated' else os.environ.get('DISPLAY', ''))
+    if display:
+        env['DISPLAY'] = display
+    cmd = ['bwrap', '--die-with-parent', '--unshare-user', '--disable-userns', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+           '--unshare-cgroup-try', '--hostname', 'transom', '--new-session', '--clearenv']
+    if seccomp_fd is not None:
+        cmd += ['--seccomp', str(seccomp_fd)]
+    for d in ('/usr', '/etc', '/sys'):
+        cmd += ['--ro-bind', d, d]
+    for d in ETC_HIDE:
+        if os.path.isdir(f'/etc/{d}'):
+            cmd += ['--tmpfs', f'/etc/{d}']
+    cmd += ['--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+            '--symlink', 'usr/sbin', '/sbin', '--ro-bind-try', '/usr/lib32', '/lib32', '--proc', '/proc', '--dev', '/dev']
+    for d in ['/dev/dri', '/dev/ntsync', *glob.glob('/dev/nvidia*'), *(glob.glob('/dev/video*') if conf.get('camera') is True else [])]:
+        cmd += ['--dev-bind-try', d, d]
+    cmd += ['--tmpfs', '/tmp', '--tmpfs', '/run', '--tmpfs', '/home', '--perms', '0700', '--tmpfs', RUN]
+    resolv = os.path.realpath('/etc/resolv.conf')
+    if resolv.startswith('/run/'):
+        cmd += ['--ro-bind-try', resolv, resolv]
+    # The X socket in /tmp is not the only way in: the X server also listens on an abstract socket that every sandbox
+    # with the host's network can reach. "x11": "isolated" together with "network": false closes that.
+    m = re.match(r':(\d+)', display)
+    if m:
+        cmd += ['--ro-bind-try', f'/tmp/.X11-unix/X{m[1]}', f'/tmp/.X11-unix/X{m[1]}']
+    if m and not xdisplay:
+        try:
+            cookies = xauth_entries(Path(os.environ.get('XAUTHORITY') or HOME / '.Xauthority').read_bytes(), m[1])
+        except OSError:
+            cookies = b''
+        if cookies:
+            (inside / 'xauth').write_bytes(cookies)
+            cmd += ['--ro-bind', inside / 'xauth', RUN / 'Xauthority']
+            env['XAUTHORITY'] = RUN / 'Xauthority'
+    # sound goes through the filter of lib/sound.py, never straight to the sound server
+    cmd += ['--ro-bind-try', inside / 'sound', RUN / 'pulse/native', '--bind-try', inside / 'bus', RUN / 'bus',
+            '--bind', inside / 'fifo', RUN / 'transom-fifo', '--bind', inside / 'open', RUN / 'transom-open',
+            '--ro-bind', RUNTIME, RUNTIME, '--ro-bind', SHIM, '/run/transom-shim']
+    # Only these folders. The launcher writes its log and settings beside them, so an app must not be able to put a
+    # link to one of the user's files in their place. The installer of an update is one of them, read only.
+    for d in (app.prefix, app.home, app.data):
+        cmd += ['--bind', d, d]
+    cmd += ['--ro-bind-try', app.updates, app.updates, '--ro-bind-try', BASE / 'fonts', app.home / '.local/share/fonts/transom']
+    dl = downloads(conf)
+    if dl:
+        cmd += ['--ro-bind' if conf.get('downloads') == 'ro' else '--bind', dl, app.home / 'Downloads']
+    for d in conf.get('share', []):
+        d = Path(d).expanduser()
+        if not d.exists():
+            continue
+        real = os.path.realpath(d)
+        why = unsafe_share(real)
+        if why:
+            warn(f'not sharing {d} with {app.name}: {why}')
+        else:
+            cmd += ['--bind', real, d]
+    for f in extra_ro:
+        cmd += ['--ro-bind', f, f]
+    for f in extra_rw:
+        cmd += ['--bind', f, f]
+    if conf.get('block_hosts'):
+        hosts = inside / 'hosts'
+        names = ' '.join(h for h in conf['block_hosts'] if re.fullmatch(r'[A-Za-z0-9.-]+', h))
+        hosts.write_text(Path('/etc/hosts').read_text().rstrip() + f'\n0.0.0.0 {names}\n:: {names}\n')
+        cmd += ['--ro-bind', hosts, os.path.realpath('/etc/hosts')]
+    if not net or conf.get('network') is False:
+        cmd += ['--unshare-net']
+    env.update({k: v for k, v in conf.get('env', {}).items() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k)})
+    for k, v in env.items():
+        cmd += ['--setenv', k, v]
+    return [str(c) for c in cmd + ['--chdir', app.home]]
+
+
+# Runs in the sandbox: start the first program, then every program other "transom run" calls send, until the last
+# Windows program has ended. One sandbox for each prefix: two wineservers on one prefix would damage it.
+# The app can write to the fifo too: it gets a shell in its own sandbox, which it has anyway.
+INIT = r'''
+fifo=$XDG_RUNTIME_DIR/transom-fifo
+exec 9<>"$fifo"
+( while IFS= read -r line <&9; do eval "$line" 9>&- & done ) &
+loop=$!
+eval "$1" 9>&-
+status=$?
+wineserver -w 9>&-
+kill $loop
+exit $status
+'''
+
+
+def web_link(raw):
+    """A link that may be handed to the desktop, or None: only http, https and mailto, plain characters, not too long"""
+    try:
+        url = raw.decode('ascii').strip()
+    except UnicodeDecodeError:
+        return None
+    if url.lower().startswith('mailto:') and 'attach' in urllib.parse.unquote(url).lower():      # some mail programs would add the file
+        return None
+    return url if re.fullmatch(r"(?:https?|mailto):[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]{1,2000}", url) else None
+
+
+def serve_links(path, stop, opener=None):
+    """Runs while an app is open: shim/xdg-open in the sandbox writes a link to a pipe, and this opens it in the desktop's
+    browser through the desktop portal. The sandbox is not allowed to call the portal itself: it would open any link type
+    (and so any program that the desktop starts for one). One link a second at most."""
+    def portal(url):
+        subprocess.run(['gdbus', 'call', '--session', '--dest', 'org.freedesktop.portal.Desktop', '--object-path',
+                        '/org/freedesktop/portal/desktop', '--method', 'org.freedesktop.portal.OpenURI.OpenURI', '', url, '@a{sv} {}'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    fd, buf, last = os.open(path, os.O_RDWR | os.O_NONBLOCK), b'', 0
+    while not stop.is_set():
+        if not select.select([fd], [], [], 0.3)[0]:
+            continue
+        try:
+            buf += os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        *lines, buf = buf.split(b'\n')
+        buf = buf[-4096:]
+        for line in lines:
+            url = web_link(line)
+            if url and time.monotonic() - last > 1:
+                last = time.monotonic()
+                try:
+                    (opener or portal)(url)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    os.close(fd)
+
+
+MPRIS = '''<node><interface name="org.mpris.MediaPlayer2"><method name="Raise"/><method name="Quit"/>
+<property name="CanQuit" type="b" access="read"/><property name="CanRaise" type="b" access="read"/>
+<property name="HasTrackList" type="b" access="read"/><property name="Identity" type="s" access="read"/>
+<property name="DesktopEntry" type="s" access="read"/><property name="SupportedUriSchemes" type="as" access="read"/>
+<property name="SupportedMimeTypes" type="as" access="read"/></interface>
+<interface name="org.mpris.MediaPlayer2.Player"><method name="Next"/><method name="Previous"/><method name="Pause"/>
+<method name="PlayPause"/><method name="Stop"/><method name="Play"/>
+<property name="PlaybackStatus" type="s" access="read"/><property name="Rate" type="d" access="read"/>
+<property name="MinimumRate" type="d" access="read"/><property name="MaximumRate" type="d" access="read"/>
+<property name="Metadata" type="a{sv}" access="read"/><property name="Volume" type="d" access="read"/>
+<property name="Position" type="x" access="read"/><property name="CanGoNext" type="b" access="read"/>
+<property name="CanGoPrevious" type="b" access="read"/><property name="CanPlay" type="b" access="read"/>
+<property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/>
+<property name="CanControl" type="b" access="read"/></interface></node>'''
+
+
+def media_state(raw):
+    """(MPRIS status or None, title, artist, album) from what Wine's media controls wrote"""
+    status, title, artist, album = (raw.decode('utf-8', 'replace').split('\n') + [''] * 4)[:4]
+    return {'2': 'Stopped', '3': 'Playing', '4': 'Paused'}.get(status), title, artist, album
+
+
+def media_button(method, status):
+    """The Windows media button (SystemMediaTransportControlsButton) for an MPRIS method"""
+    if method == 'PlayPause':
+        method = 'Pause' if status == 'Playing' else 'Play'
+    return {'Play': 0, 'Pause': 1, 'Stop': 2, 'Next': 6, 'Previous': 7}.get(method)
+
+
+def cmd_media(args):
+    """Runs beside an open app: show what it plays to the desktop, and send it the media keys"""
+    import gi
+    from gi.repository import Gio, GLib
+    app, _ = get(args)
+    entry, bus = next(iter(app.conf['entries'].items())), Gio.bus_get_sync(Gio.BusType.SESSION)
+    state, owner, parent = [None, '', '', ''], 0, os.getppid()
+    V = GLib.Variant
+
+    def prop(name):
+        if name == 'Metadata':
+            m = {'mpris:trackid': V('o', '/transom/track'), 'xesam:title': V('s', state[1] or entry[1]['title'])}
+            if state[2]: m['xesam:artist'] = V('as', [state[2]])
+            if state[3]: m['xesam:album'] = V('s', state[3])
+            return V('a{sv}', m)
+        values = {'PlaybackStatus': V('s', state[0] or 'Stopped'), 'Identity': V('s', entry[1]['title']), 'Position': V('x', 0),
+                'DesktopEntry': V('s', f'transom-{app.name}.{slug(entry[0])}'), 'SupportedUriSchemes': V('as', []),
+                'SupportedMimeTypes': V('as', []), 'Rate': V('d', 1), 'MinimumRate': V('d', 1), 'MaximumRate': V('d', 1),
+                'Volume': V('d', 1)}
+        return values[name] if name in values else V('b', name in ('CanGoNext', 'CanGoPrevious', 'CanPlay', 'CanPause', 'CanControl'))
+
+    def call(_c, _s, _p, _i, method, _a, invocation):
+        button = media_button(method, state[0])
+        if button is not None:
+            try:
+                fd = os.open(RUN / 'transom' / app.name / 'fifo', os.O_WRONLY | os.O_NONBLOCK)
+                os.write(fd, f'wine rundll32 windows.media.mediacontrol.dll,WineMediaButton {button}\n'.encode())
+                os.close(fd)
+            except OSError:
+                pass    # the app is closing
+        invocation.return_value(None)
+
+    def poll():
+        nonlocal state, owner
+        if os.getppid() != parent:
+            os._exit(0)
+        try:    # the app can write anything here: no links, no pipes, not much of it
+            fd = os.open(app.data / 'media', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with open(fd, 'rb') as f:
+                new = list(media_state(f.read(4096) if stat.S_ISREG(os.fstat(fd).st_mode) else b''))
+        except OSError:
+            new = [None, '', '', '']
+        if new == state:
+            return True
+        state = new
+        if state[0] and not owner:
+            owner = Gio.bus_own_name_on_connection(bus, f'org.mpris.MediaPlayer2.transom_{slug(app.name).replace("-", "_").replace(".", "_")}', 0, None, None)
+        elif not state[0] and owner:
+            Gio.bus_unown_name(owner)
+            owner = 0
+        bus.emit_signal(None, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                        V('(sa{sv}as)', ('org.mpris.MediaPlayer2.Player', {k: prop(k) for k in ('PlaybackStatus', 'Metadata')}, [])))
+        return True
+
+    for iface in Gio.DBusNodeInfo.new_for_xml(MPRIS).interfaces:
+        bus.register_object('/org/mpris/MediaPlayer2', iface, call, lambda _c, _s, _p, _i, name: prop(name), None)
+    GLib.timeout_add(500, poll)
+    GLib.MainLoop().run()
+
+
+def cmd_sound(args):
+    """Runs beside an open app: the filter between the app and the sound server"""
+    import asyncio, sound
+    app, _ = get(args)
+    asyncio.run(sound.serve(str(app.inside / 'sound'), str(RUN / 'pulse/native'), app.conf.get('microphone') is True,
+                            lambda: print('ready', flush=True)))
+
+
+def display_problem(conf):
+    """Why no window can be shown, or None"""
+    display, wayland = os.environ.get('DISPLAY', ''), os.environ.get('WAYLAND_DISPLAY')
+    if conf.get('x11') == 'isolated':
+        if (display and shutil.which('Xephyr')) or (wayland and shutil.which('Xwayland')):
+            return None
+        return '"x11": "isolated" needs Xephyr on an X desktop, or Xwayland on a Wayland desktop. Install xserver-xephyr (or xwayland).'
+    m = re.match(r':(\d+)', display)
+    if not display:
+        return ('there is no X display: DISPLAY is not set. This looks like a Wayland session without XWayland: install it '
+                '(for example: sudo apt install xwayland) and log in again.' if wayland else
+                'there is no X display: DISPLAY is not set. Start this from a desktop session.')
+    if not m:
+        return f'DISPLAY={display} is not a local X display, which the sandbox cannot use'
+    if not Path(f'/tmp/.X11-unix/X{m[1]}').exists():
+        return f'DISPLAY={display} but there is no X server: /tmp/.X11-unix/X{m[1]} is missing'
+
+
+def need_tools(conf, gui=True):
+    if not shutil.which('bwrap'):
+        die('bwrap (bubblewrap) is not installed. Install it, for example: sudo apt install bubblewrap  '
+            '(Fedora: sudo dnf install bubblewrap, Arch: sudo pacman -S bubblewrap)')
+    if not (RUNTIME / 'bin/wine').exists() or not (RUNTIME / 'bin/wineserver').exists():
+        die(f'the Wine runtime is missing: {RUNTIME}/bin/wine. Put the runtime folder there (see the README).')
+    if not RUN.is_dir():
+        die(f'XDG_RUNTIME_DIR ({RUN}) does not exist. Log in through a normal desktop session.')
+    problem = display_problem(conf) if gui else None
+    if problem:
+        die(problem)
+
+
+def explain_bwrap(log):
+    """A hint for the failures of bwrap itself"""
+    if re.search(r'bwrap: (No permissions to create new namespace|setting up uid map|creating new namespace|Creating new namespace)', log):
+        return ('the sandbox cannot start: this system does not allow user namespaces for normal programs. On Ubuntu 23.10 and '
+                'later: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0 (or add an AppArmor profile for bwrap). '
+                'On Debian: sudo sysctl kernel.unprivileged_userns_clone=1. Run "transom doctor" to check.')
+    m = re.search(r'^bwrap: .*$', log, re.M)
+    return f'the sandbox cannot start ({m[0]})' if m else None
+
+
+def send_line(app, line):
+    """Give a shell line to the open sandbox of the app, through its fifo. False when there is none, or it is starting or ending."""
+    if re.search(r'[\x00-\x08\x0a-\x1f\x7f]', line) or len(os.fsencode(line)) > 4000:
+        die('the command line has a line break or control character, or is too long')   # a line of a fifo is one command
+    data = os.fsencode(line) + b'\n'
+    try:
+        fd = os.open(app.inside / 'fifo', os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        return os.write(fd, data) == len(data)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+SESSION_FILES = ('fifo', 'open', 'bus', 'pid', 'sound', 'xauth')
+
+
+def child_dies_with_us():
+    import ctypes
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)      # PR_SET_PDEATHSIG
+
+
+def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True):
+    """Run a shell line in the app's sandbox. Returns the exit status (0 when an open sandbox took the line, then
+    app.joined is True), or None when wait is False and the sandbox is open."""
+    if not app.conf_file.exists():
+        die(f'{app.name} was removed')
+    need_tools(app.conf, gui)
+    app.joined = False
+    inside = app.inside
+    inside.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    inside.mkdir(exist_ok=True, mode=0o700)
+    lock = open(inside / 'lock', 'w')
+    fifo = inside / 'fifo'
+    for _ in range(50):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            pass
+        if not wait:
+            lock.close()
+            return None
+        if extra_rw and send_line(app, ''):     # an open sandbox cannot get more files
+            text = f'{app.name} is open and cannot see {extra_rw[0].name}. Close it first, or put the file in Downloads.'
+            subprocess.run(['notify-send', 'transom', text], stderr=subprocess.DEVNULL)
+            die(text)
+        if send_line(app, line):
+            lock.close()
+            app.joined = True
+            return 0
+        time.sleep(0.2)     # the sandbox is starting or ending
+    else:
+        die(f'{app.name} is busy: another transom is starting or stopping it. If it stays so, run: transom stop {app.name}')
+    if not app.conf_file.exists():
+        die(f'{app.name} was removed')
+    conf = app.conf
+    app.updates.mkdir(exist_ok=True)      # bound read only: it has to exist for a sandbox that stays open to see files put there later
+    for f in SESSION_FILES:
+        (inside / f).unlink(missing_ok=True)
+    os.mkfifo(fifo, 0o600)
+    os.mkfifo(inside / 'open', 0o600)
+    (inside / 'pid').write_text(str(os.getpid()))
+    make_fonts()
+    proxy = xserver = media = audio = links = fd = None
+    stop_links = threading.Event()
+    log = open(app.dir / 'last-run.log', 'wb')
+    try:
+        if Path(f'{RUN}/bus').exists() and shutil.which('xdg-dbus-proxy'):
+            ready_r, ready_w = os.pipe()    # the proxy keeps its end open, and ends when ours closes
+            talk = ['--talk=org.freedesktop.Notifications'] if conf.get('notifications') is not False else []
+            proxy = subprocess.Popen(['xdg-dbus-proxy', f'--fd={ready_w}', f'unix:path={RUN}/bus', str(inside / 'bus'), '--filter', *talk],
+                                     pass_fds=[ready_w], preexec_fn=child_dies_with_us)
+            os.close(ready_w)
+            os.read(ready_r, 1)
+        if (RUN / 'pulse/native').exists():
+            audio = subprocess.Popen([sys.executable, '-I', str(LAUNCHER), '_sound', app.name], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=child_dies_with_us)
+            audio.stdout.readline()     # it is listening, or it has ended: then the app has no sound
+        xdisplay = None
+        if conf.get('x11') == 'isolated' and gui:
+            xserver, xdisplay = nested_x(app, conf)
+        links = threading.Thread(target=serve_links, args=(inside / 'open', stop_links), daemon=True)
+        links.start()
+        if conf.get('entries') and Path(f'{RUN}/bus').exists():
+            rm_any(app.data / 'media')
+            media = subprocess.Popen([sys.executable, '-I', str(LAUNCHER), '_media', app.name], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=child_dies_with_us)
+        prog, pass_fds = seccomp_program(), []
+        if prog:
+            fd = tempfile.TemporaryFile()
+            fd.write(prog)
+            fd.seek(0)
+            pass_fds = [fd.fileno()]
+        rc = subprocess.run(bwrap(app, conf, inside, extra_ro, net, extra_rw, xdisplay, pass_fds[0] if pass_fds else None) + ['bash', '-c', INIT, 'transom', line],
+                            stdout=log, stderr=log, stdin=subprocess.DEVNULL, pass_fds=pass_fds).returncode
+        if rc:
+            text = read_log(app)
+            hint = explain_bwrap(text)
+            if hint:
+                warn(hint)
+        return rc
+    finally:
+        try:
+            log.close()
+            if fd is not None:
+                fd.close()
+            stop_links.set()
+            for p in (proxy, media, audio, xserver):
+                if p:
+                    p.terminate()
+                    p.wait()
+            if links:
+                links.join(2)
+            for f in SESSION_FILES:
+                (inside / f).unlink(missing_ok=True)
+        finally:
+            lock.close()        # last: the next start makes files of the same names
+
+
+def rm_any(path):
+    """Remove a file, link, pipe or folder; nothing if it is not there"""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def delete_app(app):
+    """Delete an app's folder, also when the app took away the rights on some of its folders"""
+    for d, names, _ in os.walk(app.dir):
+        for n in names:
+            if not os.path.islink(os.path.join(d, n)):
+                os.chmod(os.path.join(d, n), 0o700)
+    shutil.rmtree(app.dir)
+
+
+def lock_app(app):
+    """Close the app (wine is told to quit; a launcher that does not let go is ended) and return its lock, held. While
+    it is held no sandbox starts."""
+    app.inside.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = open(app.inside / 'lock', 'w')
+    for i in range(80):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except BlockingIOError:
+            if i % 10 == 0:
+                send_line(app, 'wineserver -k')
+            if i == 40:     # wine is stuck: the launcher that holds the sandbox ends it with its own end (bwrap --die-with-parent)
+                try:
+                    pid = int((app.inside / 'pid').read_text())
+                    if b'transom' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                        os.kill(pid, signal.SIGTERM)
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.25)
+    die(f'{app.name} did not stop')
+
+
+def runtime_id():
+    """Names this build of Wine: it changes when the runtime is replaced"""
+    for f in ('share/wine/wine.inf', 'bin/wine'):
+        try:
+            s = (RUNTIME / f).stat()
+            return f'{s.st_size}-{s.st_mtime_ns}'
+        except OSError:
+            pass
+    return ''
+
+
+def refresh_prefix(app):
+    """After the runtime was replaced, bring the prefix up to date with wineboot -u, which Wine does by itself when its
+    wine.inf is newer. The registry is copied first and put back if it fails, so that a failure leaves the old prefix."""
+    conf, rid = app.conf, runtime_id()
+    if not rid or conf.get('runtime') == rid or conf.get('installing'):
+        return
+    regs = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in ('system.reg', 'user.reg', 'userdef.reg')}
+    regs = {f: d for f, d in regs.items() if d}
+    print('Bringing the Windows environment up to date for the new Wine...', flush=True)
+    r = sandbox(app, 'wineboot -u && wineserver -w', net=False, wait=False, gui=False)
+    if r is None:
+        return      # the app is open: at its next start
+    now = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in regs}
+    if r == 0 and all(now.values()):
+        conf = app.conf
+        conf['runtime'] = rid
+        app.save(conf)
+        return
+    for f, data in regs.items():
+        write_under(app.prefix, app.prefix / f, data)
+    warn(f'the update of the Windows environment failed (see {app.dir}/last-run.log); the old registry was put back')
+
+
+def publisher_id(publisher):
+    """The last part of a package name: SHA-256 of the publisher, its first 8 bytes in Crockford's base 32"""
+    bits = int.from_bytes(hashlib.sha256(publisher.encode('utf-16-le')).digest()[:8], 'big') << 1
+    return ''.join('0123456789abcdefghjkmnpqrstvwxyz'[bits >> s & 31] for s in range(60, -1, -5))
+
+
+def local(tag):
+    return tag.rsplit('}', 1)[-1]
+
+
+def read_xml(z, name):
+    if z.getinfo(name).file_size > 4 << 20:
+        die('the manifest of this package is too big')
+    return ET.fromstring(z.read(name))
+
+
+def manifest(package):
+    """The manifest of a package, or of the 64-bit package in a bundle"""
+    with zipfile.ZipFile(package) as z:
+        names = set(z.namelist())
+        if 'AppxManifest.xml' in names:
+            return read_xml(z, 'AppxManifest.xml')
+        for p in read_xml(z, 'AppxMetadata/AppxBundleManifest.xml').iter():
+            if local(p.tag) == 'Package' and p.get('Type') == 'application' and p.get('Architecture') in ('x64', 'neutral'):
+                with z.open(p.get('FileName')) as f, zipfile.ZipFile(f) as inner:
+                    return read_xml(inner, 'AppxManifest.xml')
+    die('this bundle has no 64-bit (x64) package')
+
+
+def find(root, name):
+    return [e for e in root.iter() if local(e.tag) == name]
+
+
+def wants_d3dcompiler(root):
+    """A folder has the WinUI 3 compositor (dwmcorei.dll) without its own d3dcompiler_47.dll. That compositor
+    links shaders at run time, which Wine's own d3dcompiler cannot do: it then remakes its device without end."""
+    for _, _, files in os.walk(root):
+        names = {f.lower() for f in files}
+        if 'dwmcorei.dll' in names and 'd3dcompiler_47.dll' not in names:
+            return True
+    return False
+
+
+CONTROL = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def new_prefix(app):
+    print('Preparing a Windows environment...', flush=True)
+    for d in (app.home / 'Downloads', app.data, app.prefix):
+        d.mkdir(parents=True, exist_ok=True)
+    (app.dir / 'setup.reg').write_text(REG)
+    r = sandbox(app, f'wineboot -i; wine regedit /S {shlex.quote(str(app.dir / "setup.reg"))}; wineserver -w',
+                extra_ro=[app.dir / 'setup.reg'], net=False, gui=False)
+    (app.dir / 'setup.reg').unlink()
+    if r or not (app.prefix / 'system.reg').exists():
+        die(f'the Windows environment could not be made, see {app.dir}/last-run.log')
+    conf = app.conf
+    conf['runtime'] = runtime_id()
+    app.save(conf)
+
+
+def add_framework(app, package):
+    ident = find(manifest(package), 'Identity')[0]
+    full = '_'.join((ident.get('Name', ''), ident.get('Version', ''), ident.get('ProcessorArchitecture', 'neutral'),
+                     ident.get('ResourceId', ''), publisher_id(ident.get('Publisher', ''))))
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,250}', full):      # it becomes the name of a folder, outside the sandbox
+        die(f'{Path(package).name} has a package name that is not allowed')
+    with zipfile.ZipFile(package) as z:
+        extract_zip(z, app.data / 'windows/Program Files/WindowsApps' / full)
+    return ident.get('Name')
+
+
+def walk_files(root):
+    """Regular files below root; links are neither followed nor listed"""
+    for d, _, files in os.walk(root):
+        for f in files:
+            if stat.S_ISREG(os.lstat(os.path.join(d, f)).st_mode):
+                yield Path(d, f)
+
+
+def clean_id(text):
+    return re.sub(r'[^A-Za-z0-9._-]', '-', text or '')[:60] or 'app'
+
+
+def install_package(app, package, frameworks):
+    root = manifest(package)
+    have = {add_framework(app, f) for f in frameworks}
+    for dep in find(root, 'PackageDependency'):
+        if dep.get('Name') in have:
+            continue
+        if dep.get('Name') != 'Microsoft.VCLibs.140.00.UWPDesktop':
+            print(plain(f'Note: the app asks for {dep.get("Name")}. If it does not start, add that package with --with.'))
+            continue
+        print('Getting the Visual C++ libraries from Microsoft...', flush=True)
+        with tempfile.NamedTemporaryFile(suffix='.appx') as tmp:
+            with urllib.request.urlopen(VCLIBS, timeout=60) as r:
+                shutil.copyfileobj(r, tmp)
+            tmp.flush()
+            add_framework(app, tmp.name)
+    (app.data / 'windows').mkdir(exist_ok=True)
+    print('Installing...', flush=True)
+    q = shlex.quote
+    r = sandbox(app, f'wine wineuwp-install {q(str(package))} {q(str(app.data))} --windows {q(str(app.data / "windows"))} '
+                     f'--stage app', extra_ro=[package], net=False)
+    stage = app.data / 'stage/app'
+    if not (stage / 'AppxManifest.xml').exists():
+        die(f'the package was not installed, see {app.dir}/last-run.log')
+    entries = {}
+    for a in find(root, 'Application'):
+        exe = a.get('Executable')
+        visual = find(a, 'VisualElements')
+        if not exe or (visual and visual[0].get('AppListEntry') == 'none'):
+            continue
+        title = visual[0].get('DisplayName', '') if visual else ''
+        if not title or title.startswith('ms-resource:'):
+            title = next((e.text for e in find(root, 'DisplayName') if e.text and not e.text.startswith('ms-resource:')), app.name)
+        icon = None
+        if visual:
+            logo = (visual[0].get('Square150x150Logo') or visual[0].get('Square44x44Logo') or '').replace('\\', '/')
+            stem = str(stage / os.path.splitext(logo)[0])
+            files = [f for f in glob.glob(glob.escape(stem) + '*.png') if 'contrast' not in f]
+            icon = max(files, key=os.path.getsize, default=None)
+        schemes = sorted({p.get('Name') for p in find(a, 'Protocol')} - {None})
+        entries[clean_id(a.get('Id'))] = {'title': title, 'package_exe': exe.replace('\\', '/'), 'icon': icon, 'schemes': schemes}
+    # An app that brings the Windows icon font needs it as a system font here. The package is the app's own work: no link
+    # of it is followed, and it cannot make us write to a link that it put into the prefix.
+    font = next((f for f in walk_files(stage) if f.name == 'SegoeFluentIcons.ttf'), None)
+    data = read_under(app.data, font, 64 << 20) if font else None
+    if data:
+        write_under(app.prefix, app.prefix / 'drive_c/windows/Fonts/SegoeFluentIcons.ttf', data)
+        key = r'HKLM\Software\Microsoft\Windows NT\CurrentVersion'
+        sandbox(app, f"wine reg add '{key}\\Fonts' /v 'Segoe Fluent Icons (TrueType)' /d SegoeFluentIcons.ttf /f; "
+                     f"wine reg add '{key}\\FontSubstitutes' /v 'Segoe MDL2 Assets' /d 'Segoe Fluent Icons' /f", net=False)
+    return entries
+
+
+def add_d3dcompiler(app):
+    url, member, sha = D3DCOMPILER
+    tool = shutil.which('cabextract') or shutil.which('7z')
+    if not tool:
+        print('Note: this app draws better with Microsoft\'s d3dcompiler_47.dll. Install cabextract and reinstall it.')
+        return
+    print('Getting the Direct3D shader compiler from Microsoft...', flush=True)
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r, open(f'{d}/sdk.cab', 'wb') as f:
+                shutil.copyfileobj(r, f)
+            args = ['-q', '-d', d, '-F', member] if tool.endswith('cabextract') else ['e', '-y', f'-o{d}']
+            subprocess.run([tool, *args, f'{d}/sdk.cab', *([] if tool.endswith('cabextract') else [member])],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            dll = Path(d) / member
+            if not dll.is_file() or hashlib.sha256(dll.read_bytes()).hexdigest() != sha:
+                raise OSError('the file is not the expected one')
+        except OSError as e:
+            print(f'Note: could not get d3dcompiler_47.dll ({e}). The app may use ever more memory and stop; '
+                  'transom tries again at the next start.')
+            return
+        write_under(app.prefix, app.prefix / 'drive_c/windows/system32/d3dcompiler_47.dll', dll.read_bytes())
+
+
+def menu_files(app):
+    root = app.home / '.local/share/applications'
+    return sorted(Path(d, f) for d, _, files in os.walk(root) for f in files if f.endswith('.desktop'))
+
+
+def read_desktop(app, path):
+    """The [Desktop Entry] of a menu file that the app's installer made. Links and pipes in its place give nothing."""
+    data = read_under(app.home, path, 1 << 20)
+    c = configparser.RawConfigParser(strict=False, interpolation=None)
+    c.optionxform = str
+    try:
+        c.read_string((data or b'').decode('utf-8', 'replace'))
+    except configparser.Error:
+        return {}
+    return c['Desktop Entry'] if c.has_section('Desktop Entry') else {}
+
+
+def slug(text):
+    text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode()      # é is e
+    return re.sub(r'[^a-z0-9]+', '-', text.lower())[:41].strip('-')[:40].strip('-') or 'app'
+
+
+def find_icon(app, name):
+    if not name:
+        return None
+    files = [f for f in walk_files(app.home / '.local/share/icons') if f.name == f'{name}.png']
+    return str(max(files, key=lambda f: f.stat().st_size)) if files else None
+
+
+def registered_schemes(app):
+    """Link types (myapp://) a normal installer registered, without those of Wine itself"""
+    found = set()
+    for f in ('user.reg', 'system.reg'):
+        key = None
+        for line in (read_under(app.prefix, app.prefix / f, 1 << 28) or b'').decode('utf-8', 'replace').splitlines():
+            if line.startswith('['):
+                m = re.match(r'\[Software\\\\Classes\\\\([a-z][a-z0-9+.-]+)\]', line, re.I)
+                key = m[1].lower() if m else None
+            elif key and line.startswith('"URL Protocol"'):
+                found.add(key)
+    return found
+
+
+def taken_schemes(app):
+    """Link types that a program of the desktop, or another transom app, already opens"""
+    data = [Path(os.environ.get('XDG_DATA_HOME') or HOME / '.local/share'),
+            *map(Path, (os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':')),
+            Path('/var/lib/flatpak/exports/share'), HOME / '.local/share/flatpak/exports/share']
+    lines = []
+    for d in [*(d / 'applications' for d in data), MENU]:
+        try:
+            lines += (d / 'mimeinfo.cache').read_text('utf-8', 'replace').splitlines()
+        except OSError:
+            pass
+    found = set()
+    for line in lines:
+        m = re.match(r'x-scheme-handler/([^=]+)=(.*)', line)
+        if m and any(h and not h.startswith(f'transom-{app.name}.') for h in m[2].split(';')):
+            found.add(m[1])
+    for f in MENU.glob('transom-*.desktop'):
+        if not f.name.startswith(f'transom-{app.name}.'):
+            try:
+                found |= set(re.findall(r'x-scheme-handler/([^;\s]+)', ''.join(re.findall(r'^MimeType=(.*)$', f.read_text('utf-8', 'replace'), re.M))))
+            except OSError:
+                pass
+    return found
+
+
+def is_gui(head):
+    """The start of a program file says it is for Windows' graphical subsystem, not a command line tool"""
+    pe = int.from_bytes(head[60:64], 'little')
+    return head[:2] == b'MZ' and head[pe:pe + 4] == b'PE\0\0' and head[pe + 92:pe + 94] == b'\x02\0'
+
+
+def has_window(exe):
+    with open(exe, 'rb') as f:
+        return is_gui(f.read(4096))
+
+
+def zip_programs(exes, package):
+    """The programs to put in the menu: nearest to the top, the one named like the package first, no helpers."""
+    helper = r'unins|crash|update|setup|^(RestartAgent|DeploymentAgent|createdump)\.'
+    exes = [e for e in exes if not re.search(helper, e.name, re.I)] or exes
+    top = min((len(e.parts) for e in exes), default=0)
+    return sorted((e for e in exes if len(e.parts) == top),
+                  key=lambda e: (not slug(package).startswith(slug(e.stem)), e.name.lower()))
+
+
+def install_zip(app, package):
+    """A program that is a folder in a .zip. Its programs are the .exe files nearest to the top."""
+    dest = app.prefix / 'drive_c/app'
+    with zipfile.ZipFile(package) as z:
+        extract_zip(z, dest)
+    exes = [e.relative_to(dest) for e in walk_files(dest) if e.suffix.lower() == '.exe' and has_window(e)]
+    return main_first(app, {slug(e.stem): {'title': e.stem, 'exe': 'C:\\app\\' + str(e).replace('/', '\\'), 'icon': None, 'schemes': []}
+                            for e in zip_programs(exes, Path(package).stem)})
+
+
+def main_first(app, entries):
+    """The program that "transom run NAME" starts comes first: named like the app, and then the shortest title
+    ("VLC media player" before "VLC media player - reset preferences")"""
+    word = re.match(r'[a-z0-9]+', app.name)[0]
+    return dict(sorted(entries.items(), key=lambda e: (word not in re.sub(r'[^a-z0-9]', '', e[1]['title'].lower()), len(e[1]['title']))))
+
+
+def lnk_program(app, line):
+    """The name of the program that a Start menu link starts: its windows have it as their class, by which the desktop
+    finds the icon of a window"""
+    m = re.search(r'[A-Za-z]:\\.*\.lnk', line, re.I)
+    data = read_under(app.prefix, app.unix(m[0]), 1 << 16) if m else None
+    m = re.search(rb'[A-Za-z]:\\[ -~]{1,300}?\.exe', data or b'', re.I)
+    return m[0].decode().rsplit('\\', 1)[-1].lower() if m else ''
+
+
+def entries_from_menu(app, before_links):
+    """The programs that an installer put in its Start menu, as menu entries"""
+    entries = {}
+    schemes = sorted(registered_schemes(app) - before_links)
+    for f in menu_files(app):
+        d = read_desktop(app, f)
+        if not d.get('Exec') or re.search(r'\b(uninstall\w*|read ?me|licen[cs]e|website|help|documentation|manual|release notes|changelog|what.s new)\b', d.get('Name', ''), re.I):
+            continue
+        # winemenubuilder writes: env WINEPREFIX="..." wine C:\\path\\to.lnk
+        m = re.search(r'\bwine(?:64)?\s+(.*)$', d['Exec'])
+        # the others open a type of file, most of them Wine's own
+        if m and '.lnk' in m[1].lower() and slug(d['Name']) not in entries and not CONTROL.search(m[1]):
+            entries[slug(d['Name'])] = {'title': d['Name'], 'line': 'wine ' + m[1].replace('\\\\', '\\'), 'icon': find_icon(app, d.get('Icon')),
+                                        'schemes': [], 'window_class': lnk_program(app, m[1].replace('\\\\', '\\'))}
+    entries = main_first(app, entries)
+    for e in list(entries.values())[:1]:
+        e['schemes'] = schemes
+    return entries
+
+
+def install_program(app, program, portable, options=()):
+    q = shlex.quote
+    before_links = registered_schemes(app)
+    if portable:
+        dest = app.prefix / 'drive_c/app' / program.name
+        with open(program, 'rb') as f:
+            write_under(app.prefix, dest, f)
+        return {slug(program.stem): {'title': program.stem, 'exe': f'C:\\app\\{program.name}', 'icon': None, 'schemes': []}}
+    print('Starting the installer. Finish it in its own window.', flush=True)
+    start = f'wine msiexec /i {q(str(program))}' if program.suffix.lower() == '.msi' else f'wine {q(str(program))}'
+    before = installed_programs(app)
+    sandbox(app, ' '.join([start, *map(q, options)]), extra_ro=[program])
+    return entries_from_menu(app, before_links) or main_first(app, {
+        slug(e.stem): {'title': e.stem, 'exe': 'C:\\' + str(e).replace('/', '\\'), 'icon': None, 'schemes': []}
+        for e in zip_programs(sorted(installed_programs(app) - before), program.stem)})
+
+
+def installed_programs(app):
+    """Programs with a window in the usual folders, for an installer that makes no Start menu entry"""
+    c = app.prefix / 'drive_c'
+    folders = [c / 'Program Files', c / 'Program Files (x86)', *(c / 'users').glob('*/AppData/Local')]
+    folders = [d for d in folders if d.resolve() == c.resolve() / d.relative_to(c)]      # no links of the app
+    return {e.relative_to(c) for d in folders for e in walk_files(d) if e.suffix.lower() == '.exe' and has_window(e)}
+
+
+def quote_exec(words):
+    """Exec= quoting of the desktop entry specification"""
+    out = []
+    for w in map(str, words):
+        if CONTROL.search(w):
+            raise ValueError(w)
+        w = re.sub(r'(["`$\\])', r'\\\1', w).replace('%', '%%')
+        out.append(f'"{w}"')
+    return ' '.join(out).replace('\\', '\\\\')
+
+
+def menu_kind(schemes, browser=False, taken=()):
+    """Categories and MimeType for the menu entry. Only a browser (the recipe says so) is offered for http and https, and
+    the desktop's chosen default stays; no app takes over file, mailto and the other link types of the desktop, or a
+    link type that a program of the desktop already opens."""
+    ok = [s for s in dict.fromkeys(schemes) if re.fullmatch(r'[a-z][a-z0-9+.-]{0,30}', s or '')
+          and (s in ('http', 'https') and browser or s not in KEEP_SCHEMES and s not in taken)]
+    mime = ''.join(f'x-scheme-handler/{s};' for s in ok)
+    if browser and {'http', 'https'} <= set(ok):
+        return 'Network;WebBrowser;', mime + 'text/html;'
+    return 'Utility;', mime
+
+
+def desktop_text(text, limit=100):
+    """One line of plain text for a value of a .desktop file: no line breaks (they would add keys, such as Exec)"""
+    text = re.sub(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]+', ' ', str(text)).strip()[:limit]
+    return text.replace('\\', '\\\\')
+
+
+def remove_menu(app):
+    for f in MENU.glob(f'transom-{app.name}.*.desktop'):
+        f.unlink()
+
+
+def write_menu(app, conf):
+    MENU.mkdir(parents=True, exist_ok=True)
+    remove_menu(app)
+    taken = taken_schemes(app)
+    for i, (ident, e) in enumerate(conf['entries'].items()):
+        browser = conf.get('browser') is True and i == 0        # the app's main program, not its other entries
+        categories, mime = menu_kind(list(e.get('schemes', [])) + (['http', 'https'] if browser else []), browser, taken)
+        icon = 'application-x-executable'
+        data = read_under(app.dir, Path(e['icon']), 4 << 20) if e.get('icon') else None
+        if data and data[:8] == b'\x89PNG\r\n\x1a\n':       # a PNG, not a copy of some file that the app pointed to
+            (app.dir / f'icon-{slug(ident)}.png').write_bytes(data)
+            icon = str(app.dir / f'icon-{slug(ident)}.png')
+        wm = re.sub(r'[^A-Za-z0-9._+-]', '', e.get('window_class') or os.path.basename(e.get('package_exe') or e.get('exe', '').replace('\\', '/')).lower())
+        try:
+            command = quote_exec([LAUNCHER, 'run', app.name, ident, '--'])
+        except ValueError:
+            continue
+        text = (f'[Desktop Entry]\nType=Application\nName={desktop_text(e["title"]) or app.name}\nComment=Windows app\n'
+                f'Exec={command} %U\n'
+                f'Icon={icon if not CONTROL.search(icon) else "application-x-executable"}\nTerminal=false\nCategories={categories}\n')
+        text += (f'StartupWMClass={wm}\n' if wm else '') + (f'MimeType={mime}\n' if mime else '')
+        (MENU / f'transom-{app.name}.{slug(ident)}.desktop').write_text(text)
+    subprocess.run(['update-desktop-database', str(MENU)], stderr=subprocess.DEVNULL) if shutil.which('update-desktop-database') else None
+
+
+# ---- recipes and updates
+
+def load_recipe(name):
+    """recipes/NAME.json, checked"""
+    path = RECIPES / f'{name}.json'
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', str(name)) or not path.is_file():
+        have = ', '.join(sorted(p.stem for p in RECIPES.glob('*.json'))) or 'none'
+        die(f'no recipe called {name!r} (recipes: {have}), and no such file')
+    try:
+        recipe = json.loads(path.read_text('utf-8'))
+    except ValueError as e:
+        die(f'the recipe {path} is broken: {e}')
+    for key, kind in (('id', str), ('omaha', dict), ('version_dir', str)):
+        if not isinstance(recipe.get(key), kind):
+            die(f'the recipe {path} lacks "{key}"')
+    if version_dir(recipe) is None:
+        die(f'the recipe {path} has a bad "version_dir"')
+    return recipe
+
+
+def version_dir(recipe):
+    parts = [p for p in str(recipe.get('version_dir', '')).replace('\\', '/').split('/') if p]
+    return None if not parts or {'.', '..'} & set(parts) else parts
+
+
+def version_key(v):
+    return tuple(int(x) for x in v.split('.'))
+
+
+def installed_version(app, recipe):
+    """The highest N.N.N.N folder in drive_c/users/<user>/<version_dir>: Chromium puts each version in its own folder,
+    and the newest is the one that is installed. Nothing in the prefix is followed as a link."""
+    users, best = app.prefix / 'drive_c/users', None
+    for user, is_dir in list_under(app.prefix, users):
+        if not is_dir or user == 'Public':
+            continue
+        d = users / user
+        for part in version_dir(recipe):
+            d = d / part
+        for n, is_dir in list_under(app.prefix, d):
+            if is_dir and re.fullmatch(r'\d{1,9}(\.\d{1,9}){3}', n) and list_under(app.prefix, d / n):
+                best = max(best or n, n, key=version_key)
+    return best
+
+
+def wait_version(app, recipe, old, timeout):
+    """The version that appeared after old (the installer ran in a sandbox that stays open: it is not waited for), or None"""
+    end, floor = time.monotonic() + timeout, version_key(old or '0.0.0.0')
+    while True:
+        v = installed_version(app, recipe)
+        if v and version_key(v) > floor:
+            time.sleep(2)       # let the installer finish writing it
+            if installed_version(app, recipe) == v:
+                return v
+        if time.monotonic() > end:
+            return None
+        time.sleep(1)
+
+
+def installer_line(path, update):
+    q = shlex.quote
+    try:
+        extra = shlex.split(getattr(update, 'arguments', '') or '')
+    except ValueError:
+        extra = (update.arguments or '').split()
+    # Chromium's installer unpacks itself beside its own file, and app.updates is read only in the sandbox: run a copy
+    start = 'wine msiexec /i "$d"/' if path.suffix.lower() == '.msi' else 'wine "$d"/'
+    run = 'timeout 3600 ' + ' '.join([start + q(path.name), *map(q, extra)])
+    return (f'(d=$(mktemp -d "$WINEPREFIX/drive_c/transom-update.XXXXXX") && cp --reflink=auto {q(str(path))} "$d"/ && {run}; '
+            'r=$?; rm -rf "${d:?}"; exit $r)')
+
+
+class UpdateFailed(Exception):
+    pass
+
+
+def fetch_installer(app, recipe, update, progress=None):
+    """Download the installer of an update to app.dir/updates (not to the app's own data folder: the app could have put a
+    link there, and this process writes the file). It is checked by lib/omaha.py; the sandbox sees the folder read only."""
+    import omaha
+    if getattr(update, 'size', 0):
+        need_space(app.dir, int(update.size) * 3 + GIB // 4, 'the update')
+    for f in app.updates.glob('*') if app.updates.is_dir() else ():
+        if f.suffix != '.part':     # a download that was cut off goes on where it stopped
+            rm_any(f)
+    app.updates.mkdir(exist_ok=True)
+    try:
+        return Path(omaha.fetch(update, recipe, app.updates, progress))
+    except (omaha.UpdateError, OSError) as e:
+        raise UpdateFailed(str(e))
+
+
+def run_installer(app, recipe, path, update, old):
+    """Run the installer in the app's sandbox. When the app is open it goes to that sandbox, as the installer of Chromium
+    works while the browser runs: the new version appears beside the old one and the browser offers a restart.
+    Returns the new version, or None. The installer stays until the new version is there."""
+    rc = sandbox(app, installer_line(path, update), net=False, gui=False)
+    new = wait_version(app, recipe, old, 900 if app.joined else 20)
+    if new:
+        rm_any(path)
+        for f in app.updates.glob('*'):
+            rm_any(f)
+    elif rc:
+        warn(f'the installer of {app.name} failed (see {app.dir}/last-run.log)')
+    return new
+
+
+def state_file(app):
+    return app.dir / 'update.json'
+
+
+def update_state(app):
+    try:
+        return json.loads(state_file(app).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def update_app(app, progress=None):
+    """Look for a new version of an app that was installed from a recipe, and install it. Returns (status, text):
+    current, updated, failed or skipped. A failure leaves the old version as it was."""
+    conf = app.conf
+    if not conf.get('recipe') or conf.get('installing'):
+        return 'skipped', 'not installed from a recipe: no update source'
+    recipe = load_recipe(conf['recipe'])
+    lock = open(app.dir / 'update.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 'skipped', 'an update is already running'
+    state = update_state(app)
+    try:
+        import omaha
+        old = installed_version(app, recipe)
+        try:
+            update = omaha.check(recipe, old or '0.0.0.0', timeout=20)
+        except (omaha.UpdateError, OSError) as e:
+            raise UpdateFailed(f'no answer from the update server: {e}')
+        if update is None:
+            state.update(fails=0, offline=0, checked=int(time.time()), version=old)
+            return 'current', f'up to date ({old})'
+        path = fetch_installer(app, recipe, update, progress)
+        refresh_prefix(app)
+        new = run_installer(app, recipe, path, update, old)
+        if not new:
+            raise UpdateFailed(f'the installer did not make a new version; {old} still works. The installer is kept in {app.updates}')
+        state.update(fails=0, offline=0, checked=int(time.time()), version=new)
+        return 'updated', f'{old} -> {new}' + (' (restart the app to use it)' if app.joined else '')
+    except UpdateFailed as e:
+        if 'network error' in str(e):       # a laptop is often offline: that is no fault, unless it goes on for weeks
+            state.update(offline=state.get('offline', 0) + 1, error=str(e))
+            return ('failed' if state['offline'] % 60 == 0 else 'offline'), str(e)
+        state.update(fails=state.get('fails', 0) + 1, error=str(e))
+        return 'failed', str(e)
+    finally:
+        state_file(app).write_text(json.dumps(state))
+        lock.close()
+
+
+def notify(text, title='Transom'):
+    if shutil.which('notify-send'):
+        subprocess.run(['notify-send', '-a', 'Transom', '--', title, text], stderr=subprocess.DEVNULL)
+
+
+def all_apps():
+    return [App(c.parent.name) for c in sorted(APPS.glob('*/app.json')) if NAME.fullmatch(c.parent.name)]
+
+
+def cmd_update(args):
+    quiet, names = '--quiet' in args, [a for a in args if not a.startswith('--')]
+    if '--all' in args:
+        apps = all_apps()
+    elif names:
+        apps = [get([n])[0] for n in names]
+    else:
+        die('give the name of an app, or --all')
+    bad = False
+    for app in apps:
+        try:
+            status, text = update_app(app, None if quiet else lambda done, total: None)
+        except SystemExit as e:     # for example: bwrap is missing; the other apps get their turn
+            status, text = 'failed', str(e.code)
+        except Exception as e:      # an odd answer of one server must not stop the updates of the others
+            status, text = 'failed', f'{type(e).__name__}: {e}'
+            state = update_state(app)
+            state_file(app).write_text(json.dumps({**state, 'fails': state.get('fails', 0) + 1, 'error': text}))
+        if status == 'skipped' and '--all' in args:
+            continue
+        state = update_state(app)
+        fails = max(state.get('fails', 0), state.get('offline', 0) if status == 'failed' and 'network error' in text else 0)
+        bad = bad or status == 'offline' and not quiet
+        if not quiet or status in ('updated', 'failed'):
+            print(f'{app.name}: {text}')
+        if status == 'updated':
+            notify(f'{app.name} was updated ({text}).', 'Windows app updated')
+        elif status == 'failed':
+            bad = bad or not quiet or fails >= 3
+            if fails == 3 or fails % 20 == 0:       # not for one failed try: the network may have been away
+                notify(f'The update of {app.name} failed {fails} times: {text}', 'Windows app update failed')
+    sys.exit(1 if bad else 0)
+
+
+def entries_from_version_dir(app, recipe):
+    """When the installer made no Start menu entry: the program in the folder of the versions (Application\\chrome.exe)"""
+    users, found = app.prefix / 'drive_c/users', []
+    for user, is_dir in list_under(app.prefix, users):
+        d = users / user / Path(*version_dir(recipe))
+        for n, folder in list_under(app.prefix, d) if is_dir and user != 'Public' else ():
+            head = read_under(app.prefix, d / n, 4096) if not folder and n.lower().endswith('.exe') else None
+            if head and is_gui(head):
+                found.append(d / n)
+    return {slug(e.stem): {'title': recipe.get('title') or e.stem, 'exe': 'C:\\' + str(e.relative_to(app.prefix / 'drive_c')).replace('/', '\\'),
+                           'icon': None, 'schemes': []} for e in zip_programs(found, recipe['id'])[:1]}
+
+
+def install_recipe(app, recipe):
+    import omaha
+    before = registered_schemes(app)
+    try:
+        update = omaha.check(recipe, '0.0.0.0', timeout=20)
+        if update is None:
+            die(f'the update server has no installer for {recipe["id"]}')
+        print(f'Downloading {recipe.get("title", recipe["id"])} {update.version}...', flush=True)
+        path = fetch_installer(app, recipe, update)
+    except (omaha.UpdateError, UpdateFailed, OSError) as e:
+        die(f'cannot get {recipe["id"]}: {e}')
+    print('Installing...', flush=True)
+    if not run_installer(app, recipe, path, update, None):
+        die(f'the installer ended without a version in {Path(*version_dir(recipe))}, see {app.dir}/last-run.log')
+    return entries_from_menu(app, before) or entries_from_version_dir(app, recipe)
+
+
+def use_recipe(conf, name, recipe):
+    next(iter(conf['entries'].values()))['window_class'] = str(recipe.get('window_class', ''))
+    conf.update(recipe=name, args=recipe.get('args', []), env=recipe.get('env', {}), block_hosts=recipe.get('block_hosts', []),
+                browser=recipe.get('browser') is True, microphone=recipe.get('microphone') is True)
+
+
+def abandon(app):
+    """Ctrl-C or kill during an install: the sandbox is closed, and nothing of it is kept"""
+    try:
+        lock_app(app).close()
+    finally:
+        delete_app(app)
+
+
+def check_file(f, kind):
+    """Stop at a damaged or wrong file before a Windows environment is made for it"""
+    try:
+        if kind == '.zip' or kind.startswith(('.msix', '.appx')):
+            with zipfile.ZipFile(f) as z:
+                names = z.namelist()
+            if kind == '.zip' and not any(n.lower().endswith('.exe') for n in names):
+                die(f'{f.name} has no program (.exe) in it')
+            if kind != '.zip':
+                manifest(f)
+        else:
+            with open(f, 'rb') as h:
+                head = h.read(4)
+            if not head.startswith(b'MZ' if kind == '.exe' else b'\xd0\xcf\x11\xe0'):
+                die(f'{f.name} is not a Windows {"program" if kind == ".exe" else "installer"}. Was it downloaded completely?')
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, EOFError, NotImplementedError, RuntimeError) as e:
+        die(f'{f.name} is damaged, or not what its name says ({e}). Try to download it again')
+
+
+def cmd_install(args):
+    name, frameworks, files, portable, options = None, [], [], False, []
+    if '--' in args:
+        args, options = args[:args.index('--')], args[args.index('--') + 1:]
+    it = iter(args)
+    for a in it:
+        if a == '--name':
+            name = next(it, None) or die('--name needs a name')
+        elif a == '--with':
+            frameworks.append(Path(next(it, '')).resolve())
+        elif a == '--portable':
+            portable = True
+        elif a.startswith('--'):
+            die(f'unknown option {a}')
+        else:
+            files.append(a)
+    if len(files) != 1:
+        die('give one file, or the name of a recipe, to install')
+    recipe, package, kind = None, False, ''
+    if not os.path.exists(files[0]):
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', files[0]):
+            die(f'no such file: {files[0]}')
+        recipe = load_recipe(files[0])
+        name = name or files[0]
+    else:
+        f = Path(files[0]).resolve()
+        if not f.is_file():
+            die(f'{f} is not a file')
+        kind = f.suffix.lower()
+        if kind not in ('.msix', '.msixbundle', '.appx', '.appxbundle', '.exe', '.msi', '.zip'):
+            die(f'{kind or "a file without a type"} is not supported: give an .exe, .msi, .msix, .appx, .msixbundle, .appxbundle or .zip')
+        check_file(f, kind)
+        package = kind.startswith(('.msix', '.appx'))
+        if not name:
+            name = slug(find(manifest(f), 'Identity')[0].get('Name').split('.')[-1] if package else re.split(r'[ _-]?(setup|install)', f.stem, flags=re.I)[0] or f.stem)
+    app = App(name)
+    need_tools({}, gui=False)
+    need_space(BASE, 2 * GIB, 'a new Windows environment')
+    APPS.mkdir(parents=True, exist_ok=True)
+    APPS.chmod(0o700)
+    try:
+        app.dir.mkdir()     # two installs of one name at once: the second one stops here
+    except FileExistsError:
+        die(f'{name} is already installed, or is being installed. Use another --name, or "transom remove {name}" first')
+    app.save({'user': 'user', 'entries': {}, 'share': [], 'env': {}, 'block_hosts': [], 'camera': False, 'microphone': False, 'installing': True})
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.default_int_handler)
+    try:
+        new_prefix(app)
+        if recipe:
+            entries = install_recipe(app, recipe)
+        else:
+            entries = install_package(app, f, frameworks) if package else install_zip(app, f) if kind == '.zip' else install_program(app, f, portable, options)
+        if not entries:
+            die('no program was found after the installation' + ('. If the file is the program itself, not an installer, use --portable'
+                if kind == '.exe' else ''))
+    except KeyboardInterrupt:
+        abandon(app)
+        die('interrupted: nothing was kept')
+    except BaseException:
+        with contextlib.suppress(OSError):
+            log = BASE / f'install-{name}.log'
+            os.replace(app.dir / 'last-run.log', log)
+            warn(f'the log of this failed installation is {log}')
+        delete_app(app)
+        raise
+    conf = app.conf
+    conf['entries'] = entries
+    conf.pop('installing')
+    if recipe:
+        use_recipe(conf, files[0], recipe)
+    # the app or a framework it brings (app.data/windows) has the WinUI compositor
+    if wants_d3dcompiler(app.data if package else app.prefix / 'drive_c'):
+        conf['d3dcompiler'] = True
+        add_d3dcompiler(app)
+    app.save(conf)
+    write_menu(app, conf)
+    print(plain(f'Installed {name}: ' + ', '.join(e['title'] for e in entries.values())))
+    print(f'Start it from the app menu, or with: transom run {name}')
+    if recipe and shutil.which('systemctl') and 'TRANSOM_HOME' not in os.environ and not timer_file().exists():
+        try:
+            cmd_auto_update(['on'])
+            print('Transom keeps this app up to date by itself. To switch that off: transom auto-update off')
+        except SystemExit as e:     # the app itself is installed
+            warn(f'automatic updates are not on: {e.code}. Update by hand with: transom update {name}')
+
+
+def get(args):
+    if not args:
+        die('give the name of an app')
+    app = App(args[0])
+    if not app.conf_file.exists():
+        die(f'{args[0]} is not installed (see: transom list)')
+    return app, args[1:]
+
+
+def cmd_run(args):
+    app, rest = get(args)
+    conf = app.conf
+    if conf.get('installing') or not conf.get('entries'):
+        die(f'{app.name} was not installed completely. Remove it ("transom remove {app.name} --yes") and install it again')
+    ident = next(iter(conf['entries']))
+    if rest and rest[0] in conf['entries']:
+        ident, rest = rest[0], rest[1:]
+    if rest[:1] == ['--']:
+        rest = rest[1:]
+    e = conf['entries'][ident]
+    dl = downloads(conf)
+    dl = os.path.realpath(dl) if dl else None
+    files, out = [], [shlex.quote(str(a)) for a in conf.get('args', [])]
+    for a in rest:
+        if not a.startswith(('-', '/', 'file://')) and os.path.exists(a):      # from a terminal: report.txt, ./folder/x
+            a = os.path.abspath(a)
+        p = Path(urllib.parse.unquote(a[7:]) if a.startswith('file://') else a)
+        if CONTROL.search(a) or CONTROL.search(str(p)):      # also after %0A is decoded: one line of the fifo is one command
+            die('an argument has a line break or control character')
+        if a.startswith('file://') and not p.is_absolute():
+            die(f'{a} is not a file on this computer')
+        if a.startswith('file://') or (p.is_absolute() and p.exists()):
+            p = Path(os.path.realpath(p))
+            if dl and p.is_relative_to(dl):
+                p = app.home / 'Downloads' / p.relative_to(dl)
+            elif not any(p.is_relative_to(os.path.realpath(Path(d).expanduser())) for d in conf.get('share', [])):
+                why = unsafe_share(p)
+                if why:
+                    die(f'{app.name} may not write to {p}: {why}')
+                files.append(p)
+            a = 'Z:' + str(p).replace('/', '\\')
+        out.append(shlex.quote(a))
+    q = shlex.quote
+    if conf.get('d3dcompiler') and not (app.prefix / 'drive_c/windows/system32/d3dcompiler_47.dll').exists():
+        add_d3dcompiler(app)   # the download failed at install
+    if 'package_exe' in e:
+        stage = q(str(app.data / 'stage/app'))
+        line = f'cd {stage} && wine wineuwp-launch --stage "$PWD" --graphics x11 --exe {q(e["package_exe"])}'
+    elif 'exe' in e:
+        line = f'wine {q(e["exe"])}'
+    else:
+        line = e['line']
+    if CONTROL.search(line):
+        die(f'the entry {ident} of {app.name} is damaged')
+    if conf.get('hangwatch') is True:
+        line = f'{{ wine {q(str(RUNTIME / "shim/hangwatch.exe"))} & }}; {line}'
+    refresh_prefix(app)
+    start = time.monotonic()
+    rc = sandbox(app, ' '.join([line, *out]), extra_rw=[f for f in files if f.exists()])
+    if rc and time.monotonic() - start < 8:     # from the menu, nothing at all would be seen
+        text = f'{app.name} ended right after its start. To see why: transom logs {app.name}'
+        warn(text)
+        notify(text)
+    sys.exit(rc)
+
+
+def cmd_exec(args):
+    app, rest = get(args)
+    r = sandbox(app, 'wine ' + shlex.join(rest))
+    if app.joined:      # the app is open: the command runs in it, and what it prints goes to the log of that run
+        print(f'{app.name} is open: the command was sent to it. Its output is in the log: transom logs {app.name}')
+    else:
+        sys.stdout.write(read_log(app))
+    sys.exit(r)
+
+
+def cmd_list(_):
+    for app in all_apps():
+        conf = app.conf
+        titles = ', '.join(e['title'] for e in conf['entries'].values())
+        print(f'{app.name:20} ' + (plain(titles) if not conf.get('installing') else '(not installed completely)') +
+              (f'  [recipe {conf["recipe"]}]' if conf.get('recipe') else ''))
+
+
+def cmd_stop(args):
+    app, _ = get(args)
+    lock_app(app).close()
+    print(f'{app.name} is closed')
+
+
+def cmd_menu(args):
+    """For install.sh: "_menu on" writes the menu entries of all apps again, "_menu off" takes them away"""
+    for app in all_apps():
+        if args == ['on'] and not app.conf.get('installing'):
+            write_menu(app, app.conf)
+        elif args == ['off']:
+            remove_menu(app)
+
+
+def cmd_remove(args):
+    yes = '--yes' in args
+    app, _ = get([a for a in args if a != '--yes'][:1])
+    if not yes:
+        try:
+            ok = input(f'Delete {app.name} with all its settings, sign-ins and data? Type yes: ').strip() == 'yes'
+        except EOFError:
+            die('nothing was deleted (to delete without being asked, add --yes)')
+        if not ok:
+            die('nothing was deleted')
+    lock = lock_app(app)        # held until the folder is gone: no new start in between
+    remove_menu(app)
+    delete_app(app)
+    if shutil.which('update-desktop-database'):
+        subprocess.run(['update-desktop-database', str(MENU)], stderr=subprocess.DEVNULL)
+    lock.close()
+    print(f'Removed {app.name}')
+
+
+def cmd_logs(args):
+    app, _ = get(args[:1])
+    log = app.dir / 'last-run.log'
+    if not log.exists():
+        die(f'{app.name} has no log yet')
+    sys.stdout.write(read_log(app))
+
+
+def systemd_quote(word):
+    return '"' + str(word).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+
+def timer_file():
+    return Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config') / 'systemd/user/transom-update.timer'
+
+
+def cmd_auto_update(args):
+    """A systemd user timer that runs "transom update --all --quiet" about every 5 hours (and after a missed time)"""
+    timer = timer_file()
+    unit_dir, service = timer.parent, timer.with_name('transom-update.service')
+    mode = args[0] if args else ''
+    if mode not in ('on', 'off', 'status'):
+        die('say: transom auto-update on | off | status')
+    if mode != 'status' and not shutil.which('systemctl'):
+        die('auto-update needs systemd (systemctl was not found). Run "transom update --all" from cron instead.')
+    if mode == 'on':
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        service.write_text('[Unit]\nDescription=Update the Windows apps of Transom\n\n[Service]\nType=oneshot\nNice=10\nTimeoutStartSec=3h\n'
+                           f'ExecStart={systemd_quote(LAUNCHER)} update --all --quiet\n')
+        timer.write_text('[Unit]\nDescription=Look for updates of the Windows apps of Transom every 5 hours\n\n[Timer]\n'
+                         'OnCalendar=*-*-* 00/5:00:00\nRandomizedDelaySec=30min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n')
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        r = subprocess.run(['systemctl', '--user', 'enable', '--now', 'transom-update.timer'])
+        die('could not start the timer (is there a systemd user session?)') if r.returncode else print('Updates are checked about every 5 hours.')
+    elif mode == 'off':
+        subprocess.run(['systemctl', '--user', 'disable', '--now', 'transom-update.timer'], stderr=subprocess.DEVNULL)
+        service.unlink(missing_ok=True)
+        timer.unlink(missing_ok=True)
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        print('Automatic updates are off.')
+    else:
+        print('on' if timer.exists() else 'off')
+
+
+def doctor_checks():
+    """[(level, text)]: level is ok, warn or fail"""
+    out = []
+    add = lambda level, text: out.append((level, text))
+    bw = shutil.which('bwrap')
+    if not bw:
+        add('fail', 'bwrap (bubblewrap) is not installed. Install it: sudo apt install bubblewrap (Fedora: dnf install bubblewrap)')
+    else:
+        r = subprocess.run(['bwrap', '--unshare-user', '--disable-userns', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+                            '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '/usr/bin/true'],
+                           capture_output=True, text=True)
+        hint = explain_bwrap(r.stderr)
+        add('ok' if r.returncode == 0 else 'fail', f'bwrap works ({bw})' if r.returncode == 0 else
+            (hint or f'bwrap cannot start a sandbox: {r.stderr.strip()[:200]}'))
+    if (RUNTIME / 'bin/wine').exists() and (RUNTIME / 'bin/wineserver').exists():
+        add('ok', f'Wine runtime in {RUNTIME}')
+    else:
+        add('fail', f'the Wine runtime is missing: {RUNTIME}/bin/wine and wineserver. Put the runtime folder there.')
+    display, wayland = os.environ.get('DISPLAY', ''), os.environ.get('WAYLAND_DISPLAY')
+    problem = display_problem({})
+    if not problem:
+        add('ok', f'X display {display}')
+    elif wayland and not display:
+        add('fail', problem)
+    else:
+        add('fail', problem)
+    m = re.match(r':(\d+)', display)
+    if m:
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(1)
+            s.connect(f'\0/tmp/.X11-unix/X{m[1]}')
+            s.close()
+            add('ok', 'the X server also has an abstract socket, as usual: "x11": "isolated" needs "network": false with it')
+        except OSError:
+            add('ok', 'the X server has no abstract socket')
+    if shutil.which('Xephyr') or shutil.which('Xwayland'):
+        add('ok', 'Xephyr/Xwayland found: "x11": "isolated" can be used')
+    else:
+        add('warn', 'no Xephyr or Xwayland: "x11": "isolated" cannot be used (sudo apt install xserver-xephyr)')
+    add('ok' if RUN.is_dir() else 'fail', f'XDG_RUNTIME_DIR {RUN}' if RUN.is_dir() else f'XDG_RUNTIME_DIR ({RUN}) does not exist')
+    add('ok' if shutil.which('xdg-dbus-proxy') else 'warn', 'xdg-dbus-proxy found' if shutil.which('xdg-dbus-proxy') else
+        'xdg-dbus-proxy is missing: apps get no notifications and no media controls (sudo apt install xdg-dbus-proxy)')
+    if os.environ.get('DBUS_SESSION_BUS_ADDRESS', '').startswith('unix:abstract'):
+        add('warn', 'the session bus is on an abstract socket: a sandbox with the host network can reach it and skip the filter')
+    add('ok' if (RUN / 'pulse/native').exists() else 'warn', 'sound server found' if (RUN / 'pulse/native').exists() else
+        f'no sound server socket at {RUN}/pulse/native: apps will be silent')
+    for tool, why in (('fc-match', 'fonts (fontconfig)'), ('gdbus', 'opening links in your browser'), ('notify-send', 'notices'),
+                      ('xdg-user-dir', 'finding the Downloads folder'), ('update-desktop-database', 'the menu')):
+        if not shutil.which(tool):
+            add('warn', f'{tool} is missing: needed for {why}')
+    free = free_space(BASE)
+    add('ok' if free > 5 * GIB else 'warn' if free > 2 * GIB else 'fail', f'{free >> 30} GB free for apps in {BASE}' + ('' if free > 5 * GIB else ': low'))
+    if os.uname().machine != 'x86_64':
+        add('warn', 'the system call filter (seccomp) is only made for x86-64: it is off on this computer')
+    return out
+
+
+def cmd_doctor(_):
+    bad = False
+    for level, text in doctor_checks():
+        print(f'{level.upper():5}{text}')
+        bad |= level == 'fail'
+    sys.exit(1 if bad else 0)
+
+
+def cmd_import_winapp(args):
+    """Copy an app of the older tool "winapp" (it stays where it is). Absolute paths in its files are made new."""
+    app = App(args[0]) if args else die('give the name of the app')
+    old_base = Path(os.environ.get('TRANSOM_WINAPP_HOME') or HOME / '.local/share/winapp')
+    src = old_base / 'apps' / app.name
+    if not (src / 'app.json').is_file():
+        die(f'there is no winapp app {app.name} in {old_base}/apps')
+    if app.dir.exists():
+        die(f'{app.name} already exists here')
+    lock = open(RUN / 'winapp' / f'{app.name}.lock', 'a') if (RUN / 'winapp').is_dir() else None
+    try:
+        if lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die(f'{app.name} is open in winapp. Close it first (winapp stop {app.name}).')
+    need = sum(f.stat().st_size for f in walk_files(src))
+    APPS.mkdir(parents=True, exist_ok=True)
+    APPS.chmod(0o700)
+    need_space(APPS, need + GIB // 2, 'a copy of the app')
+    tmp = APPS / f'.import-{app.name}-{os.getpid()}'
+    try:
+        def skip(d, names):     # no pipes, sockets or devices: they would block or fail the copy
+            return [n for n in names if not stat.S_IFMT(os.lstat(os.path.join(d, n)).st_mode) in (stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK)]
+        shutil.copytree(src, tmp, symlinks=True, ignore=skip)    # symlinks: dosdevices/z: points to /
+        old, new = str(src), str(app.dir)
+        forms = [(old.replace('/', '\\\\'), new.replace('/', '\\\\')), (old.replace('/', '\\'), new.replace('/', '\\')), (old, new)]
+        left = 0
+        for f in walk_files(tmp):
+            if f.stat().st_size > 16 << 20:
+                continue
+            data = f.read_bytes()
+            if b'\0' in data[:8192] or not any(a.encode() in data for a, _ in forms):
+                left += b'.local/share/winapp' in data
+                continue
+            for a, b in forms:
+                data = data.replace(a.encode(), b.encode())
+            f.write_bytes(data)
+        conf = json.loads((tmp / 'app.json').read_text())
+        conf['imported_from'] = old
+        users = [d.name for d in (tmp / 'prefix/drive_c/users').glob('*') if d.is_dir() and d.name not in ('Public', 'Default', 'All Users', 'Default User')]
+        if len(users) == 1:
+            conf['user'] = users[0]
+        conf.pop('installing', None)
+        (tmp / 'app.json').write_text(json.dumps(conf, indent=2) + '\n')
+        (tmp / 'update.json').unlink(missing_ok=True)
+        tmp.rename(app.dir)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    if (RECIPES / f'{app.name}.json').is_file() and installed_version(app, load_recipe(app.name)):
+        conf = app.conf     # the same program as the recipe's: it gets its updates too
+        use_recipe(conf, app.name, load_recipe(app.name))
+        app.save(conf)
+        print('Updates: with "transom update", or by themselves after "transom auto-update on".')
+    write_menu(app, app.conf)
+    print(f'Imported {app.name} from {old_base}. The old copy is untouched; remove it with winapp when you are happy.')
+    if left:
+        print(f'Note: {left} files still mention the winapp folder (not the app\'s own): check them if the app misbehaves.')
+
+
+def main(argv):
+    cmds = {'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
+            'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
+            'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu}
+    if argv[:1] in (['--version'], ['version']):
+        return print(f'transom {VERSION}')
+    if argv[:1] in (['--help'], ['-h'], ['help']) or argv[1:2] in (['--help'], ['-h']) and argv[0] in cmds:
+        return print(__doc__.strip())
+    if not argv or argv[0] not in cmds:
+        sys.exit(__doc__ if not argv else f'transom: there is no command {plain(argv[0])}. See: transom --help')
+    os.umask(0o077)     # sign-ins and keys are in the apps' folders: no other user of this computer may read them
+    try:
+        cmds[argv[0]](argv[1:])
+    except KeyboardInterrupt:
+        die('interrupted')
+    except BrokenPipeError:
+        sys.exit(1)
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            die('the disk is full. Free some space and try again.')
+        if os.environ.get('TRANSOM_DEBUG'):
+            raise
+        die(f'{e.strerror or e}: {e.filename or ""}'.strip(': '))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

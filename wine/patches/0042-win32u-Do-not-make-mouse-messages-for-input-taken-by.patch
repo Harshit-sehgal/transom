@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 12:03:31 +0530
+Subject: [PATCH] win32u: Do not make mouse messages for input taken by the
+ input site.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 7e006ada49e091f7f13151b9391dad370ef0374d..0e7e6bca17f832f0cdc0369ecdc2cacc375fb029 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -3035,7 +3035,10 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+     send_message( msg->hwnd, WM_SETCURSOR, (WPARAM)msg->hwnd, MAKELONG( hittest, msg->message ));
+ 
+     msg->message = message;
+-    return !eat_msg;
++    /* The input site handles the pointer message, and Windows makes the mouse message only when
++     * DefWindowProc sees the pointer message unhandled. A WM_RBUTTONUP here would make a
++     * WM_CONTEXTMENU, a second menu request that closes the menu opened by the pointer message. */
++    return !eat_msg && !routed_to_sink;
+ }
+ 
+ /***********************************************************************

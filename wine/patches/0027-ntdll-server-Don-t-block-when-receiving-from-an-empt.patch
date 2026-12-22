@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 10:16:16 +0530
+Subject: [PATCH] ntdll, server: Don't block when receiving from an empty
+ non-blocking ALPC port.
+
+CoreMessaging receives from its ports until they are empty. When a compositor thread registered its endpoint after
+the UI thread had looked for it, the notification sent the UI thread into a receive that never returned.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/ntdll/unix/alpc.c b/dlls/ntdll/unix/alpc.c
+index 1f9436950e03e8272676eacd836f1e38a185d18b..fdd3be93f7ec5c51531b4176d2fec81f392a9d8a 100644
+--- a/dlls/ntdll/unix/alpc.c
++++ b/dlls/ntdll/unix/alpc.c
+@@ -231,6 +231,8 @@ NTSTATUS WINAPI NtAlpcConnectPort( HANDLE *port_handle, UNICODE_STRING *port_nam
+            port_attr, (int)flags, required_server_sid, connect_msg, connect_msg_size, send_msg_attr,
+            recv_msg_attr, timeout );
+ 
++    if (port_attr) TRACE( "port flags %#x\n", (int)port_attr->Flags );
++
+     if (!port_handle || !port_name) return STATUS_INVALID_PARAMETER;
+     *port_handle = NULL;
+ 
+diff --git a/server/alpc.c b/server/alpc.c
+index 0674e1f811353742c7c206ccd87cb5821bb012c9..426cfb55285fbed656d041ed7913cb7b23a3c6e5 100644
+--- a/server/alpc.c
++++ b/server/alpc.c
+@@ -523,6 +523,8 @@ DECL_HANDLER(alpc_receive)
+     {
+         if (port->status == REFUSED) set_error( STATUS_PORT_CONNECTION_REFUSED );
+         else if (port->status == DISCONNECTED) set_error( STATUS_PORT_DISCONNECTED );
++        /* CoreMessaging receives from such a port until this says that it is empty */
++        else if (!req->reply_id && (port->flags & ALPC_PORTFLG_NON_BLOCKING_RECEIVE)) set_error( STATUS_UNSUCCESSFUL );
+         else
+         {
+             if (req->reply_id) reply->wait = alloc_handle( current->process, owner->reply_sync, SYNCHRONIZE, 0 );

@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 04:17:09 +0530
+Subject: [PATCH] windows.applicationmodel: Implement IPackageId for the
+ current package.
+
+
+diff --git a/dlls/windows.applicationmodel/package.c b/dlls/windows.applicationmodel/package.c
+index 5d5518848ed7b1829d0a23050d5daa2f3cf520d5..51de09b8210efabd49f89d7b6b31dabcca1f57d9 100644
+--- a/dlls/windows.applicationmodel/package.c
++++ b/dlls/windows.applicationmodel/package.c
+@@ -20,6 +20,7 @@
+ #include "private.h"
+ #include "wine/debug.h"
+ 
++#include "appmodel.h"
+ #include "pathcch.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(model);
+@@ -373,6 +374,203 @@ static const struct IStorageItemVtbl storage_item_vtbl =
+     storage_item_IsOfType,
+ };
+ 
++LONG WINAPI GetCurrentPackageFamilyName( UINT32 *length, WCHAR *name );
++LONG WINAPI GetCurrentPackageId( UINT32 *length, BYTE *buffer );
++
++/* Describes the package of the current process, the only one IPackageStatics can return. */
++struct package_id
++{
++    IPackageId IPackageId_iface;
++    LONG ref;
++};
++
++static inline struct package_id *impl_from_IPackageId( IPackageId *iface )
++{
++    return CONTAINING_RECORD( iface, struct package_id, IPackageId_iface );
++}
++
++static HRESULT WINAPI package_id_QueryInterface( IPackageId *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IPackageId ))
++    {
++        *out = iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI package_id_AddRef( IPackageId *iface )
++{
++    struct package_id *impl = impl_from_IPackageId( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI package_id_Release( IPackageId *iface )
++{
++    struct package_id *impl = impl_from_IPackageId( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI package_id_GetIids( IPackageId *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI package_id_GetRuntimeClassName( IPackageId *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.ApplicationModel.PackageId";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
++}
++
++static HRESULT WINAPI package_id_GetTrustLevel( IPackageId *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++/* The caller frees the result. */
++static HRESULT get_current_id( PACKAGE_ID **id )
++{
++    UINT32 size = 0;
++    LONG ret;
++
++    *id = NULL;
++    if ((ret = GetCurrentPackageId( &size, NULL )) != ERROR_INSUFFICIENT_BUFFER)
++        return ret ? HRESULT_FROM_WIN32( ret ) : E_UNEXPECTED;
++    if (!(*id = malloc( size ))) return E_OUTOFMEMORY;
++    if (!(ret = GetCurrentPackageId( &size, (BYTE *)*id ))) return S_OK;
++    free( *id );
++    *id = NULL;
++    return HRESULT_FROM_WIN32( ret );
++}
++
++static HRESULT get_id_string( SIZE_T offset, HSTRING *value )
++{
++    const WCHAR *str;
++    PACKAGE_ID *id;
++    HRESULT hr;
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if (FAILED(hr = get_current_id( &id ))) return hr;
++    str = *(WCHAR **)((BYTE *)id + offset);
++    hr = WindowsCreateString( str, str ? wcslen( str ) : 0, value );
++    free( id );
++    return hr;
++}
++
++static HRESULT get_name_string( LONG (WINAPI *func)( UINT32 *, WCHAR * ), HSTRING *value )
++{
++    WCHAR buffer[256]; /* package full and family names are limited to 127 and 64 characters */
++    UINT32 len = ARRAY_SIZE(buffer);
++    LONG ret;
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if ((ret = func( &len, buffer ))) return HRESULT_FROM_WIN32( ret );
++    return WindowsCreateString( buffer, wcslen( buffer ), value );
++}
++
++static HRESULT WINAPI package_id_get_Name( IPackageId *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    return get_id_string( offsetof(PACKAGE_ID, name), value );
++}
++
++static HRESULT WINAPI package_id_get_Version( IPackageId *iface, PackageVersion *value )
++{
++    PACKAGE_ID *id;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    if (FAILED(hr = get_current_id( &id ))) return hr;
++    value->Major = id->version.Major;
++    value->Minor = id->version.Minor;
++    value->Build = id->version.Build;
++    value->Revision = id->version.Revision;
++    free( id );
++    return S_OK;
++}
++
++static HRESULT WINAPI package_id_get_Architecture( IPackageId *iface, __x_ABI_CWindows_CSystem_CProcessorArchitecture *value )
++{
++    PACKAGE_ID *id;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    if (FAILED(hr = get_current_id( &id ))) return hr;
++    *value = id->processorArchitecture;
++    free( id );
++    return S_OK;
++}
++
++static HRESULT WINAPI package_id_get_ResourceId( IPackageId *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    return get_id_string( offsetof(PACKAGE_ID, resourceId), value );
++}
++
++static HRESULT WINAPI package_id_get_Publisher( IPackageId *iface, HSTRING *value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI package_id_get_PublisherId( IPackageId *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    return get_id_string( offsetof(PACKAGE_ID, publisherId), value );
++}
++
++static HRESULT WINAPI package_id_get_FullName( IPackageId *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    return get_name_string( GetCurrentPackageFullName, value );
++}
++
++static HRESULT WINAPI package_id_get_FamilyName( IPackageId *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    return get_name_string( GetCurrentPackageFamilyName, value );
++}
++
++static const struct IPackageIdVtbl package_id_vtbl =
++{
++    package_id_QueryInterface,
++    package_id_AddRef,
++    package_id_Release,
++    /* IInspectable methods */
++    package_id_GetIids,
++    package_id_GetRuntimeClassName,
++    package_id_GetTrustLevel,
++    /* IPackageId methods */
++    package_id_get_Name,
++    package_id_get_Version,
++    package_id_get_Architecture,
++    package_id_get_ResourceId,
++    package_id_get_Publisher,
++    package_id_get_PublisherId,
++    package_id_get_FullName,
++    package_id_get_FamilyName,
++};
++
+ struct package
+ {
+     IPackage IPackage_iface;
+@@ -444,8 +642,22 @@ static HRESULT WINAPI package_GetTrustLevel( IPackage *iface, TrustLevel *trust_
+ 
+ static HRESULT WINAPI package_get_Id( IPackage *iface, IPackageId **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    struct package_id *impl;
++    UINT32 size = 0;
++    LONG ret;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if ((ret = GetCurrentPackageId( &size, NULL )) != ERROR_INSUFFICIENT_BUFFER) return HRESULT_FROM_WIN32( ret );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++
++    impl->IPackageId_iface.lpVtbl = &package_id_vtbl;
++    impl->ref = 1;
++
++    *value = &impl->IPackageId_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFolder **value )

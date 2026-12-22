@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 14 Dec 2026 12:21:30 +0530
+Subject: [PATCH] dxgi: Keep the area outside of the dirty rectangles in
+ Present1().
+
+Also snapshot composition swapchains that only a dcomp visual can show, because the buffers rotate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+index 8372bac7473f620d98fa4e36203005a74fb41ab7..9b0244d253867fab1d246f711bb2b62c175edd76 100644
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -294,10 +294,82 @@ static BOOL d3d11_swapchain_is_composition_bound(struct d3d11_swapchain *swapcha
+ 
+     if (FAILED(IDXGISwapChain4_GetPrivateData(&swapchain->IDXGISwapChain4_iface,
+             &GUID_wine_dxgi_composition_bound, &size, &bound)) || size != sizeof(bound))
+-        return FALSE;
++    {
++        HWND hwnd = d3d11_swapchain_get_hwnd(swapchain);
++
++        /* Without an island to show its window over, a CreateSwapChainForComposition() swapchain
++         * can only be seen as the content of a dcomp visual (Chromium). */
++        return GetPropW(hwnd, L"__wine_dxgi_composition") && !GetPropW(hwnd, L"__wine_dxgi_bridge");
++    }
+     return !!bound;
+ }
+ 
++/* Present1() with dirty rectangles: everything outside of them is as in the previous frame. That
++ * frame is in the last back buffer, because the buffers rotate on every present. */
++static void d3d11_swapchain_keep_clean_area(struct d3d11_swapchain *swapchain, const DXGI_PRESENT_PARAMETERS *params)
++{
++    ID3D11Texture2D *current = NULL, *previous = NULL;
++    struct wined3d_swapchain_desc wined3d_desc;
++    ID3D11DeviceContext *context = NULL;
++    HRGN clean = NULL, dirty = NULL;
++    D3D11_TEXTURE2D_DESC desc;
++    ID3D11Device *device = NULL;
++    RGNDATA *data = NULL;
++    unsigned int i;
++    DWORD size;
++
++    if (params->pScrollRect)
++        FIXME("Ignoring scroll rectangle %s.\n", wine_dbgstr_rect(params->pScrollRect));
++    if (!params->DirtyRectsCount || !params->pDirtyRects || !swapchain->present_count)
++        return;
++
++    wined3d_mutex_lock();
++    wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
++    wined3d_mutex_unlock();
++    if (wined3d_desc.backbuffer_count < 2)
++        return;
++
++    if (FAILED(IDXGISwapChain4_GetBuffer(&swapchain->IDXGISwapChain4_iface, 0, &IID_ID3D11Texture2D, (void **)&current))
++            || FAILED(IDXGISwapChain4_GetBuffer(&swapchain->IDXGISwapChain4_iface, wined3d_desc.backbuffer_count - 1,
++            &IID_ID3D11Texture2D, (void **)&previous)))
++        goto done;
++    ID3D11Texture2D_GetDesc(current, &desc);
++
++    if (!(clean = CreateRectRgn(0, 0, desc.Width, desc.Height)) || !(dirty = CreateRectRgn(0, 0, 0, 0)))
++        goto done;
++    for (i = 0; i < params->DirtyRectsCount; ++i)
++    {
++        const RECT *r = &params->pDirtyRects[i];
++
++        SetRectRgn(dirty, r->left, r->top, r->right, r->bottom);
++        CombineRgn(clean, clean, dirty, RGN_DIFF);
++    }
++    if (!(size = GetRegionData(clean, 0, NULL)) || !(data = malloc(size)) || !GetRegionData(clean, size, data)
++            || !data->rdh.nCount)
++        goto done;
++
++    if (FAILED(IWineDXGIDevice_QueryInterface(swapchain->device, &IID_ID3D11Device, (void **)&device)))
++        goto done;
++    ID3D11Device_GetImmediateContext(device, &context);
++    for (i = 0; i < data->rdh.nCount; ++i)
++    {
++        const RECT *r = (const RECT *)data->Buffer + i;
++        D3D11_BOX box = {r->left, r->top, 0, r->right, r->bottom, 1};
++
++        ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)current, 0, r->left, r->top, 0,
++                (ID3D11Resource *)previous, 0, &box);
++    }
++
++done:
++    free(data);
++    if (clean) DeleteObject(clean);
++    if (dirty) DeleteObject(dirty);
++    if (context) ID3D11DeviceContext_Release(context);
++    if (device) ID3D11Device_Release(device);
++    if (previous) ID3D11Texture2D_Release(previous);
++    if (current) ID3D11Texture2D_Release(current);
++}
++
+ static void d3d11_swapchain_release_presented_surface(struct d3d11_swapchain *swapchain)
+ {
+     unsigned int i;
+@@ -1222,8 +1294,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_Present1(IDXGISwapChain4 *iface
+     dxgi_composition_window_set_withdrawn(d3d11_swapchain_get_hwnd(swapchain),
+             d3d11_swapchain_is_composition_bound(swapchain));
+ 
+-    if (present_parameters)
+-        FIXME("Ignored present parameters %p.\n", present_parameters);
++    if (present_parameters && !(flags & DXGI_PRESENT_TEST))
++        d3d11_swapchain_keep_clean_area(swapchain, present_parameters);
+ 
+     return d3d11_swapchain_present(swapchain, sync_interval, flags);
+ }
