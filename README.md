@@ -1,20 +1,28 @@
 # Transom
 
-Transom installs and runs Windows apps on Linux, each one in its own sandbox, and keeps them up to date from the
-publisher's own update server.
+Transom installs and runs Windows apps on Linux, each one in its own sandbox, and keeps them up to date.
 
-It was written to run the [Aside](https://aside.com) browser, which is made for Windows and macOS only. It also runs
-other programs that plain Wine has trouble with, above all apps built with WinUI 3 and apps that come as an MSIX package.
-
-    transom install aside            # by name: Transom knows where Aside comes from and checks its signature
-    transom install Setup.exe        # or any .exe, .msi, .msix, .appx or .zip
-    transom run aside                # or from the app menu
+    transom search krita
+    transom install krita            # any app of the public winget catalogue, by name
+    transom install aside            # an app that Transom has a recipe for
+    transom install Setup.exe        # or a file: .exe, .msi, .msix, .appx or .zip
+    transom run krita                # or from the app menu
     transom update --all
+
+It is an alternative to plain Wine, Bottles and similar tools. What is different:
+
+- **Apps that Wine cannot run.** The Wine in it has about 120 changes of its own. They make the
+  [Aside](https://aside.com) browser run, and other apps that are built with WinUI 3 or packed as MSIX. They also repair
+  things in new versions of Firefox, Krita, ShareX and others.
+- **Apps by name.** You do not look for installers. Transom reads the catalogue of Microsoft's `winget`, which has thousands of
+  apps, downloads the installer from its publisher and checks it.
+- **Updates.** Transom looks for new versions every few hours and installs them, as Windows would.
+- **A sandbox.** An app sees your Downloads folder and nothing else of your home folder.
 
 What is in it:
 
-- **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds about
-  100 patches. [docs/ASIDE.md](docs/ASIDE.md) describes the two that Aside needed.
+- **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds more
+  than 120 patches. [docs/ASIDE.md](docs/ASIDE.md) describes the ones that Aside needed.
 - **A launcher** in Python with no dependencies outside the standard library. It gives every app its own Wine folder and
   its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox, adds it to the app menu, and installs updates.
 
@@ -30,12 +38,15 @@ is downloaded from its publisher when you install it, and the publisher's terms 
   the ones that are missing, with the command that adds them.
 - About 1 GB for the runtime, and 1 to 3 GB for each app.
 
-Developed and tested on Pop!_OS 24.04 (GNOME on Wayland, Intel and NVIDIA graphics). Other systems are untested so far.
+Developed on Pop!_OS 24.04 (GNOME on Wayland, Intel and NVIDIA graphics). Installing Transom and running an app was also tried on
+Ubuntu 24.04, Debian 13, Fedora 45, Arch Linux and openSUSE Tumbleweed, in containers.
+
+A normal desktop has the libraries that the runtime uses. On a small installation some can be missing: `transom doctor` says which,
+and [docs/PACKAGES.md](docs/PACKAGES.md) has the full list for each system.
 
 ## Install
 
-Download `install.sh` from the release page and run it:
-
+    curl -fLO https://github.com/Harshit-sehgal/transom/releases/latest/download/install.sh
     bash install.sh
 
 It installs for your user only, asks for no password and changes no system setting. It checks the downloads against the
@@ -47,6 +58,7 @@ programs without an AppArmor profile; the installer and `doctor` tell you how to
 
 ## Use
 
+    transom search WORDS
     transom install FILE_OR_NAME [--name NAME]
     transom run NAME [FILES or LINKS]
     transom list
@@ -62,10 +74,16 @@ programs without an AppArmor profile; the installer and `doctor` tell you how to
 one file: some programs cannot save to it, because they write a new file beside it. To work on files elsewhere, add their
 folder to `"share"` (below).
 
-**Updates.** For an app with a recipe, such as Aside, Transom asks the publisher's update server every five hours, as the
-Windows version does, checks the publisher's signature, and runs the publisher's installer. If the app is open, the new
-version is used at its next start. Apps without a recipe update themselves if they can; otherwise install the new version
-by hand.
+**Updates.** Transom looks for new versions every five hours. It starts to do that with the first app that has a source for
+updates; `transom auto-update off` stops it.
+
+- Apps with a recipe, such as Aside: Transom asks the publisher's update server, as the Windows version does, checks the
+  publisher's signature and runs the publisher's installer.
+- Apps of the winget catalogue: Transom installs the new version that the catalogue names, after a check of its SHA-256.
+  This also covers apps that you installed from a file, if the catalogue has them.
+- Other apps update themselves if they can.
+
+If an app is open, the new version is used at its next start.
 
 **Settings** are in `~/.local/share/transom/apps/NAME/app.json`. They take effect at the next start. An app follows the light or dark
 style of the desktop, also while it is open.
@@ -78,6 +96,8 @@ style of the desktop, also while it is open.
 | `"camera"` | `false` | `true` lets the app use the camera |
 | `"network"` | `true` | `false`: no network at all |
 | `"x11"` | shared | `"isolated"`: a screen of its own, so that the app cannot watch other windows or your typing |
+| `"printers"` | `false` | `true` lets the app print. It can then also use the settings of the print system (CUPS) that your user may change |
+| `"updates"` | `true` | `false`: Transom never updates this app |
 | `"notifications"` | `true` | `false`: no desktop notices |
 | `"theme"` | the desktop's | `"dark"` or `"light"`: keep these colours; `false`: leave the app's Windows setting alone |
 | `"browser"` | `false` | `true`: offer the app as a web browser in the desktop's settings |
@@ -89,15 +109,26 @@ style of the desktop, also while it is open.
 Tested on 2026-12-23 with this runtime. "Runs" means that it installed, started and showed its normal window. It does not
 mean that every function was tried.
 
-| App | Kind | Result |
-|---|---|---|
-| Aside | Chromium browser, WinUI 3 | Runs. Sign-in, browsing, video formats, updates tested: [docs/ASIDE.md](docs/ASIDE.md) |
-| Dia | Chromium browser, MSIX | Runs |
-| Obsidian | Electron | Runs |
-| VLC, Notepad++, Everything, SumatraPDF, WinSCP | installers (.exe) | Run |
-| 7-Zip | .msi | Runs |
-| PuTTY | single .exe | Runs |
-| Windows Terminal | WinUI from the system | Does not start: it needs a part of Windows (`Windows.UI.Xaml`) that Wine does not have |
+| Kind | Apps that run |
+|---|---|
+| Browsers | Aside (sign-in, video, updates tested: [docs/ASIDE.md](docs/ASIDE.md)), Dia, Firefox |
+| Electron, WebView2 and Tauri | Obsidian, Visual Studio Code, Cursor, GitHub Desktop, pot |
+| The same, seen up to the login page | Discord, Slack, Notion, Figma, Signal, Spotify |
+| Qt, GTK, Java, Avalonia | VLC, Krita, Inkscape, Audacity 4, KeePassXC, qBittorrent, Telegram, JabRef, ILSpy, OpenUtau |
+| .NET and classic Windows programs | ShareX, ScreenToGif, Greenshot, HandBrake, Notepad++, 7-Zip, WinSCP, PuTTY, Rufus, SumatraPDF, IrfanView, Everything, WinDirStat, foobar2000, AIMP, AutoHotkey |
+| Others | Blender 5.3 (Vulkan), Zoom (up to the login page), Zotero, LocalSend |
+
+What did not go well:
+
+| App | |
+|---|---|
+| OBS Studio | It says that it found Wine and is not supported there. It starts after "Launch Anyway"; recording was not tried |
+| Rufus | Its window opens, but it cannot write USB sticks: the sandbox has no disks |
+| ScreenToGif | A thin black strip at the bottom of the window |
+| Windows Terminal | Does not start: it needs a part of Windows (`Windows.UI.Xaml`) that Wine does not have |
+| paint.net | Does not start: it needs Direct2D effects that Wine does not have |
+
+If an app does not run, `transom logs NAME` shows what it said. Please open an issue with that and the name of the app.
 
 ## What cannot work
 
@@ -105,10 +136,9 @@ mean that every function was tried.
 - **Kernel drivers:** most antivirus programs, VPN clients with their own driver, and games with kernel anti-cheat.
 - **Windows Hello, TPM keys and hardware copy protection.** Films in 4K from streaming services, for example.
 - **Apps that exist only in the Microsoft Store** and check their licence there.
-- **Printing directly.** The sandbox hides the printers. Save as PDF in Downloads and print it from Linux.
 - **ARM computers.** The runtime is built for x86-64.
 
-For games, use Steam with Proton. It is made for them and Transom is not.
+For games, use Steam for Linux with Proton. It is made for them and Transom is not.
 
 ## Is it safe?
 
@@ -120,10 +150,10 @@ for important accounts or run a program that you do not trust.
 ## Build it yourself
 
     scripts/build-wine                    # the runtime, in Docker; under half an hour on a fast laptop
-    scripts/make-release 0.1.3            # the release files, in ./dist
+    scripts/make-release 0.2.0            # the release files, in ./dist
     ./install.sh --local dist
 
-    python3 -m unittest discover -s tests   # offline tests, about two minutes
+    python3 -m unittest discover -s tests   # offline tests, about four minutes
     tests/e2e.sh                            # real programs in the real runtime
 
 The Wine changes are patch files in `wine/patches`; `scripts/fetch-wine` applies them to the Wine source, and

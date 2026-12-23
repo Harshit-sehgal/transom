@@ -25,6 +25,7 @@ These follow from how desktop Linux works. Each one has a setting in the app's `
 - **Read and change your Downloads folder.** `"downloads": "ro"` or `false`.
 - **Reach the network, and services on this computer** (`localhost`): databases, development servers, and the ports of
   other Transom apps. `"network": false`.
+- **Use your printers**, only with `"printers": true`. The print system gives an app the same rights as you.
 - **Use the graphics driver directly**, which is a large piece of code.
 
 ## Browsers: read this
@@ -49,6 +50,12 @@ without network when the app is closed, and in the open app's sandbox, with its 
 The signature covers the package, not the version number that the server names. Someone who controls the update server could
 therefore offer an old, genuine package under a new number. Transom counts an update as done only when a newer version is really there,
 so the installed version stays. For a first install there is nothing to compare with.
+
+Apps by name come from the public winget catalogue. Transom reads it over HTTPS from Microsoft's server. From there on, each step names the
+SHA-256 of the next one, down to the installer, and Transom checks them all. Volunteers write the entries and Microsoft's
+robots and moderators check them, so the catalogue vouches for an app, not Transom. The whole list is downloaded, so
+looking for an app tells nobody what you look for; downloading its entry and its installer does. The installer runs in the
+app's own sandbox.
 
 Transom's own release files are checked against `SHA256SUMS` from the same release page. That catches a damaged download. It does not
 protect you if the release page itself is taken over: the release files are not signed yet.

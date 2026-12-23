@@ -14,8 +14,8 @@
 #          *.prev                  the previous runtime and launcher, for --rollback
 set -euo pipefail
 
-# GitHub repository (owner/name) that publishes the releases. scripts/make-release fills it in for the copy in a release.
-TRANSOM_REPO=${TRANSOM_REPO:-}
+# GitHub repository (owner/name) that publishes the releases. scripts/make-release can put another one into the copy in a release.
+TRANSOM_REPO=${TRANSOM_REPO:-Harshit-sehgal/transom}
 # TRANSOM_DOWNLOAD_URL and TRANSOM_API_URL replace the two GitHub addresses (for a mirror or for tests).
 
 base=${TRANSOM_HOME:-$HOME/.local/share/transom}

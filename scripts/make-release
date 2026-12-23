@@ -4,7 +4,7 @@
 #   transom-runtime-VERSION-x86_64.tar.zst   the runtime folder from scripts/build-wine (default ~/code/transom-build/runtime)
 #   transom-VERSION.tar.gz                   the launcher: transom, lib/, recipes/, shim/, NOTICE.md, licence files, under transom-VERSION/
 #   BUILD-INFO                               copy of the runtime's, so install.sh can check glibc before it downloads
-#   install.sh                               the installer; GITHUB_REPOSITORY=owner/name (set by the workflow) is written into it
+#   install.sh                               the installer; GITHUB_REPOSITORY=owner/name (set by the workflow of a fork) is written into it
 #   SHA256SUMS                               sha256 of the files above
 # Same inputs give the same bytes: sorted names, fixed owner and times (SOURCE_DATE_EPOCH, default the time of
 # the last commit), gzip -n. The time must differ between releases: Wine and the launcher see by the date of wine.inf that an
@@ -48,7 +48,8 @@ tar "${tar_flags[@]}" -C "$stage" -cf - "transom-$version" | gzip -n -9 > "$out/
 cp "$runtime/BUILD-INFO" "$out/BUILD-INFO"
 repo=${GITHUB_REPOSITORY:-}
 [[ $repo =~ ^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?$ ]] || { echo "make-release: bad GITHUB_REPOSITORY" >&2; exit 2; }
-sed "s#^TRANSOM_REPO=.*#TRANSOM_REPO=\${TRANSOM_REPO:-$repo}#" install.sh > "$out/install.sh"
+if [ -n "$repo" ]; then sed "s#^TRANSOM_REPO=.*#TRANSOM_REPO=\${TRANSOM_REPO:-$repo}#" install.sh > "$out/install.sh"
+else cp install.sh "$out/install.sh"; fi
 chmod 755 "$out/install.sh"
 (cd "$out" && sha256sum "$rt" "transom-$version.tar.gz" BUILD-INFO install.sh > SHA256SUMS)
 ls -l "$out"
