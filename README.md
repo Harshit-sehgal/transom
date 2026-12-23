@@ -129,6 +129,7 @@ What did not go well:
 | PowerToys | It starts and shows its tray icon. Its tools were not tried; those that change how Windows itself works cannot do so here |
 | Rufus | Its window opens, but it cannot write USB sticks: the sandbox has no disks |
 | PowerShell | PowerShell 7 runs as an app of its own (`transom install Microsoft.PowerShell`). It is not part of the runtime: where another app opens a PowerShell prompt, such as the terminal of Visual Studio Code, it gets `cmd.exe` |
+| Wireshark | It opens, but it cannot record network traffic: that needs rights that the sandbox does not give |
 | Windows Terminal | Does not start: it needs a part of Windows (`Windows.UI.Xaml`) that Wine does not have |
 | paint.net | Does not start: it needs Direct2D effects that Wine does not have |
 
