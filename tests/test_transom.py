@@ -99,6 +99,7 @@ class World:
     """A private base folder, menu, runtime folder, home and fake Wine; the module's paths point to them"""
 
     def __init__(self, test):
+        TESTROOT.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix='w', dir=TESTROOT))
         r = self.root
         self.base, self.menu, self.run, self.home, self.bin = r / 'b', r / 'm', r / 'r', r / 'h', r / 'bin'
@@ -540,6 +541,7 @@ class SafeFiles(Base):
             (Path(cmd[cmd.index('-d') + 1]) / T.D3DCOMPILER[1]).write_bytes(dll)
             return subprocess.CompletedProcess(cmd, 0)
         with mock.patch.object(T.urllib.request, 'urlopen', return_value=io.BytesIO(b'cab')), mock.patch.object(T.subprocess, 'run', fake_run), \
+                mock.patch.object(T.shutil, 'which', return_value='/usr/bin/cabextract'), \
                 mock.patch.object(T.hashlib, 'sha256', return_value=types.SimpleNamespace(hexdigest=lambda: T.D3DCOMPILER[2])):
             T.add_d3dcompiler(app)
         self.assertEqual(victim.read_text(), 'mine')
