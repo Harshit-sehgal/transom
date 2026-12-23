@@ -47,7 +47,8 @@ Not tested: video calls, passkeys, extensions from the store, and long tasks of 
 - **HEVC video** does not play. Films that need hardware copy protection do not either.
 - **No Windows Hello, no TPM.** Passkeys stored in Windows are not available.
 - **The browser's own sandbox is not a barrier in Wine.** Please read [SECURITY.md](../SECURITY.md).
-- **The right-click menu does not take the keyboard.** Use the mouse there: arrow keys and Escape do nothing. The other menus are
+- **The right-click menu does not take the keyboard.** Use the mouse there: arrow keys and Escape do nothing. Aside keeps the browser window in the
+  foreground while that menu is open and never asks for focus for the menu (seen in a trace; not compared with Windows). The other menus are
   not affected.
 - **The window for choosing files** is Wine's own, and always light.
 - **Memory:** up to 2.6 GB was seen with a few tabs.
