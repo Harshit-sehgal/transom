@@ -1364,6 +1364,20 @@ class Install(Base):
             T.write_under(app.prefix, app.prefix / 'drive_c' / f, PE_GUI)
         self.assertEqual({e.name for e in T.installed_programs(app)}, {'tool.exe', 'two.exe'})
 
+    def test_files_that_an_installer_renames_meanwhile(self):
+        app = self.w.app()
+        d = app.prefix / 'drive_c/Program Files/Tool'
+        for f in ('tool.exe', 'is-1.tmp', 'locked.exe'):
+            T.write_under(app.prefix, d / f, PE_GUI)
+        (d / 'locked.exe').chmod(0)
+        walk = os.walk
+        def late(root):         # one file goes after its folder was listed, one after it was found
+            for x in walk(root):
+                yield x[0], x[1], [*x[2], 'is-2.tmp']
+        with mock.patch.object(T.os, 'walk', late):
+            self.assertEqual({e.name for e in T.installed_programs(app)}, {'tool.exe'})
+            self.assertFalse(T.has_window(d / 'gone.exe'))
+
     def test_start_menu_links(self):
         app = self.w.app()
         (app.prefix / 'drive_c/Program Files/VLC').mkdir(parents=True)

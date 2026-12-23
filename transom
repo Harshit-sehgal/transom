@@ -1099,10 +1099,12 @@ def add_framework(app, package):
 
 
 def walk_files(root):
-    """Regular files below root; links are neither followed nor listed"""
+    """Regular files below root; links are neither followed nor listed. An app may remove files meanwhile"""
     for d, _, files in os.walk(root):
         for f in files:
-            if stat.S_ISREG(os.lstat(os.path.join(d, f)).st_mode):
+            with contextlib.suppress(FileNotFoundError):
+                if not stat.S_ISREG(os.lstat(os.path.join(d, f)).st_mode):
+                    continue
                 yield Path(d, f)
 
 
@@ -1269,8 +1271,9 @@ def is_gui(head):
 
 
 def has_window(exe):
-    with open(exe, 'rb') as f:
+    with contextlib.suppress(OSError), open(exe, 'rb') as f:     # an installer can be at work on it
         return is_gui(f.read(4096))
+    return False
 
 
 def exe_entries(app, files, title=None):
