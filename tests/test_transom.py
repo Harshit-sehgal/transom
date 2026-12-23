@@ -1354,6 +1354,13 @@ class Install(Base):
         head = struct.pack('<I', 76) + bytes(16) + struct.pack('<I', 3)
         T.write_under(app.prefix, app.unix(name), head.ljust(76, b'\0') + b'\x04\0ab\0\0' + info)
 
+    def test_programs_that_an_installer_unpacks_for_itself(self):
+        app = self.w.app()
+        for f in ('users/user/AppData/Local/Temp/{1}/setup-ui.exe', 'users/user/AppData/Local/Package Cache/{2}/setup.exe', 'Program Files/Tool/tool.exe',
+                  'Program Files (x86)/Microsoft/EdgeWebView/Application/9/msedge.exe', 'users/user/AppData/Local/Tool/two.exe'):
+            T.write_under(app.prefix, app.prefix / 'drive_c' / f, PE_GUI)
+        self.assertEqual({e.name for e in T.installed_programs(app)}, {'tool.exe', 'two.exe'})
+
     def test_start_menu_links(self):
         app = self.w.app()
         (app.prefix / 'drive_c/Program Files/VLC').mkdir(parents=True)

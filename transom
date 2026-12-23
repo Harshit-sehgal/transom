@@ -1451,7 +1451,7 @@ def installed_programs(app):
     folders = [c / 'Program Files', c / 'Program Files (x86)', *(c / 'users').glob('*/AppData/Local')]
     folders = [d for d in folders if d.resolve() == c.resolve() / d.relative_to(c)]      # no links of the app
     return {e.relative_to(c) for d in folders for e in walk_files(d) if e.suffix.lower() == '.exe' and has_window(e)
-            and not re.search(r'/Microsoft/Edge(WebView|Core|Update)/', str(e))}       # an installer may bring WebView2
+            and not re.search(r'/AppData/Local/(Temp|Package Cache)/|/Microsoft/Edge(WebView|Core|Update)/', str(e))}     # the installer's own, and WebView2
 
 
 def quote_exec(words):

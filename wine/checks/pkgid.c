@@ -23,6 +23,9 @@ int main(void)
     HSTRING s; IUnknown *st = NULL, *pkg = NULL, *id = NULL; USHORT v[5] = {0,0,0,0,0x7e7e}; int arch = -1;
     RoInitialize(RO_INIT_MULTITHREADED); WindowsCreateString(cls, wcslen(cls), &s);
     CHECK(RoGetActivationFactory(s, &IID_Statics, (void **)&st) == S_OK); if (!st) return 99;
+    SetEnvironmentVariableW(L"WINE_UWP_PACKAGE_FULL_NAME", NULL);
+    CHECK(((get_fn)SLOT(st, 6))(st, &pkg) == (HRESULT)0x80073d54); CHECK(!pkg);
+    SetEnvironmentVariableW(L"WINE_UWP_PACKAGE_FULL_NAME", L"Some.App_1.20.3.4_x64__ttt1ap7aakyb4");
     CHECK(((get_fn)SLOT(st, 6))(st, &pkg) == S_OK); if (!pkg) return 98;
     SetEnvironmentVariableW(L"WINE_UWP_PACKAGE_FULL_NAME", NULL);
     CHECK(((get_fn)SLOT(pkg, 6))(pkg, &id) == (HRESULT)0x80073d54); CHECK(!id);

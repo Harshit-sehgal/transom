@@ -11,18 +11,20 @@ Transom installs and runs Windows apps on Linux, each one in its own sandbox, an
 
 It is an alternative to plain Wine, Bottles and similar tools. What is different:
 
-- **Apps that Wine cannot run.** The Wine in it has about 120 changes of its own. They make the
+- **Apps that Wine cannot run.** The Wine in it has about 130 changes of its own. They make the
   [Aside](https://aside.com) browser run, and other apps that are built with WinUI 3 or packed as MSIX. They also repair
   things in new versions of Firefox, Krita, ShareX and others.
 - **Apps by name.** You do not look for installers. Transom reads the catalogue of Microsoft's `winget`, which has thousands of
   apps, downloads the installer from its publisher and checks it.
+- **The parts of Windows that an app needs.** WebView2, the Windows App SDK, .NET and Visual C++ runtimes are fetched from Microsoft
+  when an app asks for them, and are kept up to date with it.
 - **Updates.** Transom looks for new versions every few hours and installs them, as Windows would.
 - **A sandbox.** An app sees your Downloads folder and nothing else of your home folder.
 
 What is in it:
 
-- **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds more
-  than 120 patches. [docs/ASIDE.md](docs/ASIDE.md) describes the ones that Aside needed.
+- **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds
+  128 patches. [docs/ASIDE.md](docs/ASIDE.md) describes the ones that Aside needed.
 - **A launcher** in Python with no dependencies outside the standard library. It gives every app its own Wine folder and
   its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox, adds it to the app menu, and installs updates.
 
@@ -81,6 +83,7 @@ updates; `transom auto-update off` stops it.
   publisher's signature and runs the publisher's installer.
 - Apps of the winget catalogue: Transom installs the new version that the catalogue names, after a check of its SHA-256.
   This also covers apps that you installed from a file, if the catalogue has them.
+- WebView2 and Microsoft's frameworks are updated together with the app that uses them.
 - Other apps update themselves if they can.
 
 If an app is open, the new version is used at its next start.
@@ -111,10 +114,10 @@ mean that every function was tried.
 
 | Kind | Apps that run |
 |---|---|
-| Browsers | Aside (sign-in, video, updates tested: [docs/ASIDE.md](docs/ASIDE.md)), Dia, Firefox |
-| Electron, WebView2 and Tauri | Obsidian, Visual Studio Code, Cursor, GitHub Desktop, pot |
-| The same, seen up to the login page | Discord, Slack, Notion, Figma, Signal, Spotify |
-| Qt, GTK, Java, Avalonia | VLC, Krita, Inkscape, Audacity 4, KeePassXC, qBittorrent, Telegram, JabRef, ILSpy, OpenUtau |
+| Browsers | Aside (sign-in, video, updates tested: [docs/ASIDE.md](docs/ASIDE.md)), Dia, Firefox, Brave, Microsoft Edge |
+| Electron, WebView2 and Tauri | Obsidian, Visual Studio Code, Cursor, GitHub Desktop, pot, DevToys |
+| The same, seen up to the login page | Discord, Slack, Notion, Figma, Signal, Spotify, Bitwarden, Claude, Steam |
+| Qt, GTK, Java, Avalonia | VLC, Krita, Inkscape, LibreOffice, Anki, Audacity 4, KeePassXC, qBittorrent, Telegram, JabRef, ILSpy, OpenUtau |
 | .NET and classic Windows programs | ShareX, ScreenToGif, Greenshot, HandBrake, Notepad++, 7-Zip, WinSCP, PuTTY, Rufus, SumatraPDF, IrfanView, Everything, WinDirStat, foobar2000, AIMP, AutoHotkey |
 | Others | Blender 5.3 (Vulkan), Zoom (up to the login page), Zotero, LocalSend |
 
@@ -123,6 +126,7 @@ What did not go well:
 | App | |
 |---|---|
 | OBS Studio | It says that it found Wine and is not supported there. It starts after "Launch Anyway"; recording was not tried |
+| PowerToys | It starts and shows its tray icon. Its tools were not tried; those that change how Windows itself works cannot do so here |
 | Rufus | Its window opens, but it cannot write USB sticks: the sandbox has no disks |
 | ScreenToGif | A thin black strip at the bottom of the window |
 | Windows Terminal | Does not start: it needs a part of Windows (`Windows.UI.Xaml`) that Wine does not have |
