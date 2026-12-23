@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:21:44 +0530
+Subject: [PATCH] conhost: Resize every screen buffer of a pseudo console, and
+ keep the line being typed.
+
+
+diff --git a/programs/conhost/conhost.c b/programs/conhost/conhost.c
+index 88ff8be0e7420089117bbb8467a6006558611026..4d3652df884e78941b39c36537e6359858e40eca 100644
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -376,6 +376,7 @@ static void update_output( struct screen_buffer *screen_buffer, RECT *rect )
+     }
+     if (!screen_buffer->console->tty_output) return;
+ 
++    if (rect->top < screen_buffer->console->inherited_rows) screen_buffer->console->inherited_rows = rect->top;
+     hide_tty_cursor( screen_buffer->console );
+ 
+     for (y = rect->top; y <= rect->bottom; y++)
+@@ -430,6 +431,7 @@ static void new_line( struct screen_buffer *screen_buffer, RECT *update_rect )
+     if (is_active( screen_buffer ))
+     {
+         screen_buffer->console->tty_cursor_y--;
++        if (screen_buffer->console->inherited_rows) screen_buffer->console->inherited_rows--;
+         if (screen_buffer->console->tty_cursor_y != screen_buffer->height - 2)
+             set_tty_cursor( screen_buffer->console, 0, screen_buffer->height - 2 );
+         set_tty_cursor( screen_buffer->console, 0, screen_buffer->height - 1 );
+@@ -1726,6 +1728,7 @@ static unsigned int process_csi_sequence( struct console *console, const WCHAR *
+         console->tty_cursor_y = min( max( params[0], 1 ), console->active->height ) - 1;
+         console->active->cursor_x = console->tty_cursor_x;
+         console->active->cursor_y = console->tty_cursor_y;
++        console->inherited_rows = console->tty_cursor_y;
+         SetEvent( console->cursor_event );
+         console->cursor_event = NULL;
+         return count + 1;
+@@ -2980,38 +2983,78 @@ static NTSTATUS process_console_ioctls( struct console *console )
+     }
+ }
+ 
++static BOOL resize_screen_buffer( struct screen_buffer *screen_buffer, int width, int height, int *scroll )
++{
++    *scroll = max( 0, (int)screen_buffer->cursor_y - height + 1 );
++    if (width == screen_buffer->width && height == screen_buffer->height) return TRUE;
++
++    /* keep the line of the cursor */
++    if (*scroll)
++        memmove( screen_buffer->data, screen_buffer->data + *scroll * screen_buffer->width,
++                 (screen_buffer->height - *scroll) * screen_buffer->width * sizeof(*screen_buffer->data) );
++    screen_buffer->cursor_y -= *scroll;
++    if (change_screen_buffer_size( screen_buffer, width, height ))
++    {
++        *scroll = 0;
++        if (screen_buffer->cursor_y >= screen_buffer->height) screen_buffer->cursor_y = screen_buffer->height - 1;
++        return FALSE;
++    }
++    if (screen_buffer->cursor_x >= width) screen_buffer->cursor_x = width - 1;
++    SetRect( &screen_buffer->win, 0, 0, width - 1, height - 1 );
++    screen_buffer->max_width  = width;
++    screen_buffer->max_height = height;
++    return TRUE;
++}
++
+ /* the owner of the pseudo console has changed the size of its tty */
+ static void resize_pseudo_console( struct console *console, int width, int height )
+ {
+-    struct screen_buffer *screen_buffer = console->active;
++    struct screen_buffer *screen_buffer;
++    struct edit_line *ctx = &console->edit_line;
++    BOOL editing = FALSE;
+     RECT update_rect;
+-    int scroll;
++    int scroll, i;
+ 
+     TRACE( "%dx%d\n", width, height );
+ 
+     if (width <= 0 || height <= 0) return;
++
++    /* the buffers that are not shown now come back later */
++    WINE_RB_FOR_EACH_ENTRY( screen_buffer, &screen_buffer_map, struct screen_buffer, entry )
++        if (!is_active( screen_buffer )) resize_screen_buffer( screen_buffer, width, height, &scroll );
++
++    screen_buffer = console->active;
+     if (width == screen_buffer->width && height == screen_buffer->height) return;
+ 
+     enter_absolute_mode( console );
+-    if ((scroll = (int)screen_buffer->cursor_y - height + 1) > 0)
++    if (!resize_screen_buffer( screen_buffer, width, height, &scroll )) return;
++    console->inherited_rows = max( 0, (int)console->inherited_rows - scroll );
++
++    if (console->read_ioctl && console->read_ioctl != IOCTL_CONDRV_READ_INPUT && ctx->status == STATUS_PENDING)
+     {
+-        /* keep the line of the cursor */
+-        memmove( screen_buffer->data, screen_buffer->data + scroll * screen_buffer->width,
+-                 (screen_buffer->height - scroll) * screen_buffer->width * sizeof(*screen_buffer->data) );
+-        screen_buffer->cursor_y -= scroll;
++        /* a line is being typed: move its start along, and lay it out again for the new width */
++        if (ctx->home_y < scroll) ctx->home_x = ctx->home_y = 0;
++        else ctx->home_y -= scroll;
++        ctx->home_x = min( ctx->home_x, width - 1 );
++        ctx->home_y = min( ctx->home_y, height - 1 );
++        if ((editing = (console->mode & ENABLE_ECHO_INPUT) && ctx->len))
++            for (i = ctx->home_y * width + ctx->home_x; i < width * height; i++)
++                screen_buffer->data[i] = empty_char_info;
+     }
+-    if (change_screen_buffer_size( screen_buffer, width, height )) return;
+-    if (screen_buffer->cursor_x >= width) screen_buffer->cursor_x = width - 1;
+-    SetRect( &screen_buffer->win, 0, 0, width - 1, height - 1 );
+-    screen_buffer->max_width  = width;
+-    screen_buffer->max_height = height;
+     notify_screen_buffer_size( screen_buffer );
+ 
+     /* the tty may have moved its contents */
+     tty_write( console, "\x1b[H", 3 );
+     console->tty_cursor_x = console->tty_cursor_y = 0;
+-    SetRect( &update_rect, 0, 0, width - 1, height - 1 );
++    SetRect( &update_rect, 0, min( console->inherited_rows, height - 1 ), width - 1, height - 1 );
+     update_output( screen_buffer, &update_rect );
++    if (editing)
++    {
++        ctx->update_begin = 0;
++        ctx->update_end   = ctx->len;
++        ctx->end_offset   = 0;
++        update_read_output( console, FALSE );
++    }
+     tty_sync( console );
+ }
+ 
+diff --git a/programs/conhost/conhost.h b/programs/conhost/conhost.h
+index 9c62120de62492d288c9c2a679ae9d65774bdcb3..83cb348d5965d392ba28fd29b3574e6aaab930e4 100644
+--- a/programs/conhost/conhost.h
++++ b/programs/conhost/conhost.h
+@@ -112,6 +112,7 @@ struct console
+     unsigned int           tty_attr;            /* current tty char attributes */
+     int                    tty_cursor_visible;  /* tty cursor visibility flag */
+     int                    inherit_cursor;      /* start at the current position of the tty cursor */
++    unsigned int           inherited_rows;      /* rows at the top with text of the tty that is not in the buffer */
+     HANDLE                 cursor_event;        /* set when the tty has reported its cursor position */
+ };
+ 

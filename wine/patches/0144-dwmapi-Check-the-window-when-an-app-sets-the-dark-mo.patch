@@ -1,0 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:21:44 +0530
+Subject: [PATCH] dwmapi: Check the window when an app sets the dark mode
+ attribute.
+
+
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 715ef06874f6481d0ce87affd7ac4978ed71c225..bcb9c87642ebf993e93c09443fcb0e99057efa68 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -264,6 +264,7 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
+     case DWMWA_USE_IMMERSIVE_DARK_MODE:
+     case DWMWA_USE_IMMERSIVE_DARK_MODE - 1:  /* its number before Windows 10 20H1 */
+         if (!attribute || size < sizeof(BOOL)) return E_INVALIDARG;
++        if (!IsWindow(hwnd)) return E_HANDLE;
+         /* win32u draws the frame of the window with it */
+         if (!*(const BOOL *)attribute) RemovePropW(hwnd, dark_modeW);
+         else if (!SetPropW(hwnd, dark_modeW, ULongToHandle(1))) return HRESULT_FROM_WIN32(GetLastError());

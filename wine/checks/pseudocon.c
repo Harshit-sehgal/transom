@@ -1,5 +1,7 @@
 /* A pseudo console that inherits the cursor position (Cygwin, MSYS2 and Git Bash create theirs
-   this way) asks its terminal for the position, starts there, and follows ResizePseudoConsole. */
+   this way) asks its terminal for the position, starts there, and follows ResizePseudoConsole:
+   without touching the lines above that it does not know, while a line is typed at the bottom, and
+   while another screen buffer is shown. */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdio.h>
@@ -54,6 +56,34 @@ static int child(void)
     }
     sprintf(buf, "\r\nsize-%d-%d.", info.dwSize.X, info.dwSize.Y);
     WriteFile(out, buf, strlen(buf), &n, NULL);
+
+    /* read a line on the last row; the parent makes the console smaller meanwhile */
+    HANDLE in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    COORD last = {0, info.dwSize.Y - 1};
+    SetConsoleCursorPosition(out, last);
+    WriteFile(out, "prompt>", 7, &n, NULL);
+    char line[200] = "";
+    if (!ReadConsoleA(in, line, sizeof(line) - 1, &n, NULL)) return 1;
+    line[n] = 0;
+    GetConsoleScreenBufferInfo(out, &info);
+    line[strcspn(line, "\r\n")] = 0;
+    sprintf(buf, "\r\nread-%d-%s-%d.", (int)strlen(line), line + strlen(line) - 3, info.dwSize.Y);
+    WriteFile(out, buf, strlen(buf), &n, NULL);
+
+    /* show a second buffer during a change */
+    HANDLE other = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    SetConsoleActiveScreenBuffer(other);
+    WriteFile(other, "second.", 7, &n, NULL);
+    for (int i = 0; i < 100; i++) {
+        if (!GetConsoleScreenBufferInfo(other, &info)) return 1;
+        if (info.dwSize.X == 50) break;
+        Sleep(100);
+    }
+    SetConsoleActiveScreenBuffer(out);
+    GetConsoleScreenBufferInfo(out, &info);
+    sprintf(buf, "\r\nback-%d-%d.", info.dwSize.X, info.dwSize.Y);
+    WriteFile(out, buf, strlen(buf), &n, NULL);
     return 0;
 }
 
@@ -106,6 +136,22 @@ int main(int argc, char **argv)
         if (wait_for("at-2-4.")) {
             COORD bigger = {100, 30};
             ok = !resize(pc, bigger) && wait_for("size-100-30.");
+            if (strstr(seen, "\x1b[H\x1b[K")) {
+                printf("the lines above were cleared\n");
+                ok = 0;
+            }
+            if (ok && (ok = wait_for("prompt>"))) {
+                COORD small = {40, 8}, narrow = {50, 9};
+                char typed[62];
+                memset(typed, 'x', sizeof(typed));
+                WriteFile(to_console, typed, 50, &n, NULL);
+                Sleep(500);
+                resize(pc, small);
+                Sleep(500);
+                WriteFile(to_console, "yyyyyyyyyend\r", 13, &n, NULL);
+                ok = wait_for("read-62-end-8.") && wait_for("second.");
+                if (ok) ok = !resize(pc, narrow) && wait_for("back-50-9.");
+            }
         }
     }
     WaitForSingleObject(pi.hProcess, 15000);

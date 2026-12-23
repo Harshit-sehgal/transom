@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:21:44 +0530
+Subject: [PATCH] powershell: Do not take a shortened -Command for a request
+ for a prompt.
+
+
+diff --git a/programs/powershell/main.c b/programs/powershell/main.c
+index 41bce034684b5f7d828363b5b4b3fbf27b504dd1..9d50edac756986c016c0037e44c02de5490fb31b 100644
+--- a/programs/powershell/main.c
++++ b/programs/powershell/main.c
+@@ -47,6 +47,11 @@ static BOOL is_interactive( int argc, WCHAR *argv[] )
+         opt++;
+         if (!wcsicmp( opt, L"noexit" )) return TRUE;
+         if (!wcsnicmp( opt, L"no", 2 ) || !wcsicmp( opt, L"sta" ) || !wcsicmp( opt, L"mta" )) continue;
++        if (!wcsnicmp( opt, L"command", wcslen( opt )))  /* -c too, although others begin with it */
++        {
++            command = TRUE;
++            break;
++        }
+         for (j = 0; j < ARRAY_SIZE(with_value); j++)
+             if (!wcsnicmp( opt, with_value[j], wcslen( opt ))) break;
+         if (j < ARRAY_SIZE(with_value) && wcsicmp( opt, L"e" )) i++;

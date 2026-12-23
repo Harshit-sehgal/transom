@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:21:44 +0530
+Subject: [PATCH] comctl32: Clear all reserved bytes in TB_GETBUTTON.
+
+
+diff --git a/dlls/comctl32/toolbar.c b/dlls/comctl32/toolbar.c
+index b42e3e001880225b678e55bc30f9116cb5937f2c..7b6f3555c0cf25fc1e174cbcf5ac744c507e3191 100644
+--- a/dlls/comctl32/toolbar.c
++++ b/dlls/comctl32/toolbar.c
+@@ -3413,8 +3413,7 @@ TOOLBAR_GetButton (const TOOLBAR_INFO *infoPtr, INT nIndex, TBBUTTON *lpTbb)
+     lpTbb->idCommand = btnPtr->idCommand;
+     lpTbb->fsState   = btnPtr->fsState;
+     lpTbb->fsStyle   = btnPtr->fsStyle;
+-    lpTbb->bReserved[0] = 0;
+-    lpTbb->bReserved[1] = 0;
++    memset( lpTbb->bReserved, 0, sizeof(lpTbb->bReserved) );  /* MFC compares the whole structure */
+     lpTbb->dwData    = btnPtr->dwData;
+     lpTbb->iString   = btnPtr->iString;
+ 
