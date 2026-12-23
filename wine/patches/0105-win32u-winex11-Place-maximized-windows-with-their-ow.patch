@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 11:29:11 +0530
+Subject: [PATCH] win32u, winex11: Place maximized windows with their own
+ caption right, keep the visual, place and focus of composed popups, leave
+ full screen again.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index e0458dd00827428c51628ad9ee514df89bf761e8..28bb137248eb209eda3916b1d017a5d2d9ac8aae 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2132,6 +2132,8 @@ static void update_surface_region( HWND hwnd )
+     if (shape)
+     {
+         region = NtGdiCreateRectRgn( 0, 0, visible.right - visible.left, visible.bottom - visible.top );
++        /* the region is relative to the window rect, the surface to the visible rect */
++        NtGdiOffsetRgn( shape, win->rects.window.left - win->rects.visible.left, win->rects.window.top - win->rects.visible.top );
+         NtGdiCombineRgn( shape, shape, region, RGN_AND );
+         if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
+         NtGdiDeleteObjectApp( region );
+@@ -2153,6 +2155,21 @@ done:
+     release_win_ptr( win );
+ }
+ 
++/* A maximized window that draws its own caption reaches over the edges of the work area with its frame. The window
++ * manager makes it as large as the work area, so the frame has to be left out of the visible rect, or the content is
++ * drawn that much too far to the right and down. */
++static RECT get_undecorated_visible_rect( UINT style, const struct window_rects *rects )
++{
++    MONITORINFO info;
++    RECT inner;
++
++    if ((style & (WS_MAXIMIZE | WS_MINIMIZE)) != WS_MAXIMIZE) return rects->window;
++    info = monitor_info_from_rect( rects->window, get_thread_dpi() );
++    if (intersect_rect( &inner, &rects->window, &info.rcWork ) && EqualRect( &inner, &info.rcWork ) &&
++        intersect_rect( &inner, &rects->client, &info.rcWork ) && EqualRect( &inner, &rects->client ))
++        return info.rcWork;
++    return rects->window;
++}
+ 
+ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
+ {
+@@ -2161,7 +2178,8 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
+     RECT visible_rect, rect = {0};
+ 
+     if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
+-    if (IsRectEmpty( &rects->window ) || EqualRect( &rects->window, &rects->client ) || shaped || !decorated_mode) return rects->window;
++    if (IsRectEmpty( &rects->window ) || EqualRect( &rects->window, &rects->client ) || !decorated_mode) return rects->window;
++    if (shaped) return get_undecorated_visible_rect( style, rects );
+     if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
+     if (!adjust_window_rect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask, round_dpi( dpi ) )) return rects->window;
+ 
+@@ -2176,7 +2194,7 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
+     /* if client rect extends into non-visible area, use the full window rect */
+     if (rects->client.top < visible_rect.top || rects->client.left < visible_rect.left ||
+         rects->client.bottom > visible_rect.bottom || rects->client.right > visible_rect.right)
+-        visible_rect = rects->window;
++        visible_rect = get_undecorated_visible_rect( style, rects );
+ 
+     TRACE( "hwnd %p, rects %s, style %#x, ex_style %#x -> visible_rect %s\n", hwnd,
+            debugstr_window_rects( rects ), style, ex_style, wine_dbgstr_rect( &visible_rect ) );
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index 0ed5ccf5158ba8b46088a3338d321c7a22147749..28f2a5b21e341793ecb91112cd597a8e907fd443 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1594,6 +1594,7 @@ struct x11drv_window_surface
+     GC                    gc;
+     struct x11drv_image  *image;
+     BOOL                  byteswap;
++    BOOL                  use_alpha;
+ };
+ 
+ static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
+@@ -2045,6 +2046,7 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
+         surface->image = image;
+         surface->byteswap = byteswap;
+         surface->window = window;
++        surface->use_alpha = use_alpha;
+         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
+         XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
+         /* window_surface_create fills new surfaces with opaque white. An ARGB (layered) window has to start out
+@@ -2082,7 +2084,8 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+     if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
+     {
+         Window window = get_x11_surface(previous)->window;
+-        if (data->whole_window == window && !enable_direct_drawing( data, layered )) goto done; /* use default surface */
++        BOOL same_alpha = !get_x11_surface(previous)->use_alpha == !(layered && argb_visual.visualid && !data->embedded);
++        if (data->whole_window == window && same_alpha && !enable_direct_drawing( data, layered )) goto done; /* use default surface */
+         /* re-create window surface is window has changed, which can happen when changing visual */
+         TRACE( "re-creating hwnd %p surface with new window %lx\n", data->hwnd, data->whole_window );
+     }
+@@ -2098,6 +2101,7 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+         *surface = NULL;  /* indicate that we want to draw directly to the window */
+         goto done; /* draw directly to the window */
+     }
++    else if (get_window_visual( data ) == &argb_visual) set_window_visual( data, &argb_visual, FALSE );
+ 
+     *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
+                                layered ? data->use_alpha : FALSE );
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 8e4ae1cad92f90a9501172a152604b0ef144d6ba..cc5ed6f9d0d152a65b7fe03236c2efbf48fd8701 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -507,6 +507,9 @@ static unsigned long get_mwm_decorations_for_style( DWORD style, DWORD ex_style
+ static unsigned long get_mwm_decorations( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
+ {
+     if (EqualRect( &data->rects.window, &data->rects.visible )) return 0;
++    /* only the frame of a maximized window is left out, not a caption: see get_undecorated_visible_rect() in win32u */
++    if ((style & WS_MAXIMIZE) &&
++        data->rects.visible.top - data->rects.window.top == data->rects.visible.left - data->rects.window.left) return 0;
+     return get_mwm_decorations_for_style( style, ex_style );
+ }
+ 
+@@ -1180,12 +1183,11 @@ static void set_initial_wm_hints( Display *display, Window window )
+         XFree( class_hints );
+     }
+ 
+-    /* set the WM_CLIENT_MACHINE and WM_LOCALE_NAME properties */
++    /* set the WM_LOCALE_NAME property. Not WM_CLIENT_MACHINE and _NET_WM_PID: this runs in a sandbox with a host name
++     * and process ids of its own. Window managers would write "(on that host)" in the title, or end the process
++     * that has the id outside. They can ask the X server who a window belongs to. */
+     XSetWMProperties(display, window, NULL, NULL, NULL, 0, NULL, NULL, NULL);
+-    /* set the pid. together, these properties are needed so the window manager can kill us if we freeze */
+-    i = getpid();
+-    XChangeProperty(display, window, x11drv_atom(_NET_WM_PID),
+-                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&i, 1);
++    XDeleteProperty( display, window, XA_WM_CLIENT_MACHINE );
+ 
+     XChangeProperty( display, window, x11drv_atom(XdndAware),
+                      XA_ATOM, 32, PropModeReplace, (unsigned char*)&dndVersion, 1 );
+@@ -1492,7 +1494,12 @@ static void update_net_wm_states( struct x11drv_win_data *data )
+         if ((style & WS_MAXIMIZE) && (style & WS_CAPTION) == WS_CAPTION)
+             new_state |= (1 << NET_WM_STATE_MAXIMIZED);
+         else if (!(style & WS_MINIMIZE))
++        {
+             new_state |= (1 << NET_WM_STATE_FULLSCREEN);
++            /* A maximized window goes full screen (F11 in a browser): leave it maximized below that. Some window
++             * managers ignore a request to restore a full screen window, and we would wait for the answer forever. */
++            if (style & WS_MAXIMIZE) new_state |= data->desired_state.net_wm_state & (1 << NET_WM_STATE_MAXIMIZED);
++        }
+     }
+     else if (style & WS_MAXIMIZE)
+         new_state |= (1 << NET_WM_STATE_MAXIMIZED);
+@@ -2555,7 +2562,7 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
+ void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BOOL use_alpha )
+ {
+     BOOL same_visual = (data->vis.visualid == vis->visualid);
+-    Window client_window = data->client_window;
++    Window client_window = data->client_window, marker = 0;
+ 
+     if (!data->use_alpha == !use_alpha && same_visual) return;
+     data->use_alpha = use_alpha;
+@@ -2564,14 +2571,48 @@ void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BO
+     client_window = data->client_window;
+     /* detach the client before re-creating whole_window */
+     detach_client_window( data, client_window );
++    if (data->whole_window && !data->managed && !data->embedded)
++    {
++        /* a new window is created on top of the others: keep the place of the old one in the stack */
++        XSetWindowAttributes attr = {.override_redirect = True};
++        XWindowChanges changes = {.sibling = data->whole_window, .stack_mode = Above};
++
++        marker = XCreateWindow( data->display, root_window, 0, 0, 1, 1, 0, 0, InputOnly, CopyFromParent,
++                                CWOverrideRedirect, &attr );
++        XConfigureWindow( data->display, marker, CWSibling | CWStackMode, &changes );
++    }
+     destroy_whole_window( data, FALSE );
+     data->vis = *vis;
+     create_whole_window( data );
++    if (marker)
++    {
++        XWindowChanges changes = {.sibling = marker, .stack_mode = Below};
++
++        if (data->whole_window)
++            XConfigureWindow( data->display, data->whole_window, CWSibling | CWStackMode, &changes );
++        XDestroyWindow( data->display, marker );
++    }
+     /* attach the client back to the re-created whole_window */
+     attach_client_window( data, client_window );
+ }
+ 
+ 
++/* The visual of a window that is not layered. Frameless popups that asked for a "sheet of glass", or that draw only
++ * through composition, get WS_EX_LAYERED from dcomp when their first frame is there. They have to have the ARGB visual
++ * by then: a new X window makes the window manager move the focus to the owner, and a Chromium bubble closes when it
++ * loses that. */
++const XVisualInfo *get_window_visual( struct x11drv_win_data *data )
++{
++    static const WCHAR sheet_prop[] = {'_','_','w','i','n','e','_','d','w','m','_','s','h','e','e','t',0};
++    DWORD style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
++
++    if (!data->embedded && argb_visual.visualid && (style & WS_POPUP) && (style & WS_CAPTION) != WS_CAPTION &&
++        ((NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP) ||
++         NtUserGetProp( data->hwnd, sheet_prop ))) return &argb_visual;
++    return &default_visual;
++}
++
++
+ /*****************************************************************
+  *		SetWindowText   (X11DRV.@)
+  */
+@@ -2614,7 +2655,7 @@ void X11DRV_SetWindowStyle( HWND hwnd, INT offset, STYLESTRUCT *style )
+         if (changed & WS_EX_LAYERED) /* changing WS_EX_LAYERED resets attributes */
+         {
+             data->layered = FALSE;
+-            set_window_visual( data, &default_visual, FALSE );
++            set_window_visual( data, get_window_visual( data ), FALSE );
+             sync_window_opacity( data->display, data->whole_window, 0, 0 );
+         }
+         if (changed & WS_EX_TRANSPARENT) sync_window_style( data );
+@@ -3337,7 +3378,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+ #ifdef HAVE_LIBXSHAPE
+         if (IsRectEmpty( &old_rects.window ) != IsRectEmpty( &new_rects->window ))
+             sync_empty_window_shape( data, surface );
+-        if (data->shaped)
++        if (data->shaped && !client_side_graphics) /* otherwise the shape comes with the surface, at the right place */
+         {
+             int old_x_offset = old_rects.window.left - old_rects.visible.left;
+             int old_y_offset = old_rects.window.top - old_rects.visible.top;
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 6bec56d7666d6f97392b9c843f1eb41f5bf5c62d..3e03c4fca6aa73cf4b29c5622670bd9baa5f0bb3 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -746,6 +746,7 @@ extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualIn
+ extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
+ extern void attach_client_window( struct x11drv_win_data *data, Window client_window );
+ extern void destroy_client_window( HWND hwnd, Window client_window );
++extern const XVisualInfo *get_window_visual( struct x11drv_win_data *data );
+ extern void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BOOL use_alpha );
+ extern void change_systray_owner( Display *display, Window systray_window );
+ extern BOOL update_clipboard( HWND hwnd );

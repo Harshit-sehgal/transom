@@ -15,6 +15,7 @@
 An app sees its own folder, your Downloads folder, the display, sound, graphics and the network: not the rest of
 your home folder. Settings are in app.json in the app's folder: "share" (more folders), "env", "block_hosts",
 "args" (extra arguments for every start), "browser" (true: the menu entry offers http and https links),
+"theme" ("dark" or "light"; without it the app follows the desktop, false leaves it alone),
 "camera" and "microphone" (true lets the app use them; they are off unless you say so), "downloads" ("rw", "ro" or false),
 "network" (false: no network at all), "x11" ("isolated": the app gets its own X server, so it cannot watch the
 other windows or the keyboard), "notifications" (false), "hangwatch" (true writes C:\\hang-DATE.txt in the app's prefix
@@ -620,6 +621,32 @@ MPRIS = '''<node><interface name="org.mpris.MediaPlayer2"><method name="Raise"/>
 <property name="CanControl" type="b" access="read"/></interface></node>'''
 
 
+def theme_word(conf, scheme):
+    """"dark", "light", or None to leave the colours of the app alone. scheme is the desktop's setting: 0 is no preference"""
+    want = conf.get('theme')
+    if want in ('dark', 'light'):
+        return want
+    return None if want is False or scheme is None else 'dark' if scheme == 1 else 'light'
+
+
+def desktop_scheme():
+    """The colour scheme of the desktop as its settings portal tells it (1 dark, 2 light, 0 no preference), or None"""
+    try:
+        out = subprocess.run(['gdbus', 'call', '--session', '--timeout', '2', '--dest', 'org.freedesktop.portal.Desktop', '--object-path',
+                              '/org/freedesktop/portal/desktop', '--method', 'org.freedesktop.portal.Settings.Read',
+                              'org.freedesktop.appearance', 'color-scheme'], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r'uint32 (\d+)', out)
+    return int(m[1]) if m else None
+
+
+def theme_line(conf, scheme):
+    """The shell line that gives the app the light or dark colours, or an empty one"""
+    word, exe = theme_word(conf, scheme), RUNTIME / 'shim/theme.exe'
+    return f'wine {shlex.quote(str(exe))} {word}' if word and exe.exists() else ''
+
+
 def media_state(raw):
     """(MPRIS status or None, title, artist, album) from what Wine's media controls wrote"""
     status, title, artist, album = (raw.decode('utf-8', 'replace').split('\n') + [''] * 4)[:4]
@@ -634,7 +661,7 @@ def media_button(method, status):
 
 
 def cmd_media(args):
-    """Runs beside an open app: show what it plays to the desktop, and send it the media keys"""
+    """Runs beside an open app: show what it plays to the desktop, send it the media keys, and change its colours with the desktop's"""
     import gi
     from gi.repository import Gio, GLib
     app, _ = get(args)
@@ -657,12 +684,7 @@ def cmd_media(args):
     def call(_c, _s, _p, _i, method, _a, invocation):
         button = media_button(method, state[0])
         if button is not None:
-            try:
-                fd = os.open(RUN / 'transom' / app.name / 'fifo', os.O_WRONLY | os.O_NONBLOCK)
-                os.write(fd, f'wine rundll32 windows.media.mediacontrol.dll,WineMediaButton {button}\n'.encode())
-                os.close(fd)
-            except OSError:
-                pass    # the app is closing
+            send_line(app, f'wine rundll32 windows.media.mediacontrol.dll,WineMediaButton {button}')   # nothing when the app is closing
         invocation.return_value(None)
 
     def poll():
@@ -687,6 +709,13 @@ def cmd_media(args):
                         V('(sa{sv}as)', ('org.mpris.MediaPlayer2.Player', {k: prop(k) for k in ('PlaybackStatus', 'Metadata')}, [])))
         return True
 
+    def setting(_c, _s, _p, _i, _n, args):
+        line = theme_line(app.conf, args[2]) if args[0] == 'org.freedesktop.appearance' and args[1] == 'color-scheme' else ''
+        if line:
+            send_line(app, line)
+
+    bus.signal_subscribe('org.freedesktop.portal.Desktop', 'org.freedesktop.portal.Settings', 'SettingChanged',
+                         '/org/freedesktop/portal/desktop', 'org.freedesktop.appearance', 0, lambda *a: setting(*a[:5], a[5].unpack()))
     for iface in Gio.DBusNodeInfo.new_for_xml(MPRIS).interfaces:
         bus.register_object('/org/mpris/MediaPlayer2', iface, call, lambda _c, _s, _p, _i, name: prop(name), None)
     GLib.timeout_add(500, poll)
@@ -1728,6 +1757,9 @@ def cmd_run(args):
         die(f'the entry {ident} of {app.name} is damaged')
     if conf.get('hangwatch') is True:
         line = f'{{ wine {q(str(RUNTIME / "shim/hangwatch.exe"))} & }}; {line}'
+    theme = theme_line(conf, desktop_scheme() if 'theme' not in conf else None)
+    if theme:
+        line = f'{theme}; {line}'
     refresh_prefix(app)
     start = time.monotonic()
     rc = sandbox(app, ' '.join([line, *out]), extra_rw=[f for f in files if f.exists()])

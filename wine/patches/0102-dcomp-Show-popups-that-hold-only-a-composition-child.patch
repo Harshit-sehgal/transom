@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 11:29:11 +0530
+Subject: [PATCH] dcomp: Show popups that hold only a composition child with
+ alpha, cut to the shown window.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 80aefda885ef412d2e25b9b27a4e0dcabd0cd139..8588c22c83eb31d2acda2c88b28fb1e20cad93e8 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -86,6 +86,7 @@ struct composition_target
+     IDCompositionVisual *root;
+     BOOL topmost;
+     BOOL alpha;                  /* composed with per-pixel alpha: presented as a layered window */
++    BOOL takes_input;   /* the transparent parts of the layered window are there for the mouse */
+     HWND layered_hwnd;           /* alpha: the window that shows the frames, hwnd or its top-level window */
+     DWORD layered_tick;          /* when layered_hwnd was last made a layered window */
+     DWORD layered_full_tick;     /* last time the window got a whole frame, 0 if it needs one */
+@@ -149,7 +150,7 @@ void dcomp_target_release_back_buffer(struct composition_target *target);
+ BOOL dcomp_target_prepare_back_buffer(struct composition_target *target, const SIZE *size);
+ struct composition_target *dcomp_window_target(HWND hwnd, BOOL topmost);
+ void dcomp_target_set_layered(struct composition_target *target, BOOL layered);
+-void dcomp_target_update_overlay(struct composition_target *target, const SIZE *size);
++void dcomp_target_update_overlay(struct composition_target *target, SIZE *size);
+ struct composition_target *dcomp_target_get_host(const struct composition_target *target);
+ void dcomp_target_present_alpha(struct composition_target *target, const void *bits, UINT pitch, const SIZE *size);
+ void dcomp_surface_commit(struct composition_surface *surface);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 9425fd057f2cc8eb5fdd08fd60d0938be43e1dce..dd103f101d64f80716d98e7d445d709e35526c38 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1382,7 +1382,9 @@ DWORD dcomp_target_background(const struct composition_target *target)
+     RECT rect;
+     HDC dc;
+ 
+-    if (target->alpha) return 0;
++    /* Clicks go through a layered window where its alpha is 0, but not through this one on Windows:
++     * a click beside a menu closes the menu. */
++    if (target->alpha) return target->takes_input ? 0x01000000 : 0;
+     while (hwnd && (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP))
+         hwnd = (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) ? GetAncestor(hwnd, GA_PARENT) : NULL;
+     if (hwnd && hwnd != target->hwnd && hwnd != GetDesktopWindow() && GetWindowThreadProcessId(hwnd, &pid)
+@@ -1562,6 +1564,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                 size.cy = max(1, client.bottom - client.top);
+                 if (dcomp_gpu_enabled())
+                 {
++                    dcomp_target_update_overlay(target, &size);
+                     if (target->back_size.cx != size.cx || target->back_size.cy != size.cy)
+                     {
+                         /* dcomp_target_present_alpha() makes a new one of the right size */
+@@ -1569,7 +1572,6 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+                         changed = TRUE;
+                     }
+                     target->back_size = size;
+-                    dcomp_target_update_overlay(target, &size);
+                     if (!changed)
+                     {
+                         count++;
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index 9f36bee9bcd4b2d1c34bac48bab124581009c1a1..3adfd7b178a663b717892e3e7812a06d416d2c1f 100644
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -74,37 +74,66 @@ void dcomp_target_set_layered(struct composition_target *target, BOOL layered)
+     QueueUserWorkItem(set_layered_proc, (void *)((ULONG_PTR)target->layered_hwnd | !!layered), WT_EXECUTEDEFAULT);
+ }
+ 
++/* An owned popup without a frame that leaves its background alone, filled by a child that draws through
++ * composition: WinUI 3 puts its menus on such a window over the whole owner, and Chromium based browsers
++ * lay one with the acrylic colour behind each menu (that one is WS_EX_LAYERED, but never gets attributes,
++ * and would stay hidden). What the child leaves transparent has to show the owner. */
++static BOOL is_composition_popup(HWND hwnd, HWND top)
++{
++    DWORD style = GetWindowLongW(top, GWL_STYLE), pid = 0;
++
++    GetWindowThreadProcessId(top, &pid);
++    return hwnd != top && pid == GetCurrentProcessId() && (style & WS_POPUP) && !(style & WS_CAPTION)
++            && GetWindow(top, GW_OWNER)
++            && ((GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) || !GetClassLongPtrW(top, GCLP_HBRBACKGROUND));
++}
++
+ /* DWM blends every window that draws only through composition over what lies behind it. Reading the
+  * frames back for that costs too much for ordinary windows, which fill themselves. A frameless
+  * window over a whole monitor can be an overlay though, and would hide the desktop (Dia shows its
+  * welcome film in one). Such a window starts with alpha, and loses it when its frames turn out to
+  * stay opaque for some seconds (full screen video; the film starts opaque and then shrinks). The other
+  * kind is a window without caption that asked for it with DwmExtendFrameIntoClientArea(-1) (Chromium's
+- * menus and bubbles, which have a shadow of their own). Call with dcomp_lock() held. */
+-void dcomp_target_update_overlay(struct composition_target *target, const SIZE *size)
++ * menus and bubbles, which have a shadow of their own). The third kind is a popup of ours that only holds a
++ * composition child, see is_composition_popup().
++ * The window that draws may be larger than the one that is shown: Chromium keeps its child window at a
++ * round size, and lets the parent cut it. A frame with alpha is only as large as the shown window, and
++ * size becomes that. Call with dcomp_lock() held. */
++void dcomp_target_update_overlay(struct composition_target *target, SIZE *size)
+ {
+     HWND top = GetAncestor(target->hwnd, GA_ROOT);
+     MONITORINFO info = {sizeof(info)};
+     BOOL overlay, alpha;
+-    RECT rect;
++    RECT rect, child;
+ 
+     if (target->alpha && !target->layered_hwnd)
+         return; /* a popup, see target_wants_alpha() */
+ 
+     overlay = top && IsWindowVisible(top)
+-            && GetWindowRect(top, &rect) && rect.right - rect.left == size->cx && rect.bottom - rect.top == size->cy;
+-    if (overlay && (!GetPropW(top, L"__wine_dwm_sheet") || (GetWindowLongW(top, GWL_STYLE) & WS_CAPTION) == WS_CAPTION))
++            && GetWindowRect(top, &rect) && GetWindowRect(target->hwnd, &child)
++            && rect.left == child.left && rect.top == child.top
++            && !IsRectEmpty(&rect) && rect.right - rect.left <= size->cx && rect.bottom - rect.top <= size->cy;
++    if (overlay && !is_composition_popup(target->hwnd, top) && (!GetPropW(top, L"__wine_dwm_sheet") || (GetWindowLongW(top, GWL_STYLE) & WS_CAPTION) == WS_CAPTION))
+         overlay = (GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)
+                 && GetMonitorInfoW(MonitorFromWindow(top, MONITOR_DEFAULTTONEAREST), &info) && EqualRect(&rect, &info.rcMonitor);
+     if (!overlay)
+         target->opaque_frames = 0;
+-    alpha = overlay && target->opaque_frames < 600;
++    alpha = overlay && (target->opaque_frames < 600 || (GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_TRANSPARENT));
++    if (alpha)
++    {
++        size->cx = rect.right - rect.left;
++        size->cy = rect.bottom - rect.top;
++    }
+     if (alpha == target->alpha)
+         return;
+ 
+     TRACE("Target %p on window %p, alpha %d.\n", target, top, alpha);
+     if (alpha)
++    {
+         target->layered_hwnd = top;
++        target->takes_input = is_composition_popup(target->hwnd, top)
++                && !(GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_TRANSPARENT);
++    }
+     dcomp_target_set_layered(target, alpha);
+     if (!alpha)
+         target->layered_hwnd = NULL;

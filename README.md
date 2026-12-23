@@ -67,7 +67,8 @@ Windows version does, checks the publisher's signature, and runs the publisher's
 version is used at its next start. Apps without a recipe update themselves if they can; otherwise install the new version
 by hand.
 
-**Settings** are in `~/.local/share/transom/apps/NAME/app.json`. They take effect at the next start.
+**Settings** are in `~/.local/share/transom/apps/NAME/app.json`. They take effect at the next start. An app follows the light or dark
+style of the desktop, also while it is open.
 
 | setting | default | what it does |
 |---|---|---|
@@ -78,6 +79,7 @@ by hand.
 | `"network"` | `true` | `false`: no network at all |
 | `"x11"` | shared | `"isolated"`: a screen of its own, so that the app cannot watch other windows or your typing |
 | `"notifications"` | `true` | `false`: no desktop notices |
+| `"theme"` | the desktop's | `"dark"` or `"light"`: keep these colours; `false`: leave the app's Windows setting alone |
 | `"browser"` | `false` | `true`: offer the app as a web browser in the desktop's settings |
 | `"args"`, `"env"` | empty | extra arguments and environment variables for every start |
 | `"block_hosts"` | `[]` | host names that the app cannot look up |
@@ -118,7 +120,7 @@ for important accounts or run a program that you do not trust.
 ## Build it yourself
 
     scripts/build-wine                    # the runtime, in Docker; under half an hour on a fast laptop
-    scripts/make-release 0.1.0            # the release files, in ./dist
+    scripts/make-release 0.1.1            # the release files, in ./dist
     ./install.sh --local dist
 
     python3 -m unittest discover -s tests   # offline tests, about two minutes

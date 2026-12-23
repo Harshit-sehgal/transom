@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 11:47:31 +0530
+Subject: [PATCH] d2d1, winex11: Fix layers on targets without alpha, and two
+ needless window recreations.
+
+PushLayer() failed on a B8G8R8X8 target: that format has no premultiplied variant,
+so the layer is B8G8R8A8 there. CreateWindowSurface() compares with the alpha the
+surface really gets, also for embedded windows. SetLayeredWindowAttributes() keeps
+the ARGB visual a popup got early.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 429b5bd3096a04e8fe1845222106694216b9ad4e..bf6c6a8c7f193c75a2d8797245d759947e8699e6 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -3741,6 +3741,9 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context, co
+     desc.pixelFormat = target->format;
+     if (desc.pixelFormat.alphaMode == D2D1_ALPHA_MODE_IGNORE)
+         desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++    /* A layer needs alpha, also on a target that has none. */
++    if (desc.pixelFormat.format == DXGI_FORMAT_B8G8R8X8_UNORM)
++        desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+     /* The size of the layer in DIPs is counted the way drawing on the context is. */
+     desc.dpiX = context->desc.dpiX;
+     desc.dpiY = context->desc.dpiY;
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index 28f2a5b21e341793ecb91112cd597a8e907fd443..dc4d0e7bb898305fd579b18d80ce890ecf4453f9 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -2084,7 +2084,9 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+     if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
+     {
+         Window window = get_x11_surface(previous)->window;
+-        BOOL same_alpha = !get_x11_surface(previous)->use_alpha == !(layered && argb_visual.visualid && !data->embedded);
++        /* what create_surface() gets below */
++        BOOL use_alpha = layered && (data->use_alpha || (argb_visual.visualid && !data->embedded));
++        BOOL same_alpha = !get_x11_surface(previous)->use_alpha == !use_alpha;
+         if (data->whole_window == window && same_alpha && !enable_direct_drawing( data, layered )) goto done; /* use default surface */
+         /* re-create window surface is window has changed, which can happen when changing visual */
+         TRACE( "re-creating hwnd %p surface with new window %lx\n", data->hwnd, data->whole_window );
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index cc5ed6f9d0d152a65b7fe03236c2efbf48fd8701..dd9edc335eddf23b8701de68e1c5e51a437898cf 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3520,7 +3520,7 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
+ 
+     if (data)
+     {
+-        set_window_visual( data, &default_visual, FALSE );
++        set_window_visual( data, get_window_visual( data ), FALSE );
+ 
+         if (data->whole_window)
+         {

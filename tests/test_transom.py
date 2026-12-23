@@ -9,7 +9,7 @@ They use their own X display :96 (Xvfb) and a folder in ~/code/transom-test; the
 import configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
 import types, unittest, zipfile
 from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
+from importlib.util import find_spec, module_from_spec, spec_from_loader
 from pathlib import Path
 from unittest import mock
 
@@ -232,6 +232,50 @@ class Pure(unittest.TestCase):
         self.assertTrue(T.media_state(b'')[0] is None and T.media_state(b'0\nx')[0] is None and T.media_state(b'\xff\xfe')[0] is None)
         self.assertEqual([T.media_button('PlayPause', s) for s in ('Playing', 'Paused', None)], [1, 0, 0])
         self.assertIsNone(T.media_button('Raise', 'Playing'))
+
+    def test_theme_word(self):
+        for theme, scheme, want in (({}, 1, 'dark'), ({}, 2, 'light'), ({}, 0, 'light'), ({}, None, None), ({'theme': 'dark'}, 2, 'dark'),
+                                    ({'theme': 'light'}, None, 'light'), ({'theme': False}, 1, None)):
+            self.assertEqual(T.theme_word(theme, scheme), want, (theme, scheme))
+
+    def test_desktop_scheme(self):
+        for out, want in (('(<<uint32 1>>,)\n', 1), ('(<uint32 0>,)', 0), ('', None), ("(<'x'>,)", None)):
+            with mock.patch.object(T.subprocess, 'run', lambda *a, **k: mock.Mock(stdout=out)):
+                self.assertEqual(T.desktop_scheme(), want)
+        with mock.patch.object(T.subprocess, 'run', side_effect=FileNotFoundError):
+            self.assertIsNone(T.desktop_scheme())
+
+    @unittest.skipUnless(shutil.which('dbus-run-session') and find_spec('gi'), 'needs dbus-run-session and PyGObject')
+    def test_theme_follows_the_desktop(self):
+        """A real bus: only the owner of the portal's name is heard, and the line for the open app is the right one"""
+        code = textwrap.dedent('''
+            import importlib.machinery, importlib.util, sys
+            from gi.repository import Gio, GLib
+            from unittest import mock
+            loader = importlib.machinery.SourceFileLoader('T', sys.argv[1])
+            T = importlib.util.module_from_spec(importlib.util.spec_from_loader('T', loader)); loader.exec_module(T)
+            other = [Gio.DBusConnection.new_for_address_sync(
+                         Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None),
+                         Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None) for _ in 'ab']
+            def emit(bus, value):
+                bus.emit_signal(None, '/org/freedesktop/portal/desktop', 'org.freedesktop.portal.Settings', 'SettingChanged',
+                                GLib.Variant('(ssv)', ('org.freedesktop.appearance', 'color-scheme', GLib.Variant('u', value))))
+            Gio.bus_own_name_on_connection(other[0], 'org.freedesktop.portal.Desktop', 0, None, None)
+            steps = iter([(other[1], 2), (other[0], 1), (other[0], 2)])
+            def step():
+                s = next(steps, None)
+                if s is None: sys.stdout.flush(); T.os._exit(0)
+                emit(*s); return True
+            app = mock.Mock(conf={'entries': {'x': {'title': 'X'}}}); app.name = 'x'
+            GLib.timeout_add(300, step)
+            T.get = lambda args: (app, [])
+            T.theme_line = T.theme_word
+            T.send_line = lambda app, line: print(line, flush=True)
+            T.os.open = mock.Mock(side_effect=OSError)
+            T.cmd_media(['x'])
+        ''')
+        r = subprocess.run(['dbus-run-session', sys.executable, '-c', code, str(ROOT / 'transom')], capture_output=True, text=True, timeout=30, cwd=ROOT)
+        self.assertEqual(r.stdout.split(), ['dark', 'light'], r.stderr)
 
     def test_has_window(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1109,6 +1153,14 @@ class Run(Base):
         self.assertTrue((app.data / 'running').exists(), p.poll())
         self.assertEqual(self.w.cli('stop', 'demo').returncode, 0)
         self.assertEqual(p.wait(10), 0)
+
+    def test_theme_comes_before_the_app(self):
+        (T.RUNTIME / 'shim').mkdir(exist_ok=True)
+        (T.RUNTIME / 'shim/theme.exe').write_bytes(b'')
+        with mock.patch.object(T, 'desktop_scheme', lambda: 1), mock.patch.object(T, 'refresh_prefix'):
+            self.assertRegex(self.run_app(self.w.app())[0], r"^wine \S+/shim/theme\.exe dark; wine 'C:")
+            self.assertRegex(self.run_app(self.w.app('b', theme='light'))[0], r'theme\.exe light; ')
+            self.assertNotIn('theme.exe', self.run_app(self.w.app('c', theme=False))[0])
 
     def test_hangwatch_line(self):
         app = self.w.app(hangwatch=True)

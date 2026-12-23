@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 11:29:11 +0530
+Subject: [PATCH] win32u: Update the visible region of a window inside another
+ process' window for each DC.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index b179ef5ab370958ca4eb1828a810083dee9e04ad..12f9a2b085dd9f6dbd2560b6868fbc25f3af9d19 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -1411,6 +1411,9 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
+ 
+     /* cross-process invalidation is not supported yet, so always update the vis rgn */
+     if (!is_current_process_window( hwnd )) update_vis_rgn = TRUE;
++    /* the same for a window of ours in one of another process (what Chromium's GPU process draws to):
++     * nothing tells us when that one grows, and the new part of ours would stay clipped */
++    else if (parent && !is_current_process_window( NtUserGetAncestor( hwnd, GA_ROOT ))) update_vis_rgn = TRUE;
+ 
+     if (set_dce_flags( dce->hdc, DCHF_VALIDATEVISRGN )) update_vis_rgn = TRUE;  /* DC was dirty */
+ 

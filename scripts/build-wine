@@ -95,6 +95,7 @@ mkdir -p "$rt/share/wine/mono" "$rt/shim"
 tar -xJf "$mono" -C "$rt/share/wine/mono" --no-same-owner
 src_xdg=$here/shim/xdg-open; [ -f "$src_xdg" ] || src_xdg=$here/xdg-open
 src_hw=$here/shim/hangwatch.c; [ -f "$src_hw" ] || src_hw=$here/hangwatch.c
+src_th=$here/shim/theme.c; [ -f "$src_th" ] || src_th=$here/theme.c
 mkdir -p "$rt/share/licenses"
 cp "$work/src/COPYING.LIB" "$work/src/LICENSE" "$work/src/AUTHORS" "$work/src/NOTICES.md" "$here/NOTICE.md" "$rt/share/licenses/"
 # the build as a whole is LGPL-3.0-or-later (NOTICE.md): its text, and the GPL it incorporates, must travel with it
@@ -104,6 +105,8 @@ done
 install -m 755 "$src_xdg" "$rt/shim/xdg-open"
 cp "$src_hw" "$work/hangwatch.c"
 run x86_64-w64-mingw32-gcc -O2 -s -o /w/stage/opt/transom/shim/hangwatch.exe /w/hangwatch.c
+cp "$src_th" "$work/theme.c"
+run x86_64-w64-mingw32-gcc -O2 -s -municode -o /w/stage/opt/transom/shim/theme.exe /w/theme.c
 
 glibc=$(run bash -c 'for f in /w/stage/opt/transom/bin/* /w/stage/opt/transom/lib/wine/x86_64-unix/*.so; do
     [ -L "$f" ] || objdump -T "$f" 2>/dev/null; done | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -n 1' | sed 's/GLIBC_//')

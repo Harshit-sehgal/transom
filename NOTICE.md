@@ -8,7 +8,7 @@ and from the upstream projects' own licence files, read on 2026-12-23, not from 
 
 | Part | Origin | Licence |
 |---|---|---|
-| Launcher: `transom`, `lib/`, `recipes/`, `shim/` (`xdg-open`, `hangwatch.c`) | this project | LGPL-2.1-or-later (see `COPYING.LIB`, `LICENSE`) |
+| Launcher: `transom`, `lib/`, `recipes/`, `shim/` (`xdg-open`, `hangwatch.c`, `theme.c`) | this project | LGPL-2.1-or-later (see `COPYING.LIB`, `LICENSE`) |
 | Wine 11.22 | https://www.winehq.org, tarball `dl.winehq.org/wine/source/11.x/wine-11.22.tar.xz`, sha256 pinned in `wine/upstream.env` | LGPL-2.1-or-later (`COPYING.LIB`, `LICENSE` in the source). Wine bundles some libraries, each with its own licence: see `NOTICES.md` in the Wine source and `libs/` |
 | wine-uwp v2026.12.12: the Windows App SDK / WinRT / composition work that `wine/patches/0000-wine-uwp-base.patch.xz` adds to Wine | https://github.com/designgears/wine-uwp ("Copyright 2026 wine-uwp contributors" in the file headers) | LGPL-2.1-or-later (its README and the headers of its source files) |
 | wine-pogue (formerly wine-uwp), Geoff Woollams | https://github.com/geoffwoollams/wine-pogue. Used as a model for `dlls/windows.graphics/softwarebitmap.c` (header there: "Based on wine-pogue by Geoff Woollams"), without the decoder | LGPL-3.0-or-later for its patches (its `NOTICE` and `LICENCE`; its scripts are GPL-3.0-or-later and are not used). Its `NOTICE` adds an attribution term, kept verbatim below |
