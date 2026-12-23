@@ -356,7 +356,8 @@ def switches(x, update=False):
     s, kind = x["InstallerSwitches"], x["inner"]
     silent = s.get("Silent") or s.get("SilentWithProgress") or SILENT.get(kind) or ""
     words = [silent, s.get("Custom") or "", (s.get("Upgrade") or "") if update else ""]
-    return " ".join(str(w) for w in words if w), bool(silent)
+    # an installer that has a silent mode, but no switch for it, never asks anything (Discord)
+    return " ".join(str(w) for w in words if w), bool(silent) or kind == "exe" and "silent" in (x.get("InstallModes") or [])
 
 
 def dependencies(x):

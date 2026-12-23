@@ -896,6 +896,62 @@ class Sandbox(Base):
         _, log = self.w.sh(app, f'ln {app.home}/Downloads/f.txt {app.prefix}/f.txt 2>&1; ln {app.data}/n {app.prefix}/n 2>&1; ln /etc/hostname {app.data}/h 2>&1; ln /usr/bin/env {app.data}/e 2>&1')
         self.assertFalse((app.prefix / 'f.txt').exists() or (app.prefix / 'n').exists() or (app.data / 'h').exists() or (app.data / 'e').exists())
 
+    def test_windows_font_files(self):
+        """Krita and others read C:\\windows\\Fonts and do not ask for a font by name"""
+        app = self.w.app()
+        fonts = app.prefix / 'drive_c/windows/Fonts'
+        fonts.mkdir(parents=True)
+        (fonts / 'times.ttf').write_text('of the app')
+        (self.w.base / 'fonts').mkdir(exist_ok=True)
+        for f in ('Arial Regular.ttf', 'Times New Roman Regular.ttf'):
+            (self.w.base / 'fonts' / f).write_text('ours')
+        (self.w.base / 'runtime/share/wine/fonts').mkdir()
+        (self.w.base / 'runtime/share/wine/fonts/tahoma.ttf').write_text('wine')
+        with mock.patch.object(T, 'make_fonts'):
+            _, log = self.w.sh(app, f'cd {fonts}; cat arial.ttf times.ttf tahoma.ttf; echo; ls')
+        self.assertIn('oursof the appwine', log)
+        self.assertNotIn('verdana.ttf', log)            # nothing stands in: no dead link
+
+    def test_an_app_that_the_installer_started(self):
+        """watch_installer: a silent installer that waits for the app gets the app closed; without a terminal that also
+        happens to an installer in a window, after the app was saved; an installer that ends in time is left alone"""
+        app = self.w.app(installing=True)
+        app.inside.mkdir(parents=True, exist_ok=True)
+        entries = {'x': {'title': 'X', 'exe': 'C:\\x\\x.exe', 'icon': None, 'schemes': []}}
+
+        class Fast(threading.Event):
+            def wait(self, t=None):
+                return super().wait(t / 100 if t else t)
+        for attended, open_, secs, closes in ((False, True, 1, True), (True, True, 1.5, True), (False, False, 0.5, False), (False, True, 0.1, False)):
+            with self.subTest(attended=attended, open_=open_, secs=secs), mock.patch.object(T.threading, 'Event', Fast), \
+                    mock.patch.object(T, 'is_running', lambda *a: open_), mock.patch.object(T, 'close_app') as close, \
+                    mock.patch.object(T, 'send_line'), mock.patch.object(T.sys, 'stdin', io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                app.save({**app.conf, 'installing': True})
+                with T.watch_installer(app, lambda: entries, attended=attended) as closed:
+                    time.sleep(secs)
+                self.assertEqual((bool(closed), close.called), (closes, closes))
+                self.assertEqual('installing' in app.conf, not (attended and closes))
+
+    def test_is_running_looks_at_the_prefix(self):
+        app, other = self.w.app(), self.w.app('other')
+        entries = {'x': {'exe': 'C:\\Some Folder\\Held.exe'}}
+        p = subprocess.Popen(['C:\\Some Folder\\held.exe', '30'], executable='/usr/bin/sleep', env={'WINEPREFIX': str(app.prefix)})
+        try:
+            time.sleep(0.2)
+            self.assertTrue(T.is_running(app, entries))
+            self.assertFalse(T.is_running(other, entries))
+            self.assertFalse(T.is_running(app, {'x': {'exe': 'C:\\other.exe'}}))
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_printers_are_off_until_asked_for(self):
+        app = self.w.app()
+        for conf, there in (({}, False), ({'printers': 'yes'}, False), ({'printers': True}, True)):
+            args = T.bwrap(app, {**app.conf, **conf}, app.inside)
+            self.assertEqual('/run/cups/cups.sock' in args, there)
+
     def test_security_no_media_directory_trick(self):
         app = self.w.app()
         (app.data / 'media').mkdir()

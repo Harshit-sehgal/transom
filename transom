@@ -64,6 +64,14 @@ FONTS = {'Arial': ('Liberation Sans', 'Arimo'), 'Times New Roman': ('Liberation 
          'Segoe UI Symbol': ('Noto Sans Symbols2', 'DejaVu Sans'), 'Verdana': ('DejaVu Sans',),
          'Calibri': ('Carlito',), 'Cambria': ('Caladea',), 'Georgia': ('Gelasio', 'Noto Serif')}
 
+# Many programs do not ask Windows for a font but read these files. Without one font there, Krita crashes.
+FONT_FILES = {f'{b}{e}.ttf': f'{f} {s}.ttf' for f, b, ends in (
+    ('Arial', 'arial', ('', 'bd', 'i', 'bi')), ('Times New Roman', 'times', ('', 'bd', 'i', 'bi')),
+    ('Courier New', 'cour', ('', 'bd', 'i', 'bi')), *((f, b, ('', 'b', 'i', 'z')) for f, b in (
+        ('Consolas', 'consola'), ('Segoe UI', 'segoeui'), ('Verdana', 'verdana'), ('Calibri', 'calibri'), ('Cambria', 'cambria'),
+        ('Georgia', 'georgia')))) for e, s in zip(ends, ('Regular', 'Bold', 'Italic', 'Bold Italic'))}
+FONT_FILES.update({'seguiemj.ttf': 'Segoe UI Emoji Regular.ttf', 'seguisym.ttf': 'Segoe UI Symbol Regular.ttf'})
+
 # What a new prefix needs beyond Wine's own defaults.
 REG = r'''REGEDIT4
 
@@ -310,7 +318,10 @@ def make_fonts():
                 if (len(r) < 6 or name.replace(' ', '') not in r[0].replace(' ', '').split(',')
                         or r[1:4] != ['0', 'False', str(weight)] or (r[4] != '0') != bool(slant)):
                     continue
-                if name == family:      # the real font is installed
+                if name == family:      # the real font is installed; a link, for FONT_FILES
+                    if r[5].startswith('/usr/') and r[5].lower().endswith('.ttf'):
+                        out.unlink(missing_ok=True)
+                        out.symlink_to(r[5])
                     break
                 data = Path(r[5]).read_bytes()
                 if data[:4] != b'\0\1\0\0':
@@ -536,6 +547,8 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
     for d in (app.prefix, app.home, app.data):
         cmd += ['--bind', d, d]
     cmd += ['--ro-bind-try', app.updates, app.updates, '--ro-bind-try', BASE / 'fonts', app.home / '.local/share/fonts/transom']
+    if conf.get('printers') is True:
+        cmd += ['--ro-bind-try', '/run/cups/cups.sock', '/run/cups/cups.sock']
     dl = downloads(conf)
     if dl:
         cmd += ['--ro-bind' if conf.get('downloads') == 'ro' else '--bind', dl, app.home / 'Downloads']
@@ -572,6 +585,12 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
 INIT = r'''
 fifo=$XDG_RUNTIME_DIR/transom-fifo
 exec 9<>"$fifo"
+if cd "$WINEPREFIX/drive_c/windows/Fonts" 2>/dev/null; then
+    link() { [ -e "$2" ] || { [ -e "$1" ] && ln -sfn "$1" "$2"; }; }
+    for f in tahoma tahomabd symbol webdings wingding; do link "$2/share/wine/fonts/$f.ttf" "$f.ttf"; done
+    FONT_LINKS
+    cd "$HOME"
+fi
 ( while IFS= read -r line <&9; do eval "$line" 9>&- & done ) &
 loop=$!
 eval "$1" 9>&-
@@ -579,7 +598,7 @@ status=$?
 wineserver -w 9>&-
 kill $loop
 exit $status
-'''
+'''.replace('FONT_LINKS', '; '.join(f'link "$HOME/.local/share/fonts/transom/{b}" {a}' for a, b in FONT_FILES.items()))
 
 
 def web_link(raw):
@@ -884,7 +903,8 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
         xdisplay = None
         if conf.get('x11') == 'isolated' and gui:
             xserver, xdisplay = nested_x(app, conf)
-        links = threading.Thread(target=serve_links, args=(inside / 'open', stop_links), daemon=True)
+        quiet = work and not gui     # an installer that nobody asked anything may not open its web page either
+        links = threading.Thread(target=serve_links, args=(inside / 'open', stop_links, (lambda url: None) if quiet else None), daemon=True)
         links.start()
         if conf.get('entries') and Path(f'{RUN}/bus').exists():
             rm_any(app.data / 'media')
@@ -896,7 +916,7 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
             fd.write(prog)
             fd.seek(0)
             pass_fds = [fd.fileno()]
-        rc = subprocess.run(bwrap(app, conf, inside, extra_ro, net, extra_rw, xdisplay, pass_fds[0] if pass_fds else None) + ['bash', '-c', INIT, 'transom', line],
+        rc = subprocess.run(bwrap(app, conf, inside, extra_ro, net, extra_rw, xdisplay, pass_fds[0] if pass_fds else None) + ['bash', '-c', INIT, 'transom', line, str(RUNTIME)],
                             stdout=log, stderr=log, stdin=subprocess.DEVNULL, pass_fds=pass_fds).returncode
         if rc:
             text = read_log(app)
@@ -1345,6 +1365,58 @@ def entries_from_menu(app, before_links):
     return entries
 
 
+def is_running(app, entries):
+    """Is one of these programs open in the sandbox of the app?"""
+    names = {(e.get('window_class') or e.get('exe', '').rsplit('\\', 1)[-1]).lower() for e in entries.values()} - {''}
+    mark = b'WINEPREFIX=' + os.fsencode(app.prefix)
+    for p in glob.glob('/proc/[0-9]*'):
+        with contextlib.suppress(OSError):
+            exe = Path(p, 'cmdline').read_bytes().split(b'\0')[0].decode('utf-8', 'replace').lower()
+            if exe.rsplit('\\', 1)[-1] in names and mark in Path(p, 'environ').read_bytes().split(b'\0'):
+                return True
+    return False
+
+
+@contextlib.contextmanager
+def watch_installer(app, found, done=None, attended=True):
+    """Many installers start the app at their end, and some of them stay until it is closed. The body runs the installer; when
+    the app is open meanwhile, the installation is as good as finished. The value is a list that has something in it when the
+    programs were closed from here. done: this file says that the installer itself has ended."""
+    ended, closed = threading.Event(), []
+
+    def watch():
+        while not ended.wait(4):
+            entries = found()
+            if not (done and os.path.lexists(done) or entries and is_running(app, entries)):
+                continue
+            if ended.wait(6 if attended else 20):
+                return
+            if attended:
+                entries = found()
+                if entries:     # the app can be used, and is kept if this command is ended now. The rest is done when the app closes
+                    conf = {**app.conf, 'entries': entries}
+                    conf.pop('installing', None)
+                    app.save(conf)
+                    write_menu(app, conf)
+                    (app.inside / 'work').unlink(missing_ok=True)
+                print(f'The installer is done, and a program that it started is still open. This command ends when you close it, '
+                      f'or with: transom stop {app.name}', flush=True)
+                if sys.stdin.isatty() or ended.wait(60):
+                    return
+            closed.append(True)     # nobody is there to close it
+            close_app(app)
+            if not ended.wait(5):
+                send_line(app, 'wineserver -k')
+            return
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    try:
+        yield closed
+    finally:
+        ended.set()
+        t.join(10)
+
+
 def install_program(app, program, portable, options=()):
     q = shlex.quote
     before_links = registered_schemes(app)
@@ -1355,36 +1427,16 @@ def install_program(app, program, portable, options=()):
         return exe_entries(app, [Path('app', program.name)])
     print('Starting the installer. Finish it in its own window.', flush=True)
     start = f'wine msiexec /i {q(str(program))}' if program.suffix.lower() == '.msi' else f'wine {q(str(program))}'
-    before, done, ended = installed_programs(app), app.data / 'installer-done', threading.Event()
+    before, done = installed_programs(app), app.data / 'installer-done'
     rm_any(done)
 
     def found():
         return entries_from_menu(app, before_links) or main_first(app, exe_entries(
             app, zip_programs(sorted(installed_programs(app) - before), program.stem)))
 
-    def hint():     # many installers start the app at their end, or leave a helper in the tray
-        while not ended.wait(1):
-            if os.path.lexists(done):
-                if ended.wait(5):
-                    return
-                entries = found()
-                if entries:     # the app can be used, and is kept if this command is ended now. The rest is done when the app closes
-                    conf = {**app.conf, 'entries': entries}
-                    conf.pop('installing', None)
-                    app.save(conf)
-                    write_menu(app, conf)
-                    (app.inside / 'work').unlink(missing_ok=True)
-                print(f'The installer is done, and a program that it started is still open. This command ends when you close it, '
-                      f'or with: transom stop {app.name}', flush=True)
-                if not sys.stdin.isatty() and not ended.wait(60):       # nobody is there to close it
-                    close_app(app)
-                return
-    threading.Thread(target=hint, daemon=True).start()
-    try:
+    with watch_installer(app, found, done):
         sandbox(app, ' '.join([start, *map(q, options)]) + f'; touch {q(str(done))}', extra_ro=[program])
-    finally:
-        ended.set()
-        rm_any(done)
+    rm_any(done)
     return found()
 
 
@@ -1651,13 +1703,17 @@ def winget_step(app, manifest, x, path, update, wait=True):
     links, programs = registered_schemes(app), installed_programs(app)
     if not silent:
         print('Starting the installer. Finish it in its own window.', flush=True)
-    rc = sandbox(app, winget_line(path, args, x.get('InstallerSuccessCodes') or ()), wait=wait, gui=not silent)
+
+    def found():
+        return entries_from_menu(app, links) or main_first(app, exe_entries(
+            app, zip_programs(sorted(installed_programs(app) - programs), str(manifest.get('PackageName') or app.name))))
+    with watch_installer(app, found, attended=False) if silent else contextlib.nullcontext() as closed:
+        rc = sandbox(app, winget_line(path, args, x.get('InstallerSuccessCodes') or ()), wait=wait, gui=not silent)
     if rc is None:
         return None
-    if rc:
+    if rc and not closed:
         raise UpdateFailed(f'the installer ended with error {rc}, see {app.dir}/last-run.log')
-    return entries_from_menu(app, links) or main_first(app, exe_entries(
-        app, zip_programs(sorted(installed_programs(app) - programs), str(manifest.get('PackageName') or app.name))))
+    return found()
 
 
 def winget_get(app, cat, row, like=None):

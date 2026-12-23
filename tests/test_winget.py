@@ -166,6 +166,9 @@ None: []
             i(Architecture='x64', Scope='user', InstallerSwitches={'Custom': '/me'}), i(Architecture='x64', InstallerType='pwa')]}
         x = W.choose(m)
         self.assertEqual((x['Architecture'], x['scope'], W.switches(x)), ('x64', 'user', ('/q /me', True)))
+        quiet = i(Architecture='x64', InstallModes=['silent'], InstallerSwitches={})
+        self.assertEqual(W.switches(W.choose({'InstallerType': 'exe', 'Installers': [quiet]})), ('', True))
+        self.assertEqual(W.switches(W.choose({'InstallerType': 'exe', 'Installers': [{**quiet, 'InstallModes': None}]})), ('', False))
         self.assertEqual(W.choose(m, like={'scope': 'machine'})['scope'], 'machine')      # an update stays where the app is
         self.assertEqual(W.choose(m, like={'arch': 'x86', 'kind': 'nullsoft'})['Architecture'], 'x86')
         self.assertIsNone(W.choose({'InstallerType': 'exe', 'Installers': [i(Architecture='arm64')]}))
