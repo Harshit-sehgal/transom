@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:15 +0530
+Subject: [PATCH] win32u: Lay out a menu bar without the USER lock in
+ NtUserGetMenuItemRect.
+
+An owner-drawn menu calls the window procedure while it is measured, and that is not allowed with
+the lock held.
+
+diff --git a/dlls/win32u/menu.c b/dlls/win32u/menu.c
+index 5cc6c94f48265e52ebd0543bface9a0f1a48cd8e..2bcb02ba65be756dfc07cf642c534a287911aa51 100644
+--- a/dlls/win32u/menu.c
++++ b/dlls/win32u/menu.c
+@@ -838,6 +838,7 @@ BOOL WINAPI NtUserGetMenuItemRect( HWND hwnd, HMENU handle, UINT item, RECT *rec
+     struct menu *menu;
+     UINT pos;
+     RECT window_rect;
++    HWND bar;
+ 
+     TRACE( "(%p,%p,%d,%p)\n", hwnd, handle, item, rect );
+ 
+@@ -854,7 +855,20 @@ BOOL WINAPI NtUserGetMenuItemRect( HWND hwnd, HMENU handle, UINT item, RECT *rec
+         return FALSE;
+     }
+ 
+-    update_invalid_menu_bar_layout( menu, menu->hWnd );
++    if (!(menu->wFlags & MF_POPUP) && !menu->Height)
++    {
++        /* the layout asks the owner of owner-drawn items for their size: not while the user lock is held */
++        bar = menu->hWnd;
++        handle = menu->handle;
++        release_menu_ptr( menu );
++        if ((menu = unsafe_menu_ptr( handle ))) update_invalid_menu_bar_layout( menu, bar );
++        if (!(menu = grab_menu_ptr( handle ))) return FALSE;
++        if (pos >= menu->nItems)
++        {
++            release_menu_ptr( menu );
++            return FALSE;
++        }
++    }
+ 
+     *rect = menu->items[pos].rect;
+     OffsetRect( rect, menu->items_rect.left, menu->items_rect.top );

@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] conhost: Support pseudo consoles that inherit the cursor
+ position, and ResizePseudoConsole.
+
+
+diff --git a/dlls/kernelbase/console.c b/dlls/kernelbase/console.c
+index 8f9fa585ffcbc90d76978bcfa5f6469a6e0ca5d8..23d258aa8384dddf71f3f28771fab89cfa91f7c2 100644
+--- a/dlls/kernelbase/console.c
++++ b/dlls/kernelbase/console.c
+@@ -2338,6 +2338,7 @@ void WINAPI ClosePseudoConsole( HPCON handle )
+         CloseHandle( pseudo_console->process );
+     }
+     if (pseudo_console->reference) CloseHandle( pseudo_console->reference );
++    HeapFree( GetProcessHeap(), 0, pseudo_console );
+ }
+ 
+ /******************************************************************************
+@@ -2345,7 +2346,15 @@ void WINAPI ClosePseudoConsole( HPCON handle )
+  */
+ HRESULT WINAPI ResizePseudoConsole( HPCON handle, COORD size )
+ {
+-    FIXME( "%p (%u,%u) stub, faking success\n", handle, size.X, size.Y );
++    struct pseudo_console *pseudo_console = handle;
++    unsigned short data[3] = { PTY_SIGNAL_RESIZE_WINDOW, size.X, size.Y };
++    DWORD written;
++
++    TRACE( "%p (%u,%u)\n", handle, size.X, size.Y );
++
++    if (!pseudo_console || size.X <= 0 || size.Y <= 0) return E_INVALIDARG;
++    if (!WriteFile( pseudo_console->signal, data, sizeof(data), &written, NULL ))
++        return HRESULT_FROM_WIN32( GetLastError() );
+     return S_OK;
+ }
+ 
+diff --git a/include/wine/condrv.h b/include/wine/condrv.h
+index b7a72bb9912f67d112d7aea31cb1baee0739fa9c..fba1084d6e4f2785fb8c974a71efda067843eb18 100644
+--- a/include/wine/condrv.h
++++ b/include/wine/condrv.h
+@@ -68,6 +68,9 @@
+ #define IOCTL_CONDRV_INIT_OUTPUT           CTL_CODE(FILE_DEVICE_CONSOLE, 90, METHOD_BUFFERED, 0)
+ #define IOCTL_CONDRV_CLOSE_OUTPUT          CTL_CODE(FILE_DEVICE_CONSOLE, 91, METHOD_BUFFERED, 0)
+ 
++/* message on the signal pipe of a pseudo console: id, width, height as 16-bit values */
++#define PTY_SIGNAL_RESIZE_WINDOW 8
++
+ /* console handle type */
+ typedef unsigned int condrv_handle_t;
+ 
+diff --git a/programs/conhost/conhost.c b/programs/conhost/conhost.c
+index 4c7dc75e38592fae7fff31b507ef4d9ff4fc25dc..88ff8be0e7420089117bbb8467a6006558611026 100644
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -319,7 +319,8 @@ static void tty_sync( struct console *console )
+ 
+ static void init_tty_output( struct console *console )
+ {
+-    if (!console->is_unix)
++    if (console->inherit_cursor) console->tty_attr = empty_char_info.attr;
++    else if (!console->is_unix)
+     {
+         /* initialize tty output, but don't flush */
+         tty_write( console, "\x1b[2J", 4 ); /* clear screen */
+@@ -1718,6 +1719,18 @@ static unsigned int process_csi_sequence( struct console *console, const WCHAR *
+         if (++count == size) return 0;
+     }
+ 
++    if (buf[count] == 'R' && params_cnt == 2 && console->cursor_event)
++    {
++        /* the answer to the query in inherit_tty_cursor(), not a modified F3 */
++        console->tty_cursor_x = min( max( params[1], 1 ), console->active->width ) - 1;
++        console->tty_cursor_y = min( max( params[0], 1 ), console->active->height ) - 1;
++        console->active->cursor_x = console->tty_cursor_x;
++        console->active->cursor_y = console->tty_cursor_y;
++        SetEvent( console->cursor_event );
++        console->cursor_event = NULL;
++        return count + 1;
++    }
++
+     if ((vk = escape_char_to_vk( buf[count], &ctrl, &outuch )))
+     {
+         key_press( console, outuch, vk, params_cnt >= 2 ? convert_modifiers( params[1] ) : ctrl );
+@@ -1879,6 +1892,34 @@ static BOOL ensure_tty_input_thread( struct console *console )
+     return console->input_thread != NULL;
+ }
+ 
++/* Ask the tty where its cursor is. This is done when the first client shows up and not when the
++ * console is created: the owner of the tty may not be ready for the answer before that. */
++static void inherit_tty_cursor( struct console *console )
++{
++    HANDLE event;
++
++    console->inherit_cursor = 0;
++    if (!(event = CreateEventW( NULL, TRUE, FALSE, NULL ))) return;
++
++    EnterCriticalSection( &console_section );
++    console->cursor_event = event;
++    tty_write( console, "\x1b[6n", 4 );
++    tty_flush( console );
++    LeaveCriticalSection( &console_section );
++
++    if (WaitForSingleObject( event, 3000 )) WARN( "no answer from the tty\n" );
++
++    EnterCriticalSection( &console_section );
++    if (console->cursor_event)
++    {
++        /* the position is not known, start with an empty screen */
++        console->cursor_event = NULL;
++        init_tty_output( console );
++    }
++    LeaveCriticalSection( &console_section );
++    CloseHandle( event );
++}
++
+ static NTSTATUS screen_buffer_activate( struct screen_buffer *screen_buffer )
+ {
+     RECT update_rect;
+@@ -2939,6 +2980,41 @@ static NTSTATUS process_console_ioctls( struct console *console )
+     }
+ }
+ 
++/* the owner of the pseudo console has changed the size of its tty */
++static void resize_pseudo_console( struct console *console, int width, int height )
++{
++    struct screen_buffer *screen_buffer = console->active;
++    RECT update_rect;
++    int scroll;
++
++    TRACE( "%dx%d\n", width, height );
++
++    if (width <= 0 || height <= 0) return;
++    if (width == screen_buffer->width && height == screen_buffer->height) return;
++
++    enter_absolute_mode( console );
++    if ((scroll = (int)screen_buffer->cursor_y - height + 1) > 0)
++    {
++        /* keep the line of the cursor */
++        memmove( screen_buffer->data, screen_buffer->data + scroll * screen_buffer->width,
++                 (screen_buffer->height - scroll) * screen_buffer->width * sizeof(*screen_buffer->data) );
++        screen_buffer->cursor_y -= scroll;
++    }
++    if (change_screen_buffer_size( screen_buffer, width, height )) return;
++    if (screen_buffer->cursor_x >= width) screen_buffer->cursor_x = width - 1;
++    SetRect( &screen_buffer->win, 0, 0, width - 1, height - 1 );
++    screen_buffer->max_width  = width;
++    screen_buffer->max_height = height;
++    notify_screen_buffer_size( screen_buffer );
++
++    /* the tty may have moved its contents */
++    tty_write( console, "\x1b[H", 3 );
++    console->tty_cursor_x = console->tty_cursor_y = 0;
++    SetRect( &update_rect, 0, 0, width - 1, height - 1 );
++    update_output( screen_buffer, &update_rect );
++    tty_sync( console );
++}
++
+ static BOOL is_key_message( const MSG *msg )
+ {
+     return msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN ||
+@@ -2950,7 +3026,7 @@ static int main_loop( struct console *console, HANDLE signal )
+     HANDLE signal_event = NULL;
+     HANDLE wait_handles[3];
+     unsigned int wait_cnt = 0;
+-    unsigned short signal_id;
++    unsigned short signal_data[3];
+     IO_STATUS_BLOCK signal_io;
+     NTSTATUS status;
+     DWORD res;
+@@ -2958,8 +3034,8 @@ static int main_loop( struct console *console, HANDLE signal )
+     if (signal)
+     {
+         if (!(signal_event = CreateEventW( NULL, TRUE, FALSE, NULL ))) return 1;
+-        status = NtReadFile( signal, signal_event, NULL, NULL, &signal_io, &signal_id,
+-                             sizeof(signal_id), NULL, NULL );
++        status = NtReadFile( signal, signal_event, NULL, NULL, &signal_io, signal_data,
++                             sizeof(signal_data), NULL, NULL );
+         if (status && status != STATUS_PENDING) return 1;
+     }
+ 
+@@ -2995,6 +3071,7 @@ static int main_loop( struct console *console, HANDLE signal )
+         switch (res)
+         {
+         case WAIT_OBJECT_0:
++            if (console->inherit_cursor) inherit_tty_cursor( console );
+             EnterCriticalSection( &console_section );
+             status = process_console_ioctls( console );
+             LeaveCriticalSection( &console_section );
+@@ -3002,14 +3079,20 @@ static int main_loop( struct console *console, HANDLE signal )
+             break;
+ 
+         case WAIT_OBJECT_0 + 1:
+-            if (signal_io.Status || signal_io.Information != sizeof(signal_id))
++            if (signal_io.Status || signal_io.Information < sizeof(signal_data[0]))
+             {
+                 TRACE( "signaled quit\n" );
+                 return 0;
+             }
+-            FIXME( "unimplemented signal %x\n", signal_id );
+-            status = NtReadFile( signal, signal_event, NULL, NULL, &signal_io, &signal_id,
+-                                 sizeof(signal_id), NULL, NULL );
++            if (signal_data[0] == PTY_SIGNAL_RESIZE_WINDOW && signal_io.Information == sizeof(signal_data))
++            {
++                EnterCriticalSection( &console_section );
++                resize_pseudo_console( console, signal_data[1], signal_data[2] );
++                LeaveCriticalSection( &console_section );
++            }
++            else FIXME( "unimplemented signal %x\n", signal_data[0] );
++            status = NtReadFile( signal, signal_event, NULL, NULL, &signal_io, signal_data,
++                                 sizeof(signal_data), NULL, NULL );
+             if (status && status != STATUS_PENDING) return 1;
+             break;
+ 
+@@ -3058,6 +3141,11 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+             headless = 1;
+             continue;
+         }
++        if (!wcscmp( argv[i], L"--inheritcursor"))
++        {
++            console.inherit_cursor = 1;
++            continue;
++        }
+         if (!wcscmp( argv[i], L"--unix"))
+         {
+             console.is_unix = 1;
+@@ -3112,6 +3200,7 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+         console.tty_input  = GetStdHandle( STD_INPUT_HANDLE );
+         console.tty_output = GetStdHandle( STD_OUTPUT_HANDLE );
+ 
++        if (!console.tty_input || !console.tty_output) console.inherit_cursor = 0;
+         if (console.tty_input || console.tty_output)
+         {
+             init_tty_output( &console );
+diff --git a/programs/conhost/conhost.h b/programs/conhost/conhost.h
+index a0b8b7241f6d828800335c8e385e63dd1f7e8e82..9c62120de62492d288c9c2a679ae9d65774bdcb3 100644
+--- a/programs/conhost/conhost.h
++++ b/programs/conhost/conhost.h
+@@ -111,6 +111,8 @@ struct console
+     unsigned int           tty_cursor_y;
+     unsigned int           tty_attr;            /* current tty char attributes */
+     int                    tty_cursor_visible;  /* tty cursor visibility flag */
++    int                    inherit_cursor;      /* start at the current position of the tty cursor */
++    HANDLE                 cursor_event;        /* set when the tty has reported its cursor position */
+ };
+ 
+ struct screen_buffer

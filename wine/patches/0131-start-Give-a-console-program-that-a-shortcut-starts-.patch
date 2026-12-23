@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] start: Give a console program that a shortcut starts a
+ console window of its own.
+
+
+diff --git a/programs/start/start.c b/programs/start/start.c
+index 38aafe870a9c78b600e23dd8a4a277768c397894..fc519f8ddb45438a98c944af7fcc2f02c09bfefe 100644
+--- a/programs/start/start.c
++++ b/programs/start/start.c
+@@ -32,6 +32,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(start);
+ 
++static BOOL is_exec;
++
+ /**
+  Output given message to stdout without formatting.
+ */
+@@ -519,6 +521,7 @@ static void parse_command_line( int argc, WCHAR *argv[] )
+         }
+         else if (is_option(argv[i], L"/exec")) {
+             opts.creation_flags = 0;
++            is_exec = TRUE;
+             opts.sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE | SEE_MASK_FLAG_NO_UI;
+             opts.cp_inherit = TRUE;
+             i++;
+@@ -565,9 +568,20 @@ static void parse_command_line( int argc, WCHAR *argv[] )
+ int __cdecl wmain (int argc, WCHAR *argv[])
+ {
+ 	DWORD binary_type;
++        const WCHAR *ext;
+ 
+         parse_command_line( argc, argv );
+ 
++        if (is_exec && opts.sei.lpFile && (ext = wcsrchr( opts.sei.lpFile, '.' )) && !wcsicmp( ext, L".lnk" ))
++        {
++            /* A shortcut, started from a menu without a terminal. Windows' own shell has no console either, and a console
++             * program that it starts gets a window; without this it would inherit "no window" and have none. */
++            HANDLE console = CreateFileW( L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                                          NULL, OPEN_EXISTING, 0, 0 );
++            if (console == INVALID_HANDLE_VALUE) FreeConsole();
++            else CloseHandle( console );
++        }
++
+         if (GetBinaryTypeW(opts.sei.lpFile, &binary_type)) {
+                     WCHAR *commandline;
+                     STARTUPINFOEXW si = {{ sizeof(si.StartupInfo) }};

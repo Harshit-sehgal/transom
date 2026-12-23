@@ -1,0 +1,815 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] kernelbase: Implement ReadDirectoryChangesExW with extended
+ information.
+
+
+diff --git a/dlls/kernel32/kernel32.spec b/dlls/kernel32/kernel32.spec
+index 2da635d64c95b3ff6ef57ee6d0df7de5f3dd1aec..b81249e75d2d5229ada16fd7b72cd9e5fbc81816 100644
+--- a/dlls/kernel32/kernel32.spec
++++ b/dlls/kernel32/kernel32.spec
+@@ -1251,6 +1251,7 @@
+ @ stdcall -import ReadConsoleOutputCharacterW(long ptr long long ptr)
+ @ stdcall -import ReadConsoleOutputW(long ptr long long ptr)
+ @ stdcall -import ReadConsoleW(long ptr long ptr ptr)
++@ stdcall -import ReadDirectoryChangesExW(long ptr long long long ptr ptr ptr long)
+ @ stdcall -import ReadDirectoryChangesW(long ptr long long long ptr ptr ptr)
+ @ stdcall -import ReadFile(long ptr long ptr ptr)
+ @ stdcall -import ReadFileEx(long ptr long ptr ptr)
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+index 4948c259d5d146b72216f3e4f5f0897c98ef1f85..9abfeeba67ba0f94a0832ea5b5963818e73a3c15 100644
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -3575,20 +3575,21 @@ static void WINAPI invoke_completion( void *context, IO_STATUS_BLOCK *io, ULONG
+ }
+ 
+ /****************************************************************************
+- *	ReadDirectoryChangesW   (kernelbase.@)
++ *	ReadDirectoryChangesExW   (kernelbase.@)
+  */
+-BOOL WINAPI DECLSPEC_HOTPATCH ReadDirectoryChangesW( HANDLE handle, LPVOID buffer, DWORD len,
+-                                                     BOOL subtree, DWORD filter, LPDWORD returned,
+-                                                     LPOVERLAPPED overlapped,
+-                                                     LPOVERLAPPED_COMPLETION_ROUTINE completion )
++BOOL WINAPI DECLSPEC_HOTPATCH ReadDirectoryChangesExW( HANDLE handle, LPVOID buffer, DWORD len,
++                                                       BOOL subtree, DWORD filter, LPDWORD returned,
++                                                       LPOVERLAPPED overlapped,
++                                                       LPOVERLAPPED_COMPLETION_ROUTINE completion,
++                                                       READ_DIRECTORY_NOTIFY_INFORMATION_CLASS class )
+ {
+     OVERLAPPED ov, *pov;
+     IO_STATUS_BLOCK *ios;
+     NTSTATUS status;
+     LPVOID cvalue = NULL;
+ 
+-    TRACE( "%p %p %08lx %d %08lx %p %p %p\n",
+-           handle, buffer, len, subtree, filter, returned, overlapped, completion );
++    TRACE( "%p %p %08lx %d %08lx %p %p %p %d\n",
++           handle, buffer, len, subtree, filter, returned, overlapped, completion, class );
+ 
+     if (!overlapped)
+     {
+@@ -3606,9 +3607,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH ReadDirectoryChangesW( HANDLE handle, LPVOID buffe
+     ios = (PIO_STATUS_BLOCK)pov;
+     ios->Status = STATUS_PENDING;
+ 
+-    status = NtNotifyChangeDirectoryFile( handle, completion && overlapped ? NULL : pov->hEvent,
+-                                          completion && overlapped ? invoke_completion : NULL,
+-                                          cvalue, ios, buffer, len, filter, subtree );
++    status = NtNotifyChangeDirectoryFileEx( handle, completion && overlapped ? NULL : pov->hEvent,
++                                            completion && overlapped ? invoke_completion : NULL,
++                                            cvalue, ios, buffer, len, filter, subtree,
++                                            (DIRECTORY_NOTIFY_INFORMATION_CLASS)class );
+     if (status == STATUS_PENDING)
+     {
+         if (overlapped) return TRUE;
+@@ -3621,6 +3623,19 @@ BOOL WINAPI DECLSPEC_HOTPATCH ReadDirectoryChangesW( HANDLE handle, LPVOID buffe
+ }
+ 
+ 
++/****************************************************************************
++ *	ReadDirectoryChangesW   (kernelbase.@)
++ */
++BOOL WINAPI DECLSPEC_HOTPATCH ReadDirectoryChangesW( HANDLE handle, LPVOID buffer, DWORD len,
++                                                     BOOL subtree, DWORD filter, LPDWORD returned,
++                                                     LPOVERLAPPED overlapped,
++                                                     LPOVERLAPPED_COMPLETION_ROUTINE completion )
++{
++    return ReadDirectoryChangesExW( handle, buffer, len, subtree, filter, returned, overlapped,
++                                    completion, ReadDirectoryNotifyInformation );
++}
++
++
+ /***********************************************************************
+  *	ReadFile   (kernelbase.@)
+  */
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index 7a344b78d29b9c7d700da0398065f5dce0a194b6..5df829774d8db221f3e17a81d6614a0dcb9432e5 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -1306,6 +1306,7 @@
+ @ stdcall ReadConsoleOutputCharacterW(long ptr long long ptr)
+ @ stdcall ReadConsoleOutputW(long ptr long long ptr)
+ @ stdcall ReadConsoleW(long ptr long ptr ptr)
++@ stdcall ReadDirectoryChangesExW(long ptr long long long ptr ptr ptr long)
+ @ stdcall ReadDirectoryChangesW(long ptr long long long ptr ptr ptr)
+ @ stdcall ReadFile(long ptr long ptr ptr)
+ @ stdcall ReadFileEx(long ptr long ptr ptr)
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 7552bf7aae7c0fa475376538fb2dc15d1051e49c..b1832b3cc5800432957b45486013a223c1e79895 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -285,6 +285,7 @@
+ @ stdcall -syscall NtMapViewOfSectionEx(long long ptr ptr ptr long long ptr long)
+ # @ stub NtModifyBootEntry
+ @ stdcall -syscall NtNotifyChangeDirectoryFile(long long ptr ptr ptr ptr long long long)
++@ stdcall -syscall NtNotifyChangeDirectoryFileEx(long long ptr ptr ptr ptr long long long long)
+ @ stdcall -syscall NtNotifyChangeKey(long long ptr ptr ptr long long ptr long long)
+ @ stdcall -syscall NtNotifyChangeMultipleKeys(long long ptr long ptr ptr ptr long long ptr long long)
+ @ stdcall -syscall=0x0058 NtOpenDirectoryObject(ptr long ptr)
+@@ -1376,6 +1377,7 @@
+ @ stdcall -private ZwMapViewOfSectionEx(long long ptr ptr ptr long long ptr long) NtMapViewOfSectionEx
+ # @ stub ZwModifyBootEntry
+ @ stdcall -private ZwNotifyChangeDirectoryFile(long long ptr ptr ptr ptr long long long) NtNotifyChangeDirectoryFile
++@ stdcall -private ZwNotifyChangeDirectoryFileEx(long long ptr ptr ptr ptr long long long long) NtNotifyChangeDirectoryFileEx
+ @ stdcall -private ZwNotifyChangeKey(long long ptr ptr ptr long long ptr long long) NtNotifyChangeKey
+ @ stdcall -private ZwNotifyChangeMultipleKeys(long long ptr long ptr ptr ptr long long ptr long long) NtNotifyChangeMultipleKeys
+ @ stdcall -private ZwOpenDirectoryObject(ptr long ptr) NtOpenDirectoryObject
+diff --git a/dlls/ntdll/ntsyscalls.h b/dlls/ntdll/ntsyscalls.h
+index 64c615fbd7663a9a10d9a073ba532739fd8fad41..4d21d4443c64c1b5fd5c8920e177903293bd04c9 100644
+--- a/dlls/ntdll/ntsyscalls.h
++++ b/dlls/ntdll/ntsyscalls.h
+@@ -181,99 +181,100 @@
+     SYSCALL_ENTRY( 0x00b1, NtMakeTemporaryObject, 4 ) \
+     SYSCALL_ENTRY( 0x00b2, NtMapViewOfSectionEx, 36 ) \
+     SYSCALL_ENTRY( 0x00b3, NtNotifyChangeDirectoryFile, 36 ) \
+-    SYSCALL_ENTRY( 0x00b4, NtNotifyChangeKey, 40 ) \
+-    SYSCALL_ENTRY( 0x00b5, NtNotifyChangeMultipleKeys, 48 ) \
+-    SYSCALL_ENTRY( 0x00b6, NtOpenIoCompletion, 12 ) \
+-    SYSCALL_ENTRY( 0x00b7, NtOpenJobObject, 12 ) \
+-    SYSCALL_ENTRY( 0x00b8, NtOpenKeyEx, 16 ) \
+-    SYSCALL_ENTRY( 0x00b9, NtOpenKeyTransacted, 16 ) \
+-    SYSCALL_ENTRY( 0x00ba, NtOpenKeyTransactedEx, 20 ) \
+-    SYSCALL_ENTRY( 0x00bb, NtOpenKeyedEvent, 12 ) \
+-    SYSCALL_ENTRY( 0x00bc, NtOpenMutant, 12 ) \
+-    SYSCALL_ENTRY( 0x00bd, NtOpenPrivateNamespace, 16 ) \
+-    SYSCALL_ENTRY( 0x00be, NtOpenProcessToken, 12 ) \
+-    SYSCALL_ENTRY( 0x00bf, NtOpenSemaphore, 12 ) \
+-    SYSCALL_ENTRY( 0x00c0, NtOpenSymbolicLinkObject, 12 ) \
+-    SYSCALL_ENTRY( 0x00c1, NtOpenThread, 16 ) \
+-    SYSCALL_ENTRY( 0x00c2, NtOpenTimer, 12 ) \
+-    SYSCALL_ENTRY( 0x00c3, NtPrivilegeCheck, 12 ) \
+-    SYSCALL_ENTRY( 0x00c4, NtPulseEvent, 8 ) \
+-    SYSCALL_ENTRY( 0x00c5, NtQueryDirectoryObject, 28 ) \
+-    SYSCALL_ENTRY( 0x00c6, NtQueryEaFile, 36 ) \
+-    SYSCALL_ENTRY( 0x00c7, NtQueryFullAttributesFile, 8 ) \
+-    SYSCALL_ENTRY( 0x00c8, NtQueryInformationAtom, 20 ) \
+-    SYSCALL_ENTRY( 0x00c9, NtQueryInformationJobObject, 20 ) \
+-    SYSCALL_ENTRY( 0x00ca, NtQueryInstallUILanguage, 4 ) \
+-    SYSCALL_ENTRY( 0x00cb, NtQueryIoCompletion, 20 ) \
+-    SYSCALL_ENTRY( 0x00cc, NtQueryLicenseValue, 20 ) \
+-    SYSCALL_ENTRY( 0x00cd, NtQueryMultipleValueKey, 24 ) \
+-    SYSCALL_ENTRY( 0x00ce, NtQueryMutant, 20 ) \
+-    SYSCALL_ENTRY( 0x00cf, NtQuerySecurityObject, 20 ) \
+-    SYSCALL_ENTRY( 0x00d0, NtQuerySemaphore, 20 ) \
+-    SYSCALL_ENTRY( 0x00d1, NtQuerySymbolicLinkObject, 12 ) \
+-    SYSCALL_ENTRY( 0x00d2, NtQuerySystemEnvironmentValue, 16 ) \
+-    SYSCALL_ENTRY( 0x00d3, NtQuerySystemEnvironmentValueEx, 20 ) \
+-    SYSCALL_ENTRY( 0x00d4, NtQuerySystemInformationEx, 24 ) \
+-    SYSCALL_ENTRY( 0x00d5, NtQueryTimerResolution, 12 ) \
+-    SYSCALL_ENTRY( 0x00d6, NtQueueApcThreadEx, 24 ) \
+-    SYSCALL_ENTRY( 0x00d7, NtQueueApcThreadEx2, 28 ) \
+-    SYSCALL_ENTRY( 0x00d8, NtRaiseException, 12 ) \
+-    SYSCALL_ENTRY( 0x00d9, NtRaiseHardError, 24 ) \
+-    SYSCALL_ENTRY( 0x00da, NtRegisterThreadTerminatePort, 4 ) \
+-    SYSCALL_ENTRY( 0x00db, NtReleaseKeyedEvent, 16 ) \
+-    SYSCALL_ENTRY( 0x00dc, NtRemoveIoCompletionEx, 24 ) \
+-    SYSCALL_ENTRY( 0x00dd, NtRemoveProcessDebug, 8 ) \
+-    SYSCALL_ENTRY( 0x00de, NtRenameKey, 8 ) \
+-    SYSCALL_ENTRY( 0x00df, NtReplaceKey, 12 ) \
+-    SYSCALL_ENTRY( 0x00e0, NtResetEvent, 8 ) \
+-    SYSCALL_ENTRY( 0x00e1, NtResetWriteWatch, 12 ) \
+-    SYSCALL_ENTRY( 0x00e2, NtRestoreKey, 12 ) \
+-    SYSCALL_ENTRY( 0x00e3, NtResumeProcess, 4 ) \
+-    SYSCALL_ENTRY( 0x00e4, NtRollbackTransaction, 8 ) \
+-    SYSCALL_ENTRY( 0x00e5, NtSaveKey, 8 ) \
+-    SYSCALL_ENTRY( 0x00e6, NtSecureConnectPort, 36 ) \
+-    SYSCALL_ENTRY( 0x00e7, NtSetContextThread, 8 ) \
+-    SYSCALL_ENTRY( 0x00e8, NtSetDebugFilterState, 12 ) \
+-    SYSCALL_ENTRY( 0x00e9, NtSetDefaultLocale, 8 ) \
+-    SYSCALL_ENTRY( 0x00ea, NtSetDefaultUILanguage, 4 ) \
+-    SYSCALL_ENTRY( 0x00eb, NtSetEaFile, 16 ) \
+-    SYSCALL_ENTRY( 0x00ec, NtSetInformationDebugObject, 20 ) \
+-    SYSCALL_ENTRY( 0x00ed, NtSetInformationJobObject, 16 ) \
+-    SYSCALL_ENTRY( 0x00ee, NtSetInformationKey, 16 ) \
+-    SYSCALL_ENTRY( 0x00ef, NtSetInformationToken, 16 ) \
+-    SYSCALL_ENTRY( 0x00f0, NtSetInformationVirtualMemory, 24 ) \
+-    SYSCALL_ENTRY( 0x00f1, NtSetIntervalProfile, 8 ) \
+-    SYSCALL_ENTRY( 0x00f2, NtSetIoCompletion, 20 ) \
+-    SYSCALL_ENTRY( 0x00f3, NtSetIoCompletionEx, 24 ) \
+-    SYSCALL_ENTRY( 0x00f4, NtSetLdtEntries, 24 ) \
+-    SYSCALL_ENTRY( 0x00f5, NtSetSecurityObject, 12 ) \
+-    SYSCALL_ENTRY( 0x00f6, NtSetSystemInformation, 12 ) \
+-    SYSCALL_ENTRY( 0x00f7, NtSetSystemTime, 8 ) \
+-    SYSCALL_ENTRY( 0x00f8, NtSetThreadExecutionState, 8 ) \
+-    SYSCALL_ENTRY( 0x00f9, NtSetTimerResolution, 12 ) \
+-    SYSCALL_ENTRY( 0x00fa, NtSetVolumeInformationFile, 20 ) \
+-    SYSCALL_ENTRY( 0x00fb, NtShutdownSystem, 4 ) \
+-    SYSCALL_ENTRY( 0x00fc, NtSignalAndWaitForSingleObject, 16 ) \
+-    SYSCALL_ENTRY( 0x00fd, NtSuspendProcess, 4 ) \
+-    SYSCALL_ENTRY( 0x00fe, NtSuspendThread, 8 ) \
+-    SYSCALL_ENTRY( 0x00ff, NtSystemDebugControl, 24 ) \
+-    SYSCALL_ENTRY( 0x0100, NtTerminateJobObject, 8 ) \
+-    SYSCALL_ENTRY( 0x0101, NtTestAlert, 0 ) \
+-    SYSCALL_ENTRY( 0x0102, NtTraceControl, 24 ) \
+-    SYSCALL_ENTRY( 0x0103, NtUnloadDriver, 4 ) \
+-    SYSCALL_ENTRY( 0x0104, NtUnloadKey, 4 ) \
+-    SYSCALL_ENTRY( 0x0105, NtUnlockFile, 20 ) \
+-    SYSCALL_ENTRY( 0x0106, NtUnlockVirtualMemory, 16 ) \
+-    SYSCALL_ENTRY( 0x0107, NtUnmapViewOfSectionEx, 12 ) \
+-    SYSCALL_ENTRY( 0x0108, NtWaitForAlertByThreadId, 8 ) \
+-    SYSCALL_ENTRY( 0x0109, NtWaitForDebugEvent, 16 ) \
+-    SYSCALL_ENTRY( 0x010a, NtWaitForKeyedEvent, 16 ) \
+-    SYSCALL_ENTRY( 0x010b, NtWow64AllocateVirtualMemory64, 28 ) \
+-    SYSCALL_ENTRY( 0x010c, NtWow64GetNativeSystemInformation, 16 ) \
+-    SYSCALL_ENTRY( 0x010d, NtWow64IsProcessorFeaturePresent, 4 ) \
+-    SYSCALL_ENTRY( 0x010e, NtWow64QueryInformationProcess64, 20 ) \
+-    SYSCALL_ENTRY( 0x010f, NtWow64ReadVirtualMemory64, 28 ) \
+-    SYSCALL_ENTRY( 0x0110, NtWow64WriteVirtualMemory64, 28 )
++    SYSCALL_ENTRY( 0x00b4, NtNotifyChangeDirectoryFileEx, 40 ) \
++    SYSCALL_ENTRY( 0x00b5, NtNotifyChangeKey, 40 ) \
++    SYSCALL_ENTRY( 0x00b6, NtNotifyChangeMultipleKeys, 48 ) \
++    SYSCALL_ENTRY( 0x00b7, NtOpenIoCompletion, 12 ) \
++    SYSCALL_ENTRY( 0x00b8, NtOpenJobObject, 12 ) \
++    SYSCALL_ENTRY( 0x00b9, NtOpenKeyEx, 16 ) \
++    SYSCALL_ENTRY( 0x00ba, NtOpenKeyTransacted, 16 ) \
++    SYSCALL_ENTRY( 0x00bb, NtOpenKeyTransactedEx, 20 ) \
++    SYSCALL_ENTRY( 0x00bc, NtOpenKeyedEvent, 12 ) \
++    SYSCALL_ENTRY( 0x00bd, NtOpenMutant, 12 ) \
++    SYSCALL_ENTRY( 0x00be, NtOpenPrivateNamespace, 16 ) \
++    SYSCALL_ENTRY( 0x00bf, NtOpenProcessToken, 12 ) \
++    SYSCALL_ENTRY( 0x00c0, NtOpenSemaphore, 12 ) \
++    SYSCALL_ENTRY( 0x00c1, NtOpenSymbolicLinkObject, 12 ) \
++    SYSCALL_ENTRY( 0x00c2, NtOpenThread, 16 ) \
++    SYSCALL_ENTRY( 0x00c3, NtOpenTimer, 12 ) \
++    SYSCALL_ENTRY( 0x00c4, NtPrivilegeCheck, 12 ) \
++    SYSCALL_ENTRY( 0x00c5, NtPulseEvent, 8 ) \
++    SYSCALL_ENTRY( 0x00c6, NtQueryDirectoryObject, 28 ) \
++    SYSCALL_ENTRY( 0x00c7, NtQueryEaFile, 36 ) \
++    SYSCALL_ENTRY( 0x00c8, NtQueryFullAttributesFile, 8 ) \
++    SYSCALL_ENTRY( 0x00c9, NtQueryInformationAtom, 20 ) \
++    SYSCALL_ENTRY( 0x00ca, NtQueryInformationJobObject, 20 ) \
++    SYSCALL_ENTRY( 0x00cb, NtQueryInstallUILanguage, 4 ) \
++    SYSCALL_ENTRY( 0x00cc, NtQueryIoCompletion, 20 ) \
++    SYSCALL_ENTRY( 0x00cd, NtQueryLicenseValue, 20 ) \
++    SYSCALL_ENTRY( 0x00ce, NtQueryMultipleValueKey, 24 ) \
++    SYSCALL_ENTRY( 0x00cf, NtQueryMutant, 20 ) \
++    SYSCALL_ENTRY( 0x00d0, NtQuerySecurityObject, 20 ) \
++    SYSCALL_ENTRY( 0x00d1, NtQuerySemaphore, 20 ) \
++    SYSCALL_ENTRY( 0x00d2, NtQuerySymbolicLinkObject, 12 ) \
++    SYSCALL_ENTRY( 0x00d3, NtQuerySystemEnvironmentValue, 16 ) \
++    SYSCALL_ENTRY( 0x00d4, NtQuerySystemEnvironmentValueEx, 20 ) \
++    SYSCALL_ENTRY( 0x00d5, NtQuerySystemInformationEx, 24 ) \
++    SYSCALL_ENTRY( 0x00d6, NtQueryTimerResolution, 12 ) \
++    SYSCALL_ENTRY( 0x00d7, NtQueueApcThreadEx, 24 ) \
++    SYSCALL_ENTRY( 0x00d8, NtQueueApcThreadEx2, 28 ) \
++    SYSCALL_ENTRY( 0x00d9, NtRaiseException, 12 ) \
++    SYSCALL_ENTRY( 0x00da, NtRaiseHardError, 24 ) \
++    SYSCALL_ENTRY( 0x00db, NtRegisterThreadTerminatePort, 4 ) \
++    SYSCALL_ENTRY( 0x00dc, NtReleaseKeyedEvent, 16 ) \
++    SYSCALL_ENTRY( 0x00dd, NtRemoveIoCompletionEx, 24 ) \
++    SYSCALL_ENTRY( 0x00de, NtRemoveProcessDebug, 8 ) \
++    SYSCALL_ENTRY( 0x00df, NtRenameKey, 8 ) \
++    SYSCALL_ENTRY( 0x00e0, NtReplaceKey, 12 ) \
++    SYSCALL_ENTRY( 0x00e1, NtResetEvent, 8 ) \
++    SYSCALL_ENTRY( 0x00e2, NtResetWriteWatch, 12 ) \
++    SYSCALL_ENTRY( 0x00e3, NtRestoreKey, 12 ) \
++    SYSCALL_ENTRY( 0x00e4, NtResumeProcess, 4 ) \
++    SYSCALL_ENTRY( 0x00e5, NtRollbackTransaction, 8 ) \
++    SYSCALL_ENTRY( 0x00e6, NtSaveKey, 8 ) \
++    SYSCALL_ENTRY( 0x00e7, NtSecureConnectPort, 36 ) \
++    SYSCALL_ENTRY( 0x00e8, NtSetContextThread, 8 ) \
++    SYSCALL_ENTRY( 0x00e9, NtSetDebugFilterState, 12 ) \
++    SYSCALL_ENTRY( 0x00ea, NtSetDefaultLocale, 8 ) \
++    SYSCALL_ENTRY( 0x00eb, NtSetDefaultUILanguage, 4 ) \
++    SYSCALL_ENTRY( 0x00ec, NtSetEaFile, 16 ) \
++    SYSCALL_ENTRY( 0x00ed, NtSetInformationDebugObject, 20 ) \
++    SYSCALL_ENTRY( 0x00ee, NtSetInformationJobObject, 16 ) \
++    SYSCALL_ENTRY( 0x00ef, NtSetInformationKey, 16 ) \
++    SYSCALL_ENTRY( 0x00f0, NtSetInformationToken, 16 ) \
++    SYSCALL_ENTRY( 0x00f1, NtSetInformationVirtualMemory, 24 ) \
++    SYSCALL_ENTRY( 0x00f2, NtSetIntervalProfile, 8 ) \
++    SYSCALL_ENTRY( 0x00f3, NtSetIoCompletion, 20 ) \
++    SYSCALL_ENTRY( 0x00f4, NtSetIoCompletionEx, 24 ) \
++    SYSCALL_ENTRY( 0x00f5, NtSetLdtEntries, 24 ) \
++    SYSCALL_ENTRY( 0x00f6, NtSetSecurityObject, 12 ) \
++    SYSCALL_ENTRY( 0x00f7, NtSetSystemInformation, 12 ) \
++    SYSCALL_ENTRY( 0x00f8, NtSetSystemTime, 8 ) \
++    SYSCALL_ENTRY( 0x00f9, NtSetThreadExecutionState, 8 ) \
++    SYSCALL_ENTRY( 0x00fa, NtSetTimerResolution, 12 ) \
++    SYSCALL_ENTRY( 0x00fb, NtSetVolumeInformationFile, 20 ) \
++    SYSCALL_ENTRY( 0x00fc, NtShutdownSystem, 4 ) \
++    SYSCALL_ENTRY( 0x00fd, NtSignalAndWaitForSingleObject, 16 ) \
++    SYSCALL_ENTRY( 0x00fe, NtSuspendProcess, 4 ) \
++    SYSCALL_ENTRY( 0x00ff, NtSuspendThread, 8 ) \
++    SYSCALL_ENTRY( 0x0100, NtSystemDebugControl, 24 ) \
++    SYSCALL_ENTRY( 0x0101, NtTerminateJobObject, 8 ) \
++    SYSCALL_ENTRY( 0x0102, NtTestAlert, 0 ) \
++    SYSCALL_ENTRY( 0x0103, NtTraceControl, 24 ) \
++    SYSCALL_ENTRY( 0x0104, NtUnloadDriver, 4 ) \
++    SYSCALL_ENTRY( 0x0105, NtUnloadKey, 4 ) \
++    SYSCALL_ENTRY( 0x0106, NtUnlockFile, 20 ) \
++    SYSCALL_ENTRY( 0x0107, NtUnlockVirtualMemory, 16 ) \
++    SYSCALL_ENTRY( 0x0108, NtUnmapViewOfSectionEx, 12 ) \
++    SYSCALL_ENTRY( 0x0109, NtWaitForAlertByThreadId, 8 ) \
++    SYSCALL_ENTRY( 0x010a, NtWaitForDebugEvent, 16 ) \
++    SYSCALL_ENTRY( 0x010b, NtWaitForKeyedEvent, 16 ) \
++    SYSCALL_ENTRY( 0x010c, NtWow64AllocateVirtualMemory64, 28 ) \
++    SYSCALL_ENTRY( 0x010d, NtWow64GetNativeSystemInformation, 16 ) \
++    SYSCALL_ENTRY( 0x010e, NtWow64IsProcessorFeaturePresent, 4 ) \
++    SYSCALL_ENTRY( 0x010f, NtWow64QueryInformationProcess64, 20 ) \
++    SYSCALL_ENTRY( 0x0110, NtWow64ReadVirtualMemory64, 28 ) \
++    SYSCALL_ENTRY( 0x0111, NtWow64WriteVirtualMemory64, 28 )
+ #ifdef _WIN64
+ #define ALL_SYSCALLS \
+     SYSCALL_ENTRY( 0x0000, NtAccessCheck, 64 ) \
+@@ -456,93 +457,94 @@
+     SYSCALL_ENTRY( 0x00b1, NtMakeTemporaryObject, 8 ) \
+     SYSCALL_ENTRY( 0x00b2, NtMapViewOfSectionEx, 72 ) \
+     SYSCALL_ENTRY( 0x00b3, NtNotifyChangeDirectoryFile, 72 ) \
+-    SYSCALL_ENTRY( 0x00b4, NtNotifyChangeKey, 80 ) \
+-    SYSCALL_ENTRY( 0x00b5, NtNotifyChangeMultipleKeys, 96 ) \
+-    SYSCALL_ENTRY( 0x00b6, NtOpenIoCompletion, 24 ) \
+-    SYSCALL_ENTRY( 0x00b7, NtOpenJobObject, 24 ) \
+-    SYSCALL_ENTRY( 0x00b8, NtOpenKeyEx, 32 ) \
+-    SYSCALL_ENTRY( 0x00b9, NtOpenKeyTransacted, 32 ) \
+-    SYSCALL_ENTRY( 0x00ba, NtOpenKeyTransactedEx, 40 ) \
+-    SYSCALL_ENTRY( 0x00bb, NtOpenKeyedEvent, 24 ) \
+-    SYSCALL_ENTRY( 0x00bc, NtOpenMutant, 24 ) \
+-    SYSCALL_ENTRY( 0x00bd, NtOpenPrivateNamespace, 32 ) \
+-    SYSCALL_ENTRY( 0x00be, NtOpenProcessToken, 24 ) \
+-    SYSCALL_ENTRY( 0x00bf, NtOpenSemaphore, 24 ) \
+-    SYSCALL_ENTRY( 0x00c0, NtOpenSymbolicLinkObject, 24 ) \
+-    SYSCALL_ENTRY( 0x00c1, NtOpenThread, 32 ) \
+-    SYSCALL_ENTRY( 0x00c2, NtOpenTimer, 24 ) \
+-    SYSCALL_ENTRY( 0x00c3, NtPrivilegeCheck, 24 ) \
+-    SYSCALL_ENTRY( 0x00c4, NtPulseEvent, 16 ) \
+-    SYSCALL_ENTRY( 0x00c5, NtQueryDirectoryObject, 56 ) \
+-    SYSCALL_ENTRY( 0x00c6, NtQueryEaFile, 72 ) \
+-    SYSCALL_ENTRY( 0x00c7, NtQueryFullAttributesFile, 16 ) \
+-    SYSCALL_ENTRY( 0x00c8, NtQueryInformationAtom, 40 ) \
+-    SYSCALL_ENTRY( 0x00c9, NtQueryInformationJobObject, 40 ) \
+-    SYSCALL_ENTRY( 0x00ca, NtQueryInstallUILanguage, 8 ) \
+-    SYSCALL_ENTRY( 0x00cb, NtQueryIoCompletion, 40 ) \
+-    SYSCALL_ENTRY( 0x00cc, NtQueryLicenseValue, 40 ) \
+-    SYSCALL_ENTRY( 0x00cd, NtQueryMultipleValueKey, 48 ) \
+-    SYSCALL_ENTRY( 0x00ce, NtQueryMutant, 40 ) \
+-    SYSCALL_ENTRY( 0x00cf, NtQuerySecurityObject, 40 ) \
+-    SYSCALL_ENTRY( 0x00d0, NtQuerySemaphore, 40 ) \
+-    SYSCALL_ENTRY( 0x00d1, NtQuerySymbolicLinkObject, 24 ) \
+-    SYSCALL_ENTRY( 0x00d2, NtQuerySystemEnvironmentValue, 32 ) \
+-    SYSCALL_ENTRY( 0x00d3, NtQuerySystemEnvironmentValueEx, 40 ) \
+-    SYSCALL_ENTRY( 0x00d4, NtQuerySystemInformationEx, 48 ) \
+-    SYSCALL_ENTRY( 0x00d5, NtQueryTimerResolution, 24 ) \
+-    SYSCALL_ENTRY( 0x00d6, NtQueueApcThreadEx, 48 ) \
+-    SYSCALL_ENTRY( 0x00d7, NtQueueApcThreadEx2, 56 ) \
+-    SYSCALL_ENTRY( 0x00d8, NtRaiseException, 24 ) \
+-    SYSCALL_ENTRY( 0x00d9, NtRaiseHardError, 48 ) \
+-    SYSCALL_ENTRY( 0x00da, NtRegisterThreadTerminatePort, 8 ) \
+-    SYSCALL_ENTRY( 0x00db, NtReleaseKeyedEvent, 32 ) \
+-    SYSCALL_ENTRY( 0x00dc, NtRemoveIoCompletionEx, 48 ) \
+-    SYSCALL_ENTRY( 0x00dd, NtRemoveProcessDebug, 16 ) \
+-    SYSCALL_ENTRY( 0x00de, NtRenameKey, 16 ) \
+-    SYSCALL_ENTRY( 0x00df, NtReplaceKey, 24 ) \
+-    SYSCALL_ENTRY( 0x00e0, NtResetEvent, 16 ) \
+-    SYSCALL_ENTRY( 0x00e1, NtResetWriteWatch, 24 ) \
+-    SYSCALL_ENTRY( 0x00e2, NtRestoreKey, 24 ) \
+-    SYSCALL_ENTRY( 0x00e3, NtResumeProcess, 8 ) \
+-    SYSCALL_ENTRY( 0x00e4, NtRollbackTransaction, 16 ) \
+-    SYSCALL_ENTRY( 0x00e5, NtSaveKey, 16 ) \
+-    SYSCALL_ENTRY( 0x00e6, NtSecureConnectPort, 72 ) \
+-    SYSCALL_ENTRY( 0x00e7, NtSetContextThread, 16 ) \
+-    SYSCALL_ENTRY( 0x00e8, NtSetDebugFilterState, 24 ) \
+-    SYSCALL_ENTRY( 0x00e9, NtSetDefaultLocale, 16 ) \
+-    SYSCALL_ENTRY( 0x00ea, NtSetDefaultUILanguage, 8 ) \
+-    SYSCALL_ENTRY( 0x00eb, NtSetEaFile, 32 ) \
+-    SYSCALL_ENTRY( 0x00ec, NtSetInformationDebugObject, 40 ) \
+-    SYSCALL_ENTRY( 0x00ed, NtSetInformationJobObject, 32 ) \
+-    SYSCALL_ENTRY( 0x00ee, NtSetInformationKey, 32 ) \
+-    SYSCALL_ENTRY( 0x00ef, NtSetInformationToken, 32 ) \
+-    SYSCALL_ENTRY( 0x00f0, NtSetInformationVirtualMemory, 48 ) \
+-    SYSCALL_ENTRY( 0x00f1, NtSetIntervalProfile, 16 ) \
+-    SYSCALL_ENTRY( 0x00f2, NtSetIoCompletion, 40 ) \
+-    SYSCALL_ENTRY( 0x00f3, NtSetIoCompletionEx, 48 ) \
+-    SYSCALL_ENTRY( 0x00f4, NtSetLdtEntries, 48 ) \
+-    SYSCALL_ENTRY( 0x00f5, NtSetSecurityObject, 24 ) \
+-    SYSCALL_ENTRY( 0x00f6, NtSetSystemInformation, 24 ) \
+-    SYSCALL_ENTRY( 0x00f7, NtSetSystemTime, 16 ) \
+-    SYSCALL_ENTRY( 0x00f8, NtSetThreadExecutionState, 16 ) \
+-    SYSCALL_ENTRY( 0x00f9, NtSetTimerResolution, 24 ) \
+-    SYSCALL_ENTRY( 0x00fa, NtSetVolumeInformationFile, 40 ) \
+-    SYSCALL_ENTRY( 0x00fb, NtShutdownSystem, 8 ) \
+-    SYSCALL_ENTRY( 0x00fc, NtSignalAndWaitForSingleObject, 32 ) \
+-    SYSCALL_ENTRY( 0x00fd, NtSuspendProcess, 8 ) \
+-    SYSCALL_ENTRY( 0x00fe, NtSuspendThread, 16 ) \
+-    SYSCALL_ENTRY( 0x00ff, NtSystemDebugControl, 48 ) \
+-    SYSCALL_ENTRY( 0x0100, NtTerminateJobObject, 16 ) \
+-    SYSCALL_ENTRY( 0x0101, NtTestAlert, 0 ) \
+-    SYSCALL_ENTRY( 0x0102, NtTraceControl, 48 ) \
+-    SYSCALL_ENTRY( 0x0103, NtUnloadDriver, 8 ) \
+-    SYSCALL_ENTRY( 0x0104, NtUnloadKey, 8 ) \
+-    SYSCALL_ENTRY( 0x0105, NtUnlockFile, 40 ) \
+-    SYSCALL_ENTRY( 0x0106, NtUnlockVirtualMemory, 32 ) \
+-    SYSCALL_ENTRY( 0x0107, NtUnmapViewOfSectionEx, 24 ) \
+-    SYSCALL_ENTRY( 0x0108, NtWaitForAlertByThreadId, 16 ) \
+-    SYSCALL_ENTRY( 0x0109, NtWaitForDebugEvent, 32 ) \
+-    SYSCALL_ENTRY( 0x010a, NtWaitForKeyedEvent, 32 )
++    SYSCALL_ENTRY( 0x00b4, NtNotifyChangeDirectoryFileEx, 80 ) \
++    SYSCALL_ENTRY( 0x00b5, NtNotifyChangeKey, 80 ) \
++    SYSCALL_ENTRY( 0x00b6, NtNotifyChangeMultipleKeys, 96 ) \
++    SYSCALL_ENTRY( 0x00b7, NtOpenIoCompletion, 24 ) \
++    SYSCALL_ENTRY( 0x00b8, NtOpenJobObject, 24 ) \
++    SYSCALL_ENTRY( 0x00b9, NtOpenKeyEx, 32 ) \
++    SYSCALL_ENTRY( 0x00ba, NtOpenKeyTransacted, 32 ) \
++    SYSCALL_ENTRY( 0x00bb, NtOpenKeyTransactedEx, 40 ) \
++    SYSCALL_ENTRY( 0x00bc, NtOpenKeyedEvent, 24 ) \
++    SYSCALL_ENTRY( 0x00bd, NtOpenMutant, 24 ) \
++    SYSCALL_ENTRY( 0x00be, NtOpenPrivateNamespace, 32 ) \
++    SYSCALL_ENTRY( 0x00bf, NtOpenProcessToken, 24 ) \
++    SYSCALL_ENTRY( 0x00c0, NtOpenSemaphore, 24 ) \
++    SYSCALL_ENTRY( 0x00c1, NtOpenSymbolicLinkObject, 24 ) \
++    SYSCALL_ENTRY( 0x00c2, NtOpenThread, 32 ) \
++    SYSCALL_ENTRY( 0x00c3, NtOpenTimer, 24 ) \
++    SYSCALL_ENTRY( 0x00c4, NtPrivilegeCheck, 24 ) \
++    SYSCALL_ENTRY( 0x00c5, NtPulseEvent, 16 ) \
++    SYSCALL_ENTRY( 0x00c6, NtQueryDirectoryObject, 56 ) \
++    SYSCALL_ENTRY( 0x00c7, NtQueryEaFile, 72 ) \
++    SYSCALL_ENTRY( 0x00c8, NtQueryFullAttributesFile, 16 ) \
++    SYSCALL_ENTRY( 0x00c9, NtQueryInformationAtom, 40 ) \
++    SYSCALL_ENTRY( 0x00ca, NtQueryInformationJobObject, 40 ) \
++    SYSCALL_ENTRY( 0x00cb, NtQueryInstallUILanguage, 8 ) \
++    SYSCALL_ENTRY( 0x00cc, NtQueryIoCompletion, 40 ) \
++    SYSCALL_ENTRY( 0x00cd, NtQueryLicenseValue, 40 ) \
++    SYSCALL_ENTRY( 0x00ce, NtQueryMultipleValueKey, 48 ) \
++    SYSCALL_ENTRY( 0x00cf, NtQueryMutant, 40 ) \
++    SYSCALL_ENTRY( 0x00d0, NtQuerySecurityObject, 40 ) \
++    SYSCALL_ENTRY( 0x00d1, NtQuerySemaphore, 40 ) \
++    SYSCALL_ENTRY( 0x00d2, NtQuerySymbolicLinkObject, 24 ) \
++    SYSCALL_ENTRY( 0x00d3, NtQuerySystemEnvironmentValue, 32 ) \
++    SYSCALL_ENTRY( 0x00d4, NtQuerySystemEnvironmentValueEx, 40 ) \
++    SYSCALL_ENTRY( 0x00d5, NtQuerySystemInformationEx, 48 ) \
++    SYSCALL_ENTRY( 0x00d6, NtQueryTimerResolution, 24 ) \
++    SYSCALL_ENTRY( 0x00d7, NtQueueApcThreadEx, 48 ) \
++    SYSCALL_ENTRY( 0x00d8, NtQueueApcThreadEx2, 56 ) \
++    SYSCALL_ENTRY( 0x00d9, NtRaiseException, 24 ) \
++    SYSCALL_ENTRY( 0x00da, NtRaiseHardError, 48 ) \
++    SYSCALL_ENTRY( 0x00db, NtRegisterThreadTerminatePort, 8 ) \
++    SYSCALL_ENTRY( 0x00dc, NtReleaseKeyedEvent, 32 ) \
++    SYSCALL_ENTRY( 0x00dd, NtRemoveIoCompletionEx, 48 ) \
++    SYSCALL_ENTRY( 0x00de, NtRemoveProcessDebug, 16 ) \
++    SYSCALL_ENTRY( 0x00df, NtRenameKey, 16 ) \
++    SYSCALL_ENTRY( 0x00e0, NtReplaceKey, 24 ) \
++    SYSCALL_ENTRY( 0x00e1, NtResetEvent, 16 ) \
++    SYSCALL_ENTRY( 0x00e2, NtResetWriteWatch, 24 ) \
++    SYSCALL_ENTRY( 0x00e3, NtRestoreKey, 24 ) \
++    SYSCALL_ENTRY( 0x00e4, NtResumeProcess, 8 ) \
++    SYSCALL_ENTRY( 0x00e5, NtRollbackTransaction, 16 ) \
++    SYSCALL_ENTRY( 0x00e6, NtSaveKey, 16 ) \
++    SYSCALL_ENTRY( 0x00e7, NtSecureConnectPort, 72 ) \
++    SYSCALL_ENTRY( 0x00e8, NtSetContextThread, 16 ) \
++    SYSCALL_ENTRY( 0x00e9, NtSetDebugFilterState, 24 ) \
++    SYSCALL_ENTRY( 0x00ea, NtSetDefaultLocale, 16 ) \
++    SYSCALL_ENTRY( 0x00eb, NtSetDefaultUILanguage, 8 ) \
++    SYSCALL_ENTRY( 0x00ec, NtSetEaFile, 32 ) \
++    SYSCALL_ENTRY( 0x00ed, NtSetInformationDebugObject, 40 ) \
++    SYSCALL_ENTRY( 0x00ee, NtSetInformationJobObject, 32 ) \
++    SYSCALL_ENTRY( 0x00ef, NtSetInformationKey, 32 ) \
++    SYSCALL_ENTRY( 0x00f0, NtSetInformationToken, 32 ) \
++    SYSCALL_ENTRY( 0x00f1, NtSetInformationVirtualMemory, 48 ) \
++    SYSCALL_ENTRY( 0x00f2, NtSetIntervalProfile, 16 ) \
++    SYSCALL_ENTRY( 0x00f3, NtSetIoCompletion, 40 ) \
++    SYSCALL_ENTRY( 0x00f4, NtSetIoCompletionEx, 48 ) \
++    SYSCALL_ENTRY( 0x00f5, NtSetLdtEntries, 48 ) \
++    SYSCALL_ENTRY( 0x00f6, NtSetSecurityObject, 24 ) \
++    SYSCALL_ENTRY( 0x00f7, NtSetSystemInformation, 24 ) \
++    SYSCALL_ENTRY( 0x00f8, NtSetSystemTime, 16 ) \
++    SYSCALL_ENTRY( 0x00f9, NtSetThreadExecutionState, 16 ) \
++    SYSCALL_ENTRY( 0x00fa, NtSetTimerResolution, 24 ) \
++    SYSCALL_ENTRY( 0x00fb, NtSetVolumeInformationFile, 40 ) \
++    SYSCALL_ENTRY( 0x00fc, NtShutdownSystem, 8 ) \
++    SYSCALL_ENTRY( 0x00fd, NtSignalAndWaitForSingleObject, 32 ) \
++    SYSCALL_ENTRY( 0x00fe, NtSuspendProcess, 8 ) \
++    SYSCALL_ENTRY( 0x00ff, NtSuspendThread, 16 ) \
++    SYSCALL_ENTRY( 0x0100, NtSystemDebugControl, 48 ) \
++    SYSCALL_ENTRY( 0x0101, NtTerminateJobObject, 16 ) \
++    SYSCALL_ENTRY( 0x0102, NtTestAlert, 0 ) \
++    SYSCALL_ENTRY( 0x0103, NtTraceControl, 48 ) \
++    SYSCALL_ENTRY( 0x0104, NtUnloadDriver, 8 ) \
++    SYSCALL_ENTRY( 0x0105, NtUnloadKey, 8 ) \
++    SYSCALL_ENTRY( 0x0106, NtUnlockFile, 40 ) \
++    SYSCALL_ENTRY( 0x0107, NtUnlockVirtualMemory, 32 ) \
++    SYSCALL_ENTRY( 0x0108, NtUnmapViewOfSectionEx, 24 ) \
++    SYSCALL_ENTRY( 0x0109, NtWaitForAlertByThreadId, 16 ) \
++    SYSCALL_ENTRY( 0x010a, NtWaitForDebugEvent, 32 ) \
++    SYSCALL_ENTRY( 0x010b, NtWaitForKeyedEvent, 32 )
+ #else
+ #define ALL_SYSCALLS ALL_SYSCALLS32
+ #endif
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 432b738207c1bdba6f24f78a2f8e2c10fb2779ef..179fe057f95e76dbb443a1c5b9ff2ef11c2a3c50 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5227,6 +5227,7 @@ struct async_fileio_read_changes
+     void               *buffer;
+     ULONG               buffer_size;
+     ULONG               data_size;
++    BOOL                extended;
+     char                data[1];
+ };
+ 
+@@ -6976,6 +6977,45 @@ NTSTATUS WINAPI NtUnlockFile( HANDLE handle, IO_STATUS_BLOCK *io_status, LARGE_I
+ }
+ 
+ 
++/* what the extended kind of notification says about the file, zero if it is gone */
++static void fill_notify_info( HANDLE dir, const struct filesystem_event *event, FILE_NOTIFY_EXTENDED_INFORMATION *info )
++{
++    int fd, needs_close;
++    struct stat st, parent;
++    ULONG attr, tag = 0;
++    char *path, *slash;
++
++    if (server_get_unix_fd( dir, 0, &fd, &needs_close, NULL, NULL )) return;
++    if ((path = malloc( event->len + 32 )))
++    {
++        int prefix = snprintf( path, 32, "/proc/self/fd/%d/", fd );
++
++        memcpy( path + prefix, event->name, event->len );
++        path[prefix + event->len] = 0;
++        if (!get_file_info( path, &st, &attr, &tag ))
++        {
++            get_file_times( &st, &info->LastModificationTime, &info->LastChangeTime,
++                            &info->LastAccessTime, &info->CreationTime );
++            if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
++            {
++                info->AllocatedLength.QuadPart = (ULONGLONG)st.st_blocks * 512;
++                info->FileSize.QuadPart = st.st_size;
++            }
++            info->FileAttributes = attr;
++            info->ReparsePointTag = tag;
++            info->FileId.QuadPart = st.st_ino;
++        }
++        if ((slash = strrchr( path, '/' )))
++        {
++            slash[1] = 0;
++            if (!stat( path, &parent )) info->ParentFileId.QuadPart = parent.st_ino;
++        }
++        free( path );
++    }
++    if (needs_close) close( fd );
++}
++
++
+ static BOOL read_changes_apc( void *user, ULONG_PTR *info, unsigned int *status )
+ {
+     struct async_fileio_read_changes *fileio = user;
+@@ -6994,29 +7034,44 @@ static BOOL read_changes_apc( void *user, ULONG_PTR *info, unsigned int *status
+ 
+         if (*status == STATUS_SUCCESS && fileio->buffer)
+         {
+-            FILE_NOTIFY_INFORMATION *pfni = fileio->buffer;
++            const ULONG header = fileio->extended ? offsetof( FILE_NOTIFY_EXTENDED_INFORMATION, FileName )
++                                                  : offsetof( FILE_NOTIFY_INFORMATION, FileName );
++            const ULONG align = fileio->extended ? sizeof(LARGE_INTEGER) : sizeof(DWORD);
++            char *entry = fileio->buffer;
+             int i, left = fileio->buffer_size;
+             DWORD *last_entry_offset = NULL;
+             struct filesystem_event *event = (struct filesystem_event*)fileio->data;
+ 
+-            while (size && left >= sizeof(*pfni))
++            while (size && left >= (int)(header + sizeof(WCHAR)))
+             {
+-                DWORD len = (left - offsetof(FILE_NOTIFY_INFORMATION, FileName)) / sizeof(WCHAR);
++                FILE_NOTIFY_INFORMATION *info = (FILE_NOTIFY_INFORMATION *)entry;
++                FILE_NOTIFY_EXTENDED_INFORMATION *ext = (FILE_NOTIFY_EXTENDED_INFORMATION *)entry;
++                WCHAR *name = fileio->extended ? ext->FileName : info->FileName;
++                DWORD name_len, len = (left - header) / sizeof(WCHAR);
++
++                if (fileio->extended)
++                {
++                    memset( ext, 0, header );
++                    fill_notify_info( fileio->handle, event, ext );
++                }
+ 
+                 /* convert to an NT style path */
+                 for (i = 0; i < event->len; i++)
+                     if (event->name[i] == '/') event->name[i] = '\\';
+ 
+-                pfni->Action = event->action;
+-                pfni->FileNameLength = ntdll_umbstowcs( event->name, event->len, pfni->FileName, len );
+-                last_entry_offset = &pfni->NextEntryOffset;
++                info->Action = event->action;  /* the first two fields are the same */
++                name_len = ntdll_umbstowcs( event->name, event->len, name, len );
++                last_entry_offset = &info->NextEntryOffset;
+ 
+-                if (pfni->FileNameLength == len) break;
++                if (name_len == len) break;
+ 
+-                i = offsetof(FILE_NOTIFY_INFORMATION, FileName[pfni->FileNameLength]);
+-                pfni->FileNameLength *= sizeof(WCHAR);
+-                pfni->NextEntryOffset = i;
+-                pfni = (FILE_NOTIFY_INFORMATION*)((char*)pfni + i);
++                if (fileio->extended) ext->FileNameLength = name_len * sizeof(WCHAR);
++                else info->FileNameLength = name_len * sizeof(WCHAR);
++
++                i = (header + name_len * sizeof(WCHAR) + align - 1) & ~(align - 1);
++                if (i > left) i = left;
++                info->NextEntryOffset = i;
++                entry += i;
+                 left -= i;
+ 
+                 i = (offsetof(struct filesystem_event, name[event->len])
+@@ -7059,11 +7114,12 @@ static BOOL read_changes_apc( void *user, ULONG_PTR *info, unsigned int *status
+  FILE_NOTIFY_CHANGE_SECURITY   )
+ 
+ /******************************************************************************
+- *              NtNotifyChangeDirectoryFile   (NTDLL.@)
++ *              NtNotifyChangeDirectoryFileEx   (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
+-                                             void *apc_context, IO_STATUS_BLOCK *iosb, void *buffer,
+-                                             ULONG buffer_size, ULONG filter, BOOLEAN subtree )
++NTSTATUS WINAPI NtNotifyChangeDirectoryFileEx( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
++                                               void *apc_context, IO_STATUS_BLOCK *iosb, void *buffer,
++                                               ULONG buffer_size, ULONG filter, BOOLEAN subtree,
++                                               DIRECTORY_NOTIFY_INFORMATION_CLASS class )
+ {
+     struct async_fileio_read_changes *fileio;
+     unsigned int status;
+@@ -7074,6 +7130,7 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
+ 
+     if (!iosb) return STATUS_ACCESS_VIOLATION;
+     if (filter == 0 || (filter & ~FILE_NOTIFY_ALL)) return STATUS_INVALID_PARAMETER;
++    if (class != DirectoryNotifyInformation && class != DirectoryNotifyExtendedInformation) return STATUS_INVALID_PARAMETER;
+ 
+     fileio = (struct async_fileio_read_changes *)alloc_fileio(
+         offsetof(struct async_fileio_read_changes, data[size]), read_changes_apc );
+@@ -7083,6 +7140,7 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
+     fileio->buffer      = buffer;
+     fileio->buffer_size = buffer_size;
+     fileio->data_size   = size;
++    fileio->extended    = class == DirectoryNotifyExtendedInformation;
+ 
+     SERVER_START_REQ( read_directory_changes )
+     {
+@@ -7099,6 +7157,18 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
+ }
+ 
+ 
++/******************************************************************************
++ *              NtNotifyChangeDirectoryFile   (NTDLL.@)
++ */
++NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
++                                             void *apc_context, IO_STATUS_BLOCK *iosb, void *buffer,
++                                             ULONG buffer_size, ULONG filter, BOOLEAN subtree )
++{
++    return NtNotifyChangeDirectoryFileEx( handle, event, apc, apc_context, iosb, buffer, buffer_size,
++                                          filter, subtree, DirectoryNotifyInformation );
++}
++
++
+ #if defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
+ /* helper for FILE_GetDeviceInfo to hide some platform differences in fstatfs */
+ static inline void get_device_info_fstatfs( FILE_FS_DEVICE_INFORMATION *info, const char *fstypename,
+diff --git a/dlls/ntdll/unix/syscall.c b/dlls/ntdll/unix/syscall.c
+index dea2cbb37277d921f313e72562b2008f138ae25f..b4038b1f3a112d93e23fed1342f416b584e1c065 100644
+--- a/dlls/ntdll/unix/syscall.c
++++ b/dlls/ntdll/unix/syscall.c
+@@ -61,6 +61,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(syscall);
+ WRAP_FUNC( NtAccessCheckByTypeAndAuditAlarm, ARGn(13) )
+ WRAP_FUNC( NtLockFile, ARGn(9) ARGn(10) )
+ WRAP_FUNC( NtNotifyChangeDirectoryFile, ARGn(9) )
++WRAP_FUNC( NtNotifyChangeDirectoryFileEx, ARGn(9) )
+ WRAP_FUNC( NtNotifyChangeKey, ARG7 ARGn(10) )
+ WRAP_FUNC( NtNotifyChangeMultipleKeys, ARGn(9) ARGn(12) )
+ WRAP_FUNC( NtQueryDirectoryFile, ARGn(9) ARGn(11) )
+@@ -69,6 +70,7 @@ WRAP_FUNC( NtQueryEaFile, ARG5 ARGn(9) )
+ #define NtAccessCheckByTypeAndAuditAlarm wrap_NtAccessCheckByTypeAndAuditAlarm
+ #define NtLockFile wrap_NtLockFile
+ #define NtNotifyChangeDirectoryFile wrap_NtNotifyChangeDirectoryFile
++#define NtNotifyChangeDirectoryFileEx wrap_NtNotifyChangeDirectoryFileEx
+ #define NtNotifyChangeKey wrap_NtNotifyChangeKey
+ #define NtNotifyChangeMultipleKeys wrap_NtNotifyChangeMultipleKeys
+ #define NtQueryDirectoryFile wrap_NtQueryDirectoryFile
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+index 68cb706ac9ba132de655936002892ab853bf28a3..76ccfb243ecd95a7803d7b20a0d5d3000dfd42c8 100644
+--- a/dlls/wow64/file.c
++++ b/dlls/wow64/file.c
+@@ -511,6 +511,33 @@ NTSTATUS WINAPI wow64_NtNotifyChangeDirectoryFile( UINT *args )
+ }
+ 
+ 
++/**********************************************************************
++ *           wow64_NtNotifyChangeDirectoryFileEx
++ */
++NTSTATUS WINAPI wow64_NtNotifyChangeDirectoryFileEx( UINT *args )
++{
++    HANDLE handle = get_handle( &args );
++    HANDLE event = get_handle( &args );
++    ULONG apc = get_ulong( &args );
++    ULONG apc_param = get_ulong( &args );
++    IO_STATUS_BLOCK32 *io32 = get_ptr( &args );
++    void *buffer = get_ptr( &args );
++    ULONG len = get_ulong( &args );
++    ULONG filter = get_ulong( &args );
++    BOOLEAN subtree = get_ulong( &args );
++    DIRECTORY_NOTIFY_INFORMATION_CLASS class = get_ulong( &args );
++
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++
++    status = NtNotifyChangeDirectoryFileEx( handle, event, apc_32to64( apc ),
++                                          apc_param_32to64( apc, apc_param ), iosb_32to64( &io, io32 ),
++                                          buffer, len, filter, subtree, class );
++    put_iosb( io32, &io );
++    return status;
++}
++
++
+ /**********************************************************************
+  *           wow64_NtOpenFile
+  */
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index bce13425a23ae823f2602ee14ecf41b0ed6891b8..3757cf2d6c06e0eebcec1c5262dbe9cdfa017e6c 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1743,10 +1743,13 @@ typedef struct _OB_CALLBACK_REGISTRATION {
+ #define OB_FLT_REGISTRATION_VERSION_0100  0x0100
+ #define OB_FLT_REGISTRATION_VERSION OB_FLT_REGISTRATION_VERSION_0100
+ 
++#ifndef _DIRECTORY_NOTIFY_INFORMATION_CLASS_DEFINED
++#define _DIRECTORY_NOTIFY_INFORMATION_CLASS_DEFINED
+ typedef enum _DIRECTORY_NOTIFY_INFORMATION_CLASS {
+     DirectoryNotifyInformation = 1,
+     DirectoryNotifyExtendedInformation
+ } DIRECTORY_NOTIFY_INFORMATION_CLASS, *PDIRECTORY_NOTIFY_INFORMATION_CLASS;
++#endif
+ 
+ typedef struct _TARGET_DEVICE_CUSTOM_NOTIFICATION
+ {
+diff --git a/include/winbase.h b/include/winbase.h
+index 749e5aab98fa93c9d0c16f416e868866ef3ef193..640e7edb4cc363c1840d0f56ec7aa8093fcd6e60 100644
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -2364,6 +2364,12 @@ WINBASEAPI HANDLE      WINAPI ReOpenFile(HANDLE,DWORD,DWORD,DWORD);
+ WINADVAPI  BOOL        WINAPI ReadEventLogA(HANDLE,DWORD,DWORD,LPVOID,DWORD,DWORD *,DWORD *);
+ WINADVAPI  BOOL        WINAPI ReadEventLogW(HANDLE,DWORD,DWORD,LPVOID,DWORD,DWORD *,DWORD *);
+ #define                       ReadEventLog WINELIB_NAME_AW(ReadEventLog)
++typedef enum _READ_DIRECTORY_NOTIFY_INFORMATION_CLASS {
++    ReadDirectoryNotifyInformation = 1,
++    ReadDirectoryNotifyExtendedInformation,
++} READ_DIRECTORY_NOTIFY_INFORMATION_CLASS, *PREAD_DIRECTORY_NOTIFY_INFORMATION_CLASS;
++
++WINBASEAPI BOOL        WINAPI ReadDirectoryChangesExW(HANDLE,LPVOID,DWORD,BOOL,DWORD,LPDWORD,LPOVERLAPPED,LPOVERLAPPED_COMPLETION_ROUTINE,READ_DIRECTORY_NOTIFY_INFORMATION_CLASS);
+ WINBASEAPI BOOL        WINAPI ReadDirectoryChangesW(HANDLE,LPVOID,DWORD,BOOL,DWORD,LPDWORD,LPOVERLAPPED,LPOVERLAPPED_COMPLETION_ROUTINE);
+ WINADVAPI  DWORD       WINAPI ReadEncryptedFileRaw(PFE_EXPORT_FUNC,PVOID,PVOID);
+ WINBASEAPI BOOL        WINAPI ReadFile(HANDLE,LPVOID,DWORD,LPDWORD,LPOVERLAPPED);
+diff --git a/include/winnt.h b/include/winnt.h
+index f12aed2f37d28591b599a8cacfcba00f023297d8..f2448e4719e76bd98d674cb9e44b60594c1c6478 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -6143,6 +6143,26 @@ typedef struct _FILE_NOTIFY_INFORMATION {
+ 	WCHAR FileName[1];
+ } FILE_NOTIFY_INFORMATION, *PFILE_NOTIFY_INFORMATION;
+ 
++typedef struct _FILE_NOTIFY_EXTENDED_INFORMATION {
++	DWORD NextEntryOffset;
++	DWORD Action;
++	LARGE_INTEGER CreationTime;
++	LARGE_INTEGER LastModificationTime;
++	LARGE_INTEGER LastChangeTime;
++	LARGE_INTEGER LastAccessTime;
++	LARGE_INTEGER AllocatedLength;
++	LARGE_INTEGER FileSize;
++	DWORD FileAttributes;
++	__C89_NAMELESS union {
++		DWORD ReparsePointTag;
++		DWORD EaSize;
++	} __C89_NAMELESSUNIONNAME;
++	LARGE_INTEGER FileId;
++	LARGE_INTEGER ParentFileId;
++	DWORD FileNameLength;
++	WCHAR FileName[1];
++} FILE_NOTIFY_EXTENDED_INFORMATION, *PFILE_NOTIFY_EXTENDED_INFORMATION;
++
+ /* ----------------------------- begin tape storage --------------------- */
+ 
+ #define TAPE_FIXED_PARTITIONS     0
+diff --git a/include/winternl.h b/include/winternl.h
+index 8def45f42d5e48ea40880eb758702cbcdf8f8e1e..83f365f9790774772a5cc1bd256993708ec06535 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -1327,6 +1327,14 @@ C_ASSERT( sizeof(TEB) == sizeof(TEB32) );
+  * Enums
+  */
+ 
++#ifndef _DIRECTORY_NOTIFY_INFORMATION_CLASS_DEFINED
++#define _DIRECTORY_NOTIFY_INFORMATION_CLASS_DEFINED
++typedef enum _DIRECTORY_NOTIFY_INFORMATION_CLASS {
++    DirectoryNotifyInformation = 1,
++    DirectoryNotifyExtendedInformation,
++} DIRECTORY_NOTIFY_INFORMATION_CLASS, *PDIRECTORY_NOTIFY_INFORMATION_CLASS;
++#endif
++
+ typedef enum _FILE_INFORMATION_CLASS {
+     FileDirectoryInformation = 1,
+     FileFullDirectoryInformation = 2,
+@@ -4907,6 +4915,7 @@ NTSYSAPI NTSTATUS  WINAPI NtMakeTemporaryObject(HANDLE);
+ NTSYSAPI NTSTATUS  WINAPI NtMapViewOfSection(HANDLE,HANDLE,PVOID*,ULONG_PTR,SIZE_T,const LARGE_INTEGER*,SIZE_T*,SECTION_INHERIT,ULONG,ULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtMapViewOfSectionEx(HANDLE,HANDLE,PVOID*,const LARGE_INTEGER*,SIZE_T*,ULONG,ULONG,MEM_EXTENDED_PARAMETER*,ULONG);
+ NTSYSAPI NTSTATUS  WINAPI NtNotifyChangeDirectoryFile(HANDLE,HANDLE,PIO_APC_ROUTINE,PVOID,PIO_STATUS_BLOCK,PVOID,ULONG,ULONG,BOOLEAN);
++NTSYSAPI NTSTATUS  WINAPI NtNotifyChangeDirectoryFileEx(HANDLE,HANDLE,PIO_APC_ROUTINE,PVOID,PIO_STATUS_BLOCK,PVOID,ULONG,ULONG,BOOLEAN,DIRECTORY_NOTIFY_INFORMATION_CLASS);
+ NTSYSAPI NTSTATUS  WINAPI NtNotifyChangeKey(HANDLE,HANDLE,PIO_APC_ROUTINE,PVOID,PIO_STATUS_BLOCK,ULONG,BOOLEAN,PVOID,ULONG,BOOLEAN);
+ NTSYSAPI NTSTATUS  WINAPI NtNotifyChangeMultipleKeys(HANDLE,ULONG,OBJECT_ATTRIBUTES*,HANDLE,PIO_APC_ROUTINE,PVOID,PIO_STATUS_BLOCK,ULONG,BOOLEAN,PVOID,ULONG,BOOLEAN);
+ NTSYSAPI NTSTATUS  WINAPI NtOpenDirectoryObject(PHANDLE,ACCESS_MASK,const OBJECT_ATTRIBUTES*);

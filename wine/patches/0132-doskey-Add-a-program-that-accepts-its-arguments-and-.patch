@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] doskey: Add a program that accepts its arguments and does
+ nothing.
+
+
+diff --git a/configure.ac b/configure.ac
+index 21fb5af8efc73c0bbb6c12aaac1dec463bcd0aa8..31bac7fa28f2e4a4aee1f78cda4b1ee08e445f6e 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3562,6 +3562,7 @@ WINE_CONFIG_MAKEFILE(programs/control)
+ WINE_CONFIG_MAKEFILE(programs/cscript)
+ WINE_CONFIG_MAKEFILE(programs/dism)
+ WINE_CONFIG_MAKEFILE(programs/dllhost)
++WINE_CONFIG_MAKEFILE(programs/doskey)
+ WINE_CONFIG_MAKEFILE(programs/dplaysvr)
+ WINE_CONFIG_MAKEFILE(programs/dpnsvr)
+ WINE_CONFIG_MAKEFILE(programs/dpvsetup)
+diff --git a/programs/doskey/Makefile.in b/programs/doskey/Makefile.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..f204a00091dfe9f287b3603b391e5c3525061b66
+--- /dev/null
++++ b/programs/doskey/Makefile.in
+@@ -0,0 +1,6 @@
++MODULE    = doskey.exe
++
++EXTRADLLFLAGS = -mconsole -municode
++
++SOURCES = \
++	main.c
+diff --git a/programs/doskey/main.c b/programs/doskey/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fd761ee14e234343d803b068a9397d9b0429f5e
+--- /dev/null
++++ b/programs/doskey/main.c
+@@ -0,0 +1,31 @@
++/*
++ * doskey: accepted, without effect
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <windows.h>
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(doskey);
++
++/* Scripts define shortcuts with it at their start ("Git CMD" does). cmd has no such shortcuts here. */
++int __cdecl wmain( int argc, WCHAR *argv[] )
++{
++    int i;
++
++    for (i = 1; i < argc; i++) WARN( "ignoring %s\n", debugstr_w( argv[i] ));
++    return 0;
++}

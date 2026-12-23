@@ -59,6 +59,7 @@ ETC_HIDE = ('ssh', 'NetworkManager', 'wireguard', 'openvpn', 'ssl/private', 'sud
 # WinUI only draws emoji made of coloured outlines, as Windows has them; Mozilla's font is of that kind, Noto's is not.
 FONTS = {'Arial': ('Liberation Sans', 'Arimo'), 'Times New Roman': ('Liberation Serif', 'Tinos'),
          'Courier New': ('Liberation Mono', 'Cousine'), 'Consolas': ('DejaVu Sans Mono', 'Noto Sans Mono'),
+         'Lucida Console': ('DejaVu Sans Mono', 'Noto Sans Mono'),
          'Segoe UI': ('Noto Sans', 'Open Sans'), 'Segoe UI Emoji': ('/usr/lib/firefox/fonts/TwemojiMozilla.ttf',
                                                               '/usr/lib/thunderbird/fonts/TwemojiMozilla.ttf', 'Noto Color Emoji'),
          'Segoe UI Symbol': ('Noto Sans Symbols2', 'DejaVu Sans'), 'Verdana': ('DejaVu Sans',),
@@ -70,7 +71,8 @@ FONT_FILES = {f'{b}{e}.ttf': f'{f} {s}.ttf' for f, b, ends in (
     ('Courier New', 'cour', ('', 'bd', 'i', 'bi')), *((f, b, ('', 'b', 'i', 'z')) for f, b in (
         ('Consolas', 'consola'), ('Segoe UI', 'segoeui'), ('Verdana', 'verdana'), ('Calibri', 'calibri'), ('Cambria', 'cambria'),
         ('Georgia', 'georgia')))) for e, s in zip(ends, ('Regular', 'Bold', 'Italic', 'Bold Italic'))}
-FONT_FILES.update({'seguiemj.ttf': 'Segoe UI Emoji Regular.ttf', 'seguisym.ttf': 'Segoe UI Symbol Regular.ttf'})
+FONT_FILES.update({'seguiemj.ttf': 'Segoe UI Emoji Regular.ttf', 'seguisym.ttf': 'Segoe UI Symbol Regular.ttf',
+                   'lucon.ttf': 'Lucida Console Regular.ttf'})
 
 # What a new prefix needs beyond Wine's own defaults.
 REG = r'''REGEDIT4

@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] ntdll: Keep the current directory in a FAST_CWD structure
+ that Cygwin can find.
+
+Cygwin and MSYS2 look for the pointer in the code of RtlGetCurrentDirectory_U.
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index b9fec8b11cb7cf8e868254848b86c4cb60682afb..50d4ddbe58588c581da8474f6a5474e3e1c028c8 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -175,14 +175,14 @@ static CRITICAL_SECTION_DEBUG dlldir_critsect_debug =
+ };
+ static CRITICAL_SECTION dlldir_section = { &dlldir_critsect_debug, -1, 0, 0, 0, 0 };
+ 
+-static RTL_CRITICAL_SECTION peb_lock;
++RTL_CRITICAL_SECTION peb_lock;
+ static RTL_CRITICAL_SECTION_DEBUG peb_critsect_debug =
+ {
+     0, 0, &peb_lock,
+     { &peb_critsect_debug.ProcessLocksList, &peb_critsect_debug.ProcessLocksList },
+       0, 0, { (DWORD_PTR)(__FILE__ ": peb_lock") }
+ };
+-static RTL_CRITICAL_SECTION peb_lock = { &peb_critsect_debug, -1, 0, 0, 0, 0 };
++RTL_CRITICAL_SECTION peb_lock = { &peb_critsect_debug, -1, 0, 0, 0, 0 };
+ 
+ static PEB_LDR_DATA ldr =
+ {
+diff --git a/dlls/ntdll/path.c b/dlls/ntdll/path.c
+index aaa1585bd138d3fdbdf499b24420c780cc310f7c..c1fe7012a0ae6dfef59972850030a73bf5005071 100644
+--- a/dlls/ntdll/path.c
++++ b/dlls/ntdll/path.c
+@@ -939,19 +939,35 @@ BOOLEAN WINAPI RtlIsNameLegalDOS8Dot3( const UNICODE_STRING *unicode,
+     return TRUE;
+ }
+ 
+-/******************************************************************
+- *		RtlGetCurrentDirectory_U (NTDLL.@)
+- *
+- */
+-ULONG WINAPI RtlGetCurrentDirectory_U(ULONG buflen, LPWSTR buf)
++/* The current directory, as Windows keeps it since version 8. Cygwin and MSYS2 (Git for Windows) look for the
++ * pointer to it in the code of RtlGetCurrentDirectory_U, and put their own structure there. */
++struct fast_cwd
++{
++    LONG           ref;
++    HANDLE         handle;
++    ULONG          dismount_count;
++    UNICODE_STRING path;
++    LONG           characteristics;
++    WCHAR          buffer[1];
++};
++
++struct fast_cwd *fast_cwd = NULL;  /* protected by the PEB lock */
++
++static void release_fast_cwd( struct fast_cwd *cwd )
++{
++    if (!cwd || InterlockedDecrement( &cwd->ref )) return;
++    if (cwd->handle) NtClose( cwd->handle );
++    RtlFreeHeap( GetProcessHeap(), 0, cwd );
++}
++
++/* called with the PEB lock held, releases it */
++ULONG WINAPI get_current_directory( ULONG buflen, WCHAR *buf )
+ {
+     UNICODE_STRING*     us;
+     ULONG               len;
+ 
+     TRACE("(%lu %p)\n", buflen, buf);
+ 
+-    RtlAcquirePebLock();
+-
+     if (NtCurrentTeb()->Tib.SubSystemTib)  /* FIXME: hack */
+         us = &((WIN16_SUBSYSTEM_TIB *)NtCurrentTeb()->Tib.SubSystemTib)->curdir.DosPath;
+     else
+@@ -976,13 +992,62 @@ ULONG WINAPI RtlGetCurrentDirectory_U(ULONG buflen, LPWSTR buf)
+     return len * sizeof(WCHAR);
+ }
+ 
++/******************************************************************
++ *		RtlGetCurrentDirectory_U (NTDLL.@)
++ */
++#if defined(__x86_64__) && !defined(__arm64ec__)
++/* Cygwin follows the first call, and there it wants the lock, the call, the load of the pointer and its test in this order.
++ * Older versions compare the bytes. */
++__ASM_GLOBAL_FUNC( lock_fast_cwd,
++                   "pushq %rbx\n\t"
++                   __ASM_SEH(".seh_pushreg %rbx\n\t")
++                   __ASM_CFI(".cfi_adjust_cfa_offset 8\n\t")
++                   __ASM_CFI(".cfi_rel_offset %rbx,0\n\t")
++                   "subq $0x20,%rsp\n\t"
++                   __ASM_SEH(".seh_stackalloc 0x20\n\t")
++                   __ASM_CFI(".cfi_adjust_cfa_offset 0x20\n\t")
++                   __ASM_SEH(".seh_endprologue\n\t")
++                   "leaq " __ASM_NAME("peb_lock") "(%rip),%rcx\n\t"
++                   "call " __ASM_NAME("RtlEnterCriticalSection") "\n\t"
++                   "movq " __ASM_NAME("fast_cwd") "(%rip),%rbx\n\t"
++                   "testq %rbx,%rbx\n\t"
++                   "movq %rbx,%rax\n\t"
++                   "addq $0x20,%rsp\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset -0x20\n\t")
++                   "popq %rbx\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
++                   "ret" )
++
++__ASM_GLOBAL_FUNC( RtlGetCurrentDirectory_U,
++                   "subq $0x28,%rsp\n\t"
++                   __ASM_SEH(".seh_stackalloc 0x28\n\t")
++                   __ASM_CFI(".cfi_adjust_cfa_offset 0x28\n\t")
++                   __ASM_SEH(".seh_endprologue\n\t")
++                   "movq %rcx,0x30(%rsp)\n\t"
++                   "movq %rdx,0x38(%rsp)\n\t"
++                   "call " __ASM_NAME("lock_fast_cwd") "\n\t"
++                   "movq 0x30(%rsp),%rcx\n\t"
++                   "movq 0x38(%rsp),%rdx\n\t"
++                   "call " __ASM_NAME("get_current_directory") "\n\t"
++                   "addq $0x28,%rsp\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset -0x28\n\t")
++                   "ret" )
++#else
++ULONG WINAPI RtlGetCurrentDirectory_U( ULONG buflen, WCHAR *buf )
++{
++    RtlAcquirePebLock();
++    return get_current_directory( buflen, buf );
++}
++#endif
++
+ /******************************************************************
+  *		RtlSetCurrentDirectory_U (NTDLL.@)
+  *
+  */
+ NTSTATUS WINAPI RtlSetCurrentDirectory_U(const UNICODE_STRING* dir)
+ {
+-    FILE_FS_DEVICE_INFORMATION device_info;
++    FILE_FS_DEVICE_INFORMATION device_info = {0};
++    struct fast_cwd *cwd = NULL, *old_cwd = NULL;
+     HANDLE handle, old_handle;
+     WCHAR cur_path[MAX_PATH];
+     OBJECT_ATTRIBUTES attr;
+@@ -1040,6 +1105,25 @@ NTSTATUS WINAPI RtlSetCurrentDirectory_U(const UNICODE_STRING* dir)
+         *ptr = '\\';
+     }
+ 
++    if (!NtCurrentTeb()->Tib.SubSystemTib)
++    {
++        ULONG len = max( size + 1, MAX_PATH );
++
++        if (!(cwd = RtlAllocateHeap( GetProcessHeap(), 0, offsetof( struct fast_cwd, buffer[len] ))))
++        {
++            RtlFreeUnicodeString( &newdir );
++            if (handle) NtClose( handle );
++            return STATUS_NO_MEMORY;
++        }
++        cwd->ref = 1;
++        cwd->handle = handle;
++        cwd->dismount_count = 0;
++        cwd->characteristics = device_info.Characteristics;
++        cwd->path.Buffer = cwd->buffer;
++        cwd->path.Length = size * sizeof(WCHAR);
++        cwd->path.MaximumLength = len * sizeof(WCHAR);
++    }
++
+     RtlAcquirePebLock();
+     if (NtCurrentTeb()->Tib.SubSystemTib)  /* FIXME: hack */
+         curdir = &((WIN16_SUBSYSTEM_TIB *)NtCurrentTeb()->Tib.SubSystemTib)->curdir;
+@@ -1048,6 +1132,12 @@ NTSTATUS WINAPI RtlSetCurrentDirectory_U(const UNICODE_STRING* dir)
+ 
+     old_handle = curdir->Handle;
+     curdir->Handle = handle;
++    if (cwd)
++    {
++        if ((old_cwd = fast_cwd)) old_handle = 0;  /* closed with the structure */
++        fast_cwd = cwd;
++        curdir->DosPath = cwd->path;
++    }
+ 
+     memcpy( curdir->DosPath.Buffer, ptr, size * sizeof(WCHAR));
+     curdir->DosPath.Buffer[size] = 0;
+@@ -1058,5 +1148,6 @@ NTSTATUS WINAPI RtlSetCurrentDirectory_U(const UNICODE_STRING* dir)
+ 
+     RtlFreeUnicodeString( &newdir );
+     if (old_handle) NtClose( old_handle );
++    release_fast_cwd( old_cwd );
+     return nts;
+ }

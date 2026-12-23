@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] shell32, explorer: Return an empty window list from
+ IShellDispatch::Windows instead of an error.
+
+
+diff --git a/dlls/shell32/shelldispatch.c b/dlls/shell32/shelldispatch.c
+index 06b853ca3dcd4ea0b17a1f0c6dd1415625f81002..b588a685e7ab68578082f8939cebf4fca77df846 100644
+--- a/dlls/shell32/shelldispatch.c
++++ b/dlls/shell32/shelldispatch.c
+@@ -2256,10 +2256,11 @@ static HRESULT WINAPI ShellDispatch_BrowseForFolder(IShellDispatch6 *iface,
+ static HRESULT WINAPI ShellDispatch_Windows(IShellDispatch6 *iface,
+         IDispatch **ppid)
+ {
+-    FIXME("(%p,%p)\n", iface, ppid);
++    TRACE("(%p,%p)\n", iface, ppid);
+ 
++    if (!ppid) return E_POINTER;
+     *ppid = NULL;
+-    return E_NOTIMPL;
++    return CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_LOCAL_SERVER, &IID_IDispatch, (void **)ppid);
+ }
+ 
+ static HRESULT WINAPI ShellDispatch_Open(IShellDispatch6 *iface, VARIANT dir)
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..a0aca7e94ac752297f6cb718818bbcdcce690a74 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -1435,21 +1435,87 @@ static HRESULT WINAPI shellwindows_Invoke(IShellWindows *iface,
+ 
+ static HRESULT WINAPI shellwindows_get_Count(IShellWindows *iface, LONG *count)
+ {
+-    FIXME("%p\n", count);
+-    return E_NOTIMPL;
++    TRACE("%p\n", count);
++
++    if (!count) return E_POINTER;
++    *count = 0;  /* registered windows come without an object that Item() could return */
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI shellwindows_Item(IShellWindows *iface, VARIANT index,
+     IDispatch **folder)
+ {
+-    FIXME("%s %p\n", debugstr_variant(&index), folder);
+-    return E_NOTIMPL;
++    TRACE("%s %p\n", debugstr_variant(&index), folder);
++
++    if (!folder) return E_POINTER;
++    *folder = NULL;
++    return S_FALSE;
++}
++
++/* an enumeration without elements, it has no state */
++static HRESULT WINAPI no_windows_QueryInterface(IEnumVARIANT *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IEnumVARIANT))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI no_windows_AddRef(IEnumVARIANT *iface)
++{
++    return 2;
++}
++
++static ULONG WINAPI no_windows_Release(IEnumVARIANT *iface)
++{
++    return 1;
+ }
+ 
++static HRESULT WINAPI no_windows_Next(IEnumVARIANT *iface, ULONG count, VARIANT *var, ULONG *fetched)
++{
++    if (fetched) *fetched = 0;
++    return count ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI no_windows_Skip(IEnumVARIANT *iface, ULONG count)
++{
++    return count ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI no_windows_Reset(IEnumVARIANT *iface)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI no_windows_Clone(IEnumVARIANT *iface, IEnumVARIANT **out)
++{
++    *out = iface;
++    return S_OK;
++}
++
++static const IEnumVARIANTVtbl no_windows_vtbl =
++{
++    no_windows_QueryInterface,
++    no_windows_AddRef,
++    no_windows_Release,
++    no_windows_Next,
++    no_windows_Skip,
++    no_windows_Reset,
++    no_windows_Clone,
++};
++
+ static HRESULT WINAPI shellwindows__NewEnum(IShellWindows *iface, IUnknown **ppunk)
+ {
+-    FIXME("%p\n", ppunk);
+-    return E_NOTIMPL;
++    static IEnumVARIANT no_windows = { &no_windows_vtbl };
++
++    TRACE("%p\n", ppunk);
++
++    if (!ppunk) return E_POINTER;
++    *ppunk = (IUnknown *)&no_windows;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI shellwindows_Register(IShellWindows *iface,

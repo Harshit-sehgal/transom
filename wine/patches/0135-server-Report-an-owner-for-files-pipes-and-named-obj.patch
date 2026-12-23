@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] server: Report an owner for files, pipes and named objects
+ without a security descriptor.
+
+
+diff --git a/server/handle.c b/server/handle.c
+index 1933b2f6a43f5fc368c8a5b17f810660b1a6f41c..3d55d92ba1cf7446d1046cf6f6e148f09f50727e 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -810,6 +810,27 @@ DECL_HANDLER(get_security_object)
+         else
+             set_error(STATUS_BUFFER_TOO_SMALL);
+     }
++    else if (obj->ops->get_fd || obj->name)
++    {
++        /* files, pipes and objects with a name always have an owner on Windows. Cygwin relies on it. */
++        memset( &req_sd, 0, sizeof(req_sd) );
++        owner = token_get_owner( current->process->token );
++        group = token_get_primary_group( current->process->token );
++        if (req->security_info & OWNER_SECURITY_INFORMATION) req_sd.owner_len = sid_len( owner );
++        if (req->security_info & GROUP_SECURITY_INFORMATION) req_sd.group_len = sid_len( group );
++        reply->sd_len = sizeof(req_sd) + req_sd.owner_len + req_sd.group_len;
++        if (reply->sd_len <= get_reply_max_size())
++        {
++            char *ptr = set_reply_data_size( reply->sd_len );
++            if (ptr)
++            {
++                ptr = mem_append( ptr, &req_sd, sizeof(req_sd) );
++                ptr = mem_append( ptr, owner, req_sd.owner_len );
++                mem_append( ptr, group, req_sd.group_len );
++            }
++        }
++        else set_error( STATUS_BUFFER_TOO_SMALL );
++    }
+ 
+ done:
+     release_object( obj );

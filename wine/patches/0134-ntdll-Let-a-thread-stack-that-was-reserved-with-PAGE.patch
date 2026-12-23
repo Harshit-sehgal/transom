@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:04:16 +0530
+Subject: [PATCH] ntdll: Let a thread stack that was reserved with
+ PAGE_NOACCESS grow.
+
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 06141ebd2ee3e1327cd61e2244d05264d5eada8f..23a5baf151e9a795033c3ca1b737dbb282bc7fdf 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4620,7 +4620,9 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
+     mprotect_range( page, host_page_size, 0, 0 );
+     if (page >= stack_info->start + host_page_size + stack_info->guaranteed)
+     {
+-        set_page_vprot_bits( page - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
++        /* a stack that the application made itself may have been reserved without access (Cygwin does that) */
++        set_page_vprot_bits( page - host_page_size, host_page_size,
++                             VPROT_COMMITTED | VPROT_GUARD | VPROT_READ | VPROT_WRITE, 0 );
+         mprotect_range( page - host_page_size, host_page_size, 0, 0 );
+     }
+     else  /* inside guaranteed space -> overflow exception */
