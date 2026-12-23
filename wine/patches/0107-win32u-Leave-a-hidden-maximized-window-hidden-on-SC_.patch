@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 12:16:48 +0530
+Subject: [PATCH] win32u: Leave a hidden maximized window hidden on
+ SC_MAXIMIZE.
+
+Aside (Chromium) creates its window with WS_MAXIMIZE and sends SC_MAXIMIZE while
+it is still being set up. Showing the window there activates it, and the browser
+crashes in WM_ACTIVATE on every start with a remembered maximized window. It
+calls ShowWindow() later. This is a workaround: Windows may well show the window.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index 22d680f72491b8ee7133383e59a0372d266d67e7..bdb33530f7106d443f93cc3529822acc6ae99563 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -1000,6 +1000,8 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
+         break;
+ 
+     case SC_MAXIMIZE:
++        /* Chromium sends this to a new window that is maximized already, before it is ready to be shown and activated */
++        if ((get_window_long( hwnd, GWL_STYLE ) & (WS_MAXIMIZE | WS_MINIMIZE | WS_VISIBLE)) == WS_MAXIMIZE) break;
+         if (is_iconic(hwnd)) NtUserShowOwnedPopups( hwnd, TRUE );
+         NtUserShowWindow( hwnd, SW_MAXIMIZE );
+         break;

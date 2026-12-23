@@ -2,7 +2,7 @@
 # Transom installer. Per user, no root: nothing outside your home folder is touched.
 #
 #   ./install.sh                     download the latest release from GitHub and install it
-#   ./install.sh --version 0.1.1     install that release
+#   ./install.sh --version 0.1.2     install that release
 #   ./install.sh --local DIR         install from files that scripts/make-release wrote into DIR (no network)
 #   ./install.sh --rollback          go back to the runtime and launcher that the last install replaced
 #   ./install.sh --uninstall         remove runtime, launcher and the command; keeps your apps and their data
