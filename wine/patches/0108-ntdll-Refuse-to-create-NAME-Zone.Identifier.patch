@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 12:32:48 +0530
+Subject: [PATCH] ntdll: Refuse to create NAME:Zone.Identifier.
+
+There are no alternate streams, so a browser's mark on a download became a file of
+its own beside it, with the address of the download in it. Browsers cope with file
+systems such as FAT that refuse it.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 9d81ae07bd4fd3f92ad6394d255a23b40745beab..432b738207c1bdba6f24f78a2f8e2c10fb2779ef 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -4421,8 +4421,18 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ 
+     if (status == STATUS_NO_SUCH_FILE && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
+     {
+-        created = TRUE;
+-        status = STATUS_SUCCESS;
++        /* There are no alternate streams here. Browsers mark a download with this one, which would become a file
++         * beside it; they are used to file systems, such as FAT, that refuse it. */
++        static const char zone[] = ":Zone.Identifier";
++        size_t len = strlen( unix_name );
++
++        if (len > sizeof(zone) - 1 && !strcasecmp( unix_name + len - (sizeof(zone) - 1), zone ))
++            status = STATUS_OBJECT_NAME_INVALID;
++        else
++        {
++            created = TRUE;
++            status = STATUS_SUCCESS;
++        }
+     }
+ 
+     if (status == STATUS_SUCCESS)

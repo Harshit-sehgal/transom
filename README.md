@@ -120,7 +120,7 @@ for important accounts or run a program that you do not trust.
 ## Build it yourself
 
     scripts/build-wine                    # the runtime, in Docker; under half an hour on a fast laptop
-    scripts/make-release 0.1.2            # the release files, in ./dist
+    scripts/make-release 0.1.3            # the release files, in ./dist
     ./install.sh --local dist
 
     python3 -m unittest discover -s tests   # offline tests, about two minutes
