@@ -7,7 +7,7 @@ They use their own X display :96 (Xvfb) and a folder in ~/code/transom-test; the
 ~/.local/share/transom, ~/.wine or the real menu. Tests marked "security" fail when the fix they cover is taken out.
 """
 import configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
-import types, unittest, zipfile
+import random, types, unittest, zipfile, zlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import find_spec, module_from_spec, spec_from_loader
 from pathlib import Path
@@ -19,7 +19,7 @@ TESTROOT.mkdir(parents=True, exist_ok=True)
 for k in ('XAUTHORITY', 'WAYLAND_DISPLAY'):
     os.environ.pop(k, None)
 os.environ.update(TRANSOM_HOME=str(TESTROOT / 'x-home'), TRANSOM_MENU=str(TESTROOT / 'x-menu'), XDG_RUNTIME_DIR=str(TESTROOT / 'x-run'),
-                  DISPLAY=':96')
+                  DISPLAY=':96', TRANSOM_WINGET_URL='http://127.0.0.1:9')     # nobody listens there: these tests are offline
 _loader = SourceFileLoader('transom_launcher', str(ROOT / 'transom'))
 T = module_from_spec(spec_from_loader('transom_launcher', _loader))
 _loader.exec_module(T)
@@ -1291,16 +1291,117 @@ class Install(Base):
         entries = json.loads((self.w.base / 'apps/quiet/app.json').read_text())['entries']
         self.assertEqual([e['exe'] for e in entries.values()], ['C:\\Program Files\\Quiet\\Quiet.exe'])
 
-    def test_window_class_from_the_start_menu_link(self):
+    def link(self, app, name, target):
+        """A Start menu link as Windows writes it: header, a list of ids, where the file is"""
+        path = target.encode() + b'\0'
+        info = struct.pack('<7I', 28 + 16 + len(path) + 1, 28, 1, 28, 44, 0, 44 + len(path)) + bytes(16) + path + b'\0'
+        head = struct.pack('<I', 76) + bytes(16) + struct.pack('<I', 3)
+        T.write_under(app.prefix, app.unix(name), head.ljust(76, b'\0') + b'\x04\0ab\0\0' + info)
+
+    def test_start_menu_links(self):
         app = self.w.app()
-        (app.prefix / 'drive_c/P').mkdir()
-        (app.prefix / 'drive_c/P/VLC media.lnk').write_bytes(b'\0\1C:\\\0C:\\Program Files\\VLC\\VLC.exe\0rest')
-        self.assertEqual(T.lnk_program(app, 'wine "C:\\P\\VLC media.lnk"'), 'vlc.exe')
-        self.assertEqual(T.lnk_program(app, 'wine "C:\\P\\none.lnk"'), '')
+        (app.prefix / 'drive_c/Program Files/VLC').mkdir(parents=True)
+        (app.prefix / 'drive_c/Program Files/VLC/vlc.exe').touch()
+        folder = app.home / '.local/share/applications/wine/Programs'
+        folder.mkdir(parents=True)
+        for name, target in (('VLC', 'C:\\Program Files\\vlc\\VLC.exe'), ('Gone', 'C:\\Program Files\\gone.exe'), ('Start here', 'C:\\Program Files\\VLC\\start.html')):
+            self.link(app, f'C:\\P\\{name}.lnk', target)
+            self.assertEqual(T.lnk_target(app, f'wine "C:\\P\\{name}.lnk"'), target)
+            (folder / f'{name}.desktop').write_text(f'[Desktop Entry]\nName={name}\nExec=env WINEPREFIX="/x" wine C:\\\\\\\\P\\\\\\\\{name}.lnk\n')
+        self.assertEqual([(e['title'], e['window_class']) for e in T.entries_from_menu(app, set()).values()], [('VLC', 'vlc.exe')])
+        self.assertEqual(T.lnk_target(app, 'wine "C:\\P\\none.lnk"'), '')
+        for bad in (b'', b'L' * 30, struct.pack('<I', 76) + bytes(16) + struct.pack('<I', 3) + bytes(60), b'\0' * 20 + b'\3' + b'\xff' * 200):
+            T.write_under(app.prefix, app.unix('C:\\P\\bad.lnk'), bad)
+            self.assertEqual(T.lnk_target(app, 'wine "C:\\P\\bad.lnk"'), '')
+
+    def test_name_and_icon_of_a_program_file(self):
+        import pe
+        f = self.w.root / 'tool_app.exe'
+
+        def program(name, icon):
+            """A PE file with one section that has the version information and one icon"""
+            def folder(i, at):
+                return struct.pack('<12xHHII', 0, 1, i, at)
+            version = b'xx' + 'ProductName\0'.encode('utf-16le') + b'\0\0' + (name + '\0').encode('utf-16le')
+            group = struct.pack('<HHHBBBxHHIH', 0, 1, 1, 0, 0, 0, 1, 32, len(icon), 7)
+            tables, blobs, at = b'', b'', 16 + 3 * 8 + 3 * (24 + 24 + 16)
+            for i, data in ((3, icon), (14, group), (16, version)):
+                here = 16 + 3 * 8 + len(tables)
+                tables += folder(7, here + 24 | 1 << 31) + folder(0, here + 48) + struct.pack('<IIII', 0x1000 + at + len(blobs), len(data), 0, 0)
+                blobs += data
+            root = struct.pack('<12xHH', 0, 3) + b''.join(struct.pack('<II', i, 40 + 64 * n | 1 << 31) for n, i in enumerate((3, 14, 16)))
+            rsrc = root + tables + blobs
+            optional = struct.pack('<H', 0x20b).ljust(112 + 16, b'\0') + struct.pack('<II', 0x1000, len(rsrc))
+            optional = optional.ljust(240, b'\0')
+            head = b'MZ'.ljust(60, b'\0') + struct.pack('<I', 64) + b'PE\0\0' + struct.pack('<HH12xHH', 0x8664, 1, len(optional), 0) + optional
+            head += b'.rsrc'.ljust(8, b'\0') + struct.pack('<4I', len(rsrc), 0x1000, len(rsrc), 512)
+            return head.ljust(512, b'\0') + rsrc
+        png = b'\x89PNG\r\n\x1a\nrest'
+        f.write_bytes(program('The Tool', png))
+        with f.open('rb') as h:
+            self.assertEqual(pe.describe(h, 'tool_app'), ('The Tool', png))
+            self.assertEqual(pe.describe(h, 'other'), (None, png))        # the name is not about this file
+        bitmap = struct.pack('<IiiHHIIiiII', 40, 2, 4, 1, 32, 0, 0, 0, 0, 0, 0) + bytes((1, 2, 3, 255)) * 4 + bytes(8)
+        f.write_bytes(program('Tool', bitmap))
+        with f.open('rb') as h:
+            icon = pe.describe(h, 'tool')[1]
+        self.assertEqual(zlib.decompress(icon[41:-16]), (b'\0' + bytes((3, 2, 1, 255)) * 2) * 2)
+        good = f.read_bytes()
+        rnd = random.Random(1)
+        for _ in range(2000):       # damaged files give no crash
+            bad = bytearray(good[:rnd.randrange(1, len(good))] if rnd.random() < .3 else good)
+            for _ in range(rnd.randrange(1, 9)):
+                bad[rnd.randrange(len(bad))] = rnd.randrange(256)
+            f.write_bytes(bad)
+            with f.open('rb') as h:
+                pe.describe(h, 'tool')
+
+    def test_the_installer_leaves_the_program_open(self):
+        script = ('MZ=1\nd="$WINEPREFIX/drive_c/Program Files/Open"; mkdir -p "$d"\n'
+                  f'python3 -c "import sys;open(sys.argv[1],\'wb\').write(bytes.fromhex(sys.argv[2]))" "$d/Open.exe" {PE_GUI.hex()}\n'
+                  'wine "C:\\\\hold.exe" &\n')
+        setup = self.portable('OpenSetup.exe', script.encode())
+        p = subprocess.Popen([sys.executable, str(LAUNCHER), 'install', str(setup)], env=self.w.env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        app = T.App('open')
+        try:
+            for _ in range(200):
+                if app.conf_file.exists() and 'installing' not in app.conf:
+                    break
+                time.sleep(0.1)
+            self.assertEqual([e['title'] for e in app.conf['entries'].values()], ['Open'])
+            self.assertEqual(len(list(self.w.menu.glob('transom-open.*'))), 1)
+        finally:
+            p.terminate()
+            out, err = p.communicate(timeout=30)
+        self.assertIn('still open', out)
+        self.assertIn('open is installed', err)
+        self.assertTrue(app.conf['entries'])
+
+    def test_security_a_link_in_downloads_opens_nothing_outside(self):
+        app = self.w.app()
+        secret = self.w.root / 'secret.txt'
+        secret.write_text('x')
+        (self.w.home / 'Downloads/report.txt').symlink_to(secret)
+        r = self.w.cli('run', app.name, str(self.w.home / 'Downloads/report.txt'))
+        self.assertIn('is a link to', r.stderr)
+
+    def test_a_very_deep_folder_can_be_removed(self):
+        app = self.w.app()
+        d = os.open(app.prefix, os.O_RDONLY)
+        for _ in range(1500):
+            os.mkdir('dddd', dir_fd=d)
+            new = os.open('dddd', os.O_RDONLY, dir_fd=d)
+            os.close(d)
+            d = new
+        os.close(d)
+        r = self.w.cli('remove', app.name, '--yes')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(app.dir.exists())
 
     def test_unsupported_and_missing(self):
         self.assertIn('not supported', self.w.cli('install', str(self.portable('x.txt'))).stderr)
-        self.assertIn('no recipe called', self.w.cli('install', 'nosuchthing').stderr)
+        self.assertIn('winget catalogue cannot be read', self.w.cli('install', 'nosuchthing').stderr)
         self.assertIn('no such file', self.w.cli('install', './nothing.exe').stderr)
 
     def test_failed_install_leaves_only_the_log(self):
@@ -1543,14 +1644,6 @@ class Updates(Base):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             T.cmd_update(['--all', '--quiet'])
-        self.assertEqual(out.getvalue(), '')
-
-    def test_app_without_recipe_is_skipped(self):
-        app = self.w.app()
-        self.assertEqual(T.update_app(app)[0], 'skipped')
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
-            T.cmd_update(['--all'])
         self.assertEqual(out.getvalue(), '')
 
     def test_security_updates_folder_is_not_the_apps(self):
@@ -1886,7 +1979,7 @@ class Everyday(Base):
         (T.APPS / '.import-x-1').mkdir()
         shutil.copy(T.APPS / 'demo/app.json', T.APPS / '.import-x-1/app.json')
         self.assertEqual([a.name for a in T.all_apps()], ['demo'])
-        self.assertEqual(self.w.cli('update', '--all').returncode, 0)
+        self.assertNotIn('import', self.w.cli('update', '--all').stderr)
 
     def test_two_homes_do_not_share_an_app(self):
         one = T.App('same').inside

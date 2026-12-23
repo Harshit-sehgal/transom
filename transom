@@ -3,7 +3,9 @@
 
   transom install FILE [--name NAME] [--portable] [--with FRAMEWORK.appx]... [-- INSTALLER-ARGS]
                                                          .msix .msixbundle .appx .exe .msi .zip
-  transom install RECIPE [--name NAME]                   a program from recipes/RECIPE.json, for example: transom install aside
+  transom install APP [--name NAME] [--yes]              by name or id, from the recipes (aside) or from the winget catalogue:
+                                                         transom install obsidian, transom install VideoLAN.VLC
+  transom search WORDS...                                look for an app in the winget catalogue
   transom run NAME [ENTRY] [--] [ARGS or FILES or LINKS]...
   transom exec NAME WINDOWS-PROGRAM [ARGS]...            for example: transom exec dia winecfg
   transom update [NAME... | --all] [--quiet]             look for a new version and install it, as Windows does
@@ -17,12 +19,12 @@ your home folder. Settings are in app.json in the app's folder: "share" (more fo
 "args" (extra arguments for every start), "browser" (true: the menu entry offers http and https links),
 "theme" ("dark" or "light"; without it the app follows the desktop, false leaves it alone),
 "camera" and "microphone" (true lets the app use them; they are off unless you say so), "downloads" ("rw", "ro" or false),
-"network" (false: no network at all), "x11" ("isolated": the app gets its own X server, so it cannot watch the
+"network" (false: no network at all), "updates" (false: never update this app), "x11" ("isolated": the app gets its own X server, so it cannot watch the
 other windows or the keyboard), "notifications" (false), "hangwatch" (true writes C:\\hang-DATE.txt in the app's prefix
 when a window stops answering: what each thread was doing, for finding the bug). See docs/SECURITY-notes.md.
 """
 import configparser, contextlib, errno, fcntl, glob, hashlib, json, os, re, select, shlex, shutil, signal, socket, stat, struct
-import subprocess, sys, tempfile, threading, time
+import subprocess, sys, tempfile, threading, time, types
 import urllib.parse, urllib.request, unicodedata, zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -83,6 +85,15 @@ LINKS = '\0'.join(('DejaVuSans.ttf,DejaVu Sans', 'NotoSansCJK-Regular.ttc,Noto S
                    'NotoSansSymbols2-Regular.ttf,Noto Sans Symbols2')) + '\0\0'
 REG += '\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]\n' + ''.join(
     f'"{f}"=hex(7):{LINKS.encode().hex(",")}\n' for f in ('Tahoma', 'Noto Sans', 'Microsoft Sans Serif', 'Arial', 'Verdana'))
+
+
+def get_package(apt, dnf='', pacman='', zypper=''):
+    """How to install a package on this system: the command, or only its name"""
+    for tool, name, command in (('apt', apt, 'sudo apt install'), ('dnf', dnf, 'sudo dnf install'), ('pacman', pacman, 'sudo pacman -S'),
+                                ('zypper', zypper, 'sudo zypper install')):
+        if shutil.which(tool):
+            return f'{command} {name or apt}'
+    return f'the package is called {apt} or similar'
 
 
 def plain(text):
@@ -313,6 +324,7 @@ def make_fonts():
                 break
 
 
+NESTED_X = f'Install it: {get_package("xserver-xephyr", "xorg-x11-server-Xephyr", "xorg-server-xephyr", "xorg-x11-server-extra")}.'
 NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,39}')       # no dot: menu files are called transom-NAME.ENTRY.desktop
 
 
@@ -331,7 +343,10 @@ class App:
 
     @property
     def conf(self):
-        return json.loads(self.conf_file.read_text())
+        try:
+            return json.loads(self.conf_file.read_text())
+        except ValueError as e:
+            die(f'{self.conf_file} is not valid JSON ({e}). Correct it: a comma after the last entry is a usual cause')
 
     def save(self, conf):
         tmp = self.conf_file.with_suffix('.tmp')
@@ -359,6 +374,8 @@ def unsafe_share(p):
                HOME / '.profile', HOME / '.bash_profile', HOME / '.bash_login', HOME / '.zshrc', HOME / '.zshenv', HOME / '.xprofile',
                HOME / '.pam_environment', HOME / '.bash_logout', HOME / '.xinitrc', HOME / '.xsession', HOME / '.xsessionrc',
                HOME / '.gitconfig', HOME / '.vimrc', HOME / '.config', HOME / '.local', Path('/proc'), Path('/sys'), Path('/dev'), Path('/run'), Path('/etc'), Path('/usr'), Path('/boot')]
+    if inside(p, Path('/run/media')) and len(p.parts) > 4:      # USB sticks, on Fedora and Arch: /run/media/USER/NAME
+        guarded.remove(Path('/run'))
     for g in guarded:
         g = Path(os.path.realpath(g))
         if inside(p, g) or g.is_relative_to(p):
@@ -424,7 +441,7 @@ def nested_x(app, conf):
     elif os.environ.get('WAYLAND_DISPLAY') and shutil.which('Xwayland'):
         cmd = ['Xwayland', '-displayfd', str(w), '-nolisten', 'tcp', '-geometry', size]
     else:
-        die('"x11": "isolated" needs Xephyr (on an X desktop) or Xwayland (on a Wayland desktop). Install xserver-xephyr.')
+        die('"x11": "isolated" needs Xephyr (on an X desktop) or Xwayland (on a Wayland desktop). ' + NESTED_X)
     p = subprocess.Popen(cmd, pass_fds=[w], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          preexec_fn=child_dies_with_us)
     os.close(w)
@@ -736,11 +753,11 @@ def display_problem(conf):
     if conf.get('x11') == 'isolated':
         if (display and shutil.which('Xephyr')) or (wayland and shutil.which('Xwayland')):
             return None
-        return '"x11": "isolated" needs Xephyr on an X desktop, or Xwayland on a Wayland desktop. Install xserver-xephyr (or xwayland).'
+        return '"x11": "isolated" needs Xephyr on an X desktop, or Xwayland on a Wayland desktop. ' + NESTED_X
     m = re.match(r':(\d+)', display)
     if not display:
         return ('there is no X display: DISPLAY is not set. This looks like a Wayland session without XWayland: install it '
-                '(for example: sudo apt install xwayland) and log in again.' if wayland else
+                f'({get_package("xwayland", "xorg-x11-server-Xwayland", "xorg-xwayland", "xwayland")}) and log in again.' if wayland else
                 'there is no X display: DISPLAY is not set. Start this from a desktop session.')
     if not m:
         return f'DISPLAY={display} is not a local X display, which the sandbox cannot use'
@@ -750,8 +767,7 @@ def display_problem(conf):
 
 def need_tools(conf, gui=True):
     if not shutil.which('bwrap'):
-        die('bwrap (bubblewrap) is not installed. Install it, for example: sudo apt install bubblewrap  '
-            '(Fedora: sudo dnf install bubblewrap, Arch: sudo pacman -S bubblewrap)')
+        die(f'bwrap (bubblewrap) is not installed. Install it: {get_package("bubblewrap")}')
     if not (RUNTIME / 'bin/wine').exists() or not (RUNTIME / 'bin/wineserver').exists():
         die(f'the Wine runtime is missing: {RUNTIME}/bin/wine. Put the runtime folder there (see the README).')
     if not RUN.is_dir():
@@ -788,7 +804,7 @@ def send_line(app, line):
         os.close(fd)
 
 
-SESSION_FILES = ('fifo', 'open', 'bus', 'pid', 'sound', 'xauth')
+SESSION_FILES = ('work', 'fifo', 'open', 'bus', 'pid', 'sound', 'xauth')
 
 
 def child_dies_with_us():
@@ -796,30 +812,40 @@ def child_dies_with_us():
     ctypes.CDLL(None).prctl(1, signal.SIGKILL)      # PR_SET_PDEATHSIG
 
 
-def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True):
+def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, work=True):
     """Run a shell line in the app's sandbox. Returns the exit status (0 when an open sandbox took the line, then
-    app.joined is True), or None when wait is False and the sandbox is open."""
+    app.joined is True), or None when wait is False and the sandbox is open. work: this is an installation, an update or other
+    work on the prefix, which starts of the app wait for: it may have no network, and it ends by itself."""
     if not app.conf_file.exists():
         die(f'{app.name} was removed')
-    need_tools(app.conf, gui)
+    need_tools(app.conf, gui and not send_line(app, ''))       # an open app has its display already
     app.joined = False
     inside = app.inside
     inside.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     inside.mkdir(exist_ok=True, mode=0o700)
     lock = open(inside / 'lock', 'w')
     fifo = inside / 'fifo'
-    for _ in range(50):
+    tries, told = 0, False
+    while tries < 50:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except BlockingIOError:
             pass
+        if not work and (inside / 'work').exists():
+            if not told:
+                told = True
+                warn(f'{app.name} is being updated. It starts when that is done')
+                notify(f'{app.name} is being updated. It starts when that is done.')
+            time.sleep(0.5)
+            continue
+        tries += 1
         if not wait:
             lock.close()
             return None
         if extra_rw and send_line(app, ''):     # an open sandbox cannot get more files
             text = f'{app.name} is open and cannot see {extra_rw[0].name}. Close it first, or put the file in Downloads.'
-            subprocess.run(['notify-send', 'transom', text], stderr=subprocess.DEVNULL)
+            notify(text)
             die(text)
         if send_line(app, line):
             lock.close()
@@ -834,6 +860,8 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True):
     app.updates.mkdir(exist_ok=True)      # bound read only: it has to exist for a sandbox that stays open to see files put there later
     for f in SESSION_FILES:
         (inside / f).unlink(missing_ok=True)
+    if work:
+        (inside / 'work').touch()
     os.mkfifo(fifo, 0o600)
     os.mkfifo(inside / 'open', 0o600)
     (inside / 'pid').write_text(str(os.getpid()))
@@ -907,11 +935,16 @@ def rm_any(path):
 
 def delete_app(app):
     """Delete an app's folder, also when the app took away the rights on some of its folders"""
-    for d, names, _ in os.walk(app.dir):
-        for n in names:
-            if not os.path.islink(os.path.join(d, n)):
-                os.chmod(os.path.join(d, n), 0o700)
-    shutil.rmtree(app.dir)
+    # not shutil.rmtree: the app may have nested its folders thousands deep. app.json goes last, so that a removal that was cut
+    # off can be started again
+    for d in (app.prefix, app.home, app.data):
+        if d.is_dir() and not d.is_symlink():
+            subprocess.run(['chmod', '-R', 'u+rwX', '--', str(d)], stderr=subprocess.DEVNULL)
+    r = subprocess.run(['rm', '-rf', '--', *(str(f) for f in app.dir.iterdir() if f != app.conf_file)], stderr=subprocess.PIPE, text=True)
+    if r.returncode:
+        die(f'not everything in {app.dir} could be deleted: {r.stderr.strip()[-300:]}')
+    app.conf_file.unlink(missing_ok=True)
+    app.dir.rmdir()
 
 
 def lock_app(app):
@@ -1055,9 +1088,10 @@ def clean_id(text):
     return re.sub(r'[^A-Za-z0-9._-]', '-', text or '')[:60] or 'app'
 
 
-def install_package(app, package, frameworks):
+def install_package(app, package, frameworks, wait=True):
     root = manifest(package)
     have = {add_framework(app, f) for f in frameworks}
+    have |= {n.split('_')[0] for n, _ in list_under(app.data, app.data / 'windows/Program Files/WindowsApps')}
     for dep in find(root, 'PackageDependency'):
         if dep.get('Name') in have:
             continue
@@ -1074,7 +1108,9 @@ def install_package(app, package, frameworks):
     print('Installing...', flush=True)
     q = shlex.quote
     r = sandbox(app, f'wine wineuwp-install {q(str(package))} {q(str(app.data))} --windows {q(str(app.data / "windows"))} '
-                     f'--stage app', extra_ro=[package], net=False)
+                     f'--stage app', extra_ro=[package], net=False, wait=wait)
+    if r is None:
+        return None
     stage = app.data / 'stage/app'
     if not (stage / 'AppxManifest.xml').exists():
         die(f'the package was not installed, see {app.dir}/last-run.log')
@@ -1210,9 +1246,26 @@ def has_window(exe):
         return is_gui(f.read(4096))
 
 
+def exe_entries(app, files, title=None):
+    """Menu entries for program files below C:, with the name and icon that each has in it"""
+    import pe
+    entries = {}
+    for f in files:
+        name = icon = None
+        with contextlib.suppress(OSError, ValueError), os.fdopen(open_under(app.prefix, app.prefix / 'drive_c' / f), 'rb') as h:
+            name, icon = pe.describe(h, f.stem)
+        key = slug(f.stem)
+        path = app.home / f'.local/share/icons/transom/{key}.png'
+        if icon:
+            write_under(app.home, path, icon)
+        name = name if name and name not in (e['title'] for e in entries.values()) else f.stem
+        entries[key] = {'title': title or name, 'exe': 'C:\\' + str(f).replace('/', '\\'), 'icon': str(path) if icon else None, 'schemes': []}
+    return entries
+
+
 def zip_programs(exes, package):
     """The programs to put in the menu: nearest to the top, the one named like the package first, no helpers."""
-    helper = r'unins|crash|update|setup|^(RestartAgent|DeploymentAgent|createdump)\.'
+    helper = r'unins|crash|update|setup|redist|^(RestartAgent|DeploymentAgent|createdump)\.'
     exes = [e for e in exes if not re.search(helper, e.name, re.I)] or exes
     top = min((len(e.parts) for e in exes), default=0)
     return sorted((e for e in exes if len(e.parts) == top),
@@ -1224,9 +1277,8 @@ def install_zip(app, package):
     dest = app.prefix / 'drive_c/app'
     with zipfile.ZipFile(package) as z:
         extract_zip(z, dest)
-    exes = [e.relative_to(dest) for e in walk_files(dest) if e.suffix.lower() == '.exe' and has_window(e)]
-    return main_first(app, {slug(e.stem): {'title': e.stem, 'exe': 'C:\\app\\' + str(e).replace('/', '\\'), 'icon': None, 'schemes': []}
-                            for e in zip_programs(exes, Path(package).stem)})
+    exes = [e.relative_to(app.prefix / 'drive_c') for e in walk_files(dest) if e.suffix.lower() == '.exe' and has_window(e)]
+    return main_first(app, exe_entries(app, zip_programs(exes, Path(package).stem)))
 
 
 def main_first(app, entries):
@@ -1236,13 +1288,37 @@ def main_first(app, entries):
     return dict(sorted(entries.items(), key=lambda e: (word not in re.sub(r'[^a-z0-9]', '', e[1]['title'].lower()), len(e[1]['title']))))
 
 
-def lnk_program(app, line):
-    """The name of the program that a Start menu link starts: its windows have it as their class, by which the desktop
-    finds the icon of a window"""
+def lnk_target(app, line):
+    """The file on C: that a Start menu link opens ('' when it does not say: a folder, or a link of Windows Installer)"""
     m = re.search(r'[A-Za-z]:\\.*\.lnk', line, re.I)
     data = read_under(app.prefix, app.unix(m[0]), 1 << 16) if m else None
+    try:        # [MS-SHLLINK]: a header, perhaps a list of ids, and then where the file is
+        flags, = struct.unpack_from('<I', data or b'', 20)
+        at = 76 + (2 + struct.unpack_from('<H', data, 76)[0] if flags & 1 else 0)
+        kind, _, path = struct.unpack_from('<III', data, at + 8)
+        if flags & 2 and kind & 1:
+            path = data[at + path:data.index(b'\0', at + path)].decode('cp1252', 'replace')
+            if re.match(r'[Cc]:\\', path):
+                return path
+    except (struct.error, ValueError):
+        pass
     m = re.search(rb'[A-Za-z]:\\[ -~]{1,300}?\.exe', data or b'', re.I)
-    return m[0].decode().rsplit('\\', 1)[-1].lower() if m else ''
+    return m[0].decode() if m else ''
+
+
+def starts_nothing(app, target):
+    """A Start menu link to a document or a web page, or to a file that is not there"""
+    ext = target.rsplit('\\', 1)[-1].rpartition('.')[2].lower()
+    if target and '.' in target.rsplit('\\', 1)[-1] and ext in ('txt', 'htm', 'html', 'url', 'pdf', 'chm', 'hlp', 'rtf', 'md', 'doc', 'docx', 'xml', 'ini'):
+        return True
+    if ext != 'exe' or not target.isascii():
+        return False
+    at = app.prefix / 'drive_c'
+    for part in target[3:].split('\\'):        # Windows does not care about upper and lower case
+        at = next((at / n for n, _ in list_under(app.prefix, at) if n.lower() == part.lower()), None)
+        if not at:
+            return True
+    return False
 
 
 def entries_from_menu(app, before_links):
@@ -1256,9 +1332,13 @@ def entries_from_menu(app, before_links):
         # winemenubuilder writes: env WINEPREFIX="..." wine C:\\path\\to.lnk
         m = re.search(r'\bwine(?:64)?\s+(.*)$', d['Exec'])
         # the others open a type of file, most of them Wine's own
-        if m and '.lnk' in m[1].lower() and slug(d['Name']) not in entries and not CONTROL.search(m[1]):
-            entries[slug(d['Name'])] = {'title': d['Name'], 'line': 'wine ' + m[1].replace('\\\\', '\\'), 'icon': find_icon(app, d.get('Icon')),
-                                        'schemes': [], 'window_class': lnk_program(app, m[1].replace('\\\\', '\\'))}
+        target = lnk_target(app, m[1].replace('\\\\', '\\')) if m else ''
+        if m and '.lnk' in m[1].lower() and not starts_nothing(app, target) and d['Name'] not in (e['title'] for e in entries.values()) and not CONTROL.search(m[1]):
+            key = slug(d['Name'])
+            while key in entries:       # names in other scripts have no letters that a slug can keep: app, app-2
+                key = f"{re.sub(r'-[0-9]+$', '', key)[:36]}-{len(entries) + 1}"
+            entries[key] = {'title': d['Name'], 'line': 'wine ' + m[1].replace('\\\\', '\\'), 'icon': find_icon(app, d.get('Icon')),
+                                        'schemes': [], 'window_class': target.rsplit('\\', 1)[-1].lower() if target.lower().endswith('.exe') else ''}
     entries = main_first(app, entries)
     for e in list(entries.values())[:1]:
         e['schemes'] = schemes
@@ -1272,14 +1352,40 @@ def install_program(app, program, portable, options=()):
         dest = app.prefix / 'drive_c/app' / program.name
         with open(program, 'rb') as f:
             write_under(app.prefix, dest, f)
-        return {slug(program.stem): {'title': program.stem, 'exe': f'C:\\app\\{program.name}', 'icon': None, 'schemes': []}}
+        return exe_entries(app, [Path('app', program.name)])
     print('Starting the installer. Finish it in its own window.', flush=True)
     start = f'wine msiexec /i {q(str(program))}' if program.suffix.lower() == '.msi' else f'wine {q(str(program))}'
-    before = installed_programs(app)
-    sandbox(app, ' '.join([start, *map(q, options)]), extra_ro=[program])
-    return entries_from_menu(app, before_links) or main_first(app, {
-        slug(e.stem): {'title': e.stem, 'exe': 'C:\\' + str(e).replace('/', '\\'), 'icon': None, 'schemes': []}
-        for e in zip_programs(sorted(installed_programs(app) - before), program.stem)})
+    before, done, ended = installed_programs(app), app.data / 'installer-done', threading.Event()
+    rm_any(done)
+
+    def found():
+        return entries_from_menu(app, before_links) or main_first(app, exe_entries(
+            app, zip_programs(sorted(installed_programs(app) - before), program.stem)))
+
+    def hint():     # many installers start the app at their end, or leave a helper in the tray
+        while not ended.wait(1):
+            if os.path.lexists(done):
+                if ended.wait(5):
+                    return
+                entries = found()
+                if entries:     # the app can be used, and is kept if this command is ended now. The rest is done when the app closes
+                    conf = {**app.conf, 'entries': entries}
+                    conf.pop('installing', None)
+                    app.save(conf)
+                    write_menu(app, conf)
+                    (app.inside / 'work').unlink(missing_ok=True)
+                print(f'The installer is done, and a program that it started is still open. This command ends when you close it, '
+                      f'or with: transom stop {app.name}', flush=True)
+                if not sys.stdin.isatty() and not ended.wait(60):       # nobody is there to close it
+                    close_app(app)
+                return
+    threading.Thread(target=hint, daemon=True).start()
+    try:
+        sandbox(app, ' '.join([start, *map(q, options)]) + f'; touch {q(str(done))}', extra_ro=[program])
+    finally:
+        ended.set()
+        rm_any(done)
+    return found()
 
 
 def installed_programs(app):
@@ -1425,6 +1531,305 @@ class UpdateFailed(Exception):
     pass
 
 
+def show_progress():
+    """A function that shows how far a download is, or None where nobody is looking"""
+    if not sys.stderr.isatty():
+        return None
+    last = [0.0]
+
+    def show(done, total):
+        if time.monotonic() - last[0] > 0.5 or done == total:
+            last[0] = time.monotonic()
+            of = f' of {total >> 20} MB ({100 * done // total}%)' if total else ' MB'
+            print(f'\r  {done >> 20}{of}   ', end='\n' if done == total else '', file=sys.stderr, flush=True)
+    return show
+
+
+# ---- apps of the winget catalogue (lib/winget.py)
+
+def catalogue(max_age=4 * 3600):
+    import winget
+    return winget.Catalogue(BASE / 'cache', max_age)
+
+
+def reg_text(raw):
+    """A text value of Wine's registry files: "a\\\\b \\x00e9" """
+    return re.sub(r'\\(?:x([0-9a-fA-F]{1,4})|(.))', lambda m: chr(int(m[1], 16)) if m[1] else {'0': '', 'n': '\n', 'r': '\r', 't': '\t'}.get(m[2], m[2]), raw)
+
+
+def uninstall_entries(app):
+    """What the installers in this prefix registered for "Apps & features": {key: (title, version, 'user' or 'machine')}"""
+    found = {}
+    for f, scope in (('system.reg', 'machine'), ('user.reg', 'user')):
+        key = None
+        for line in (read_under(app.prefix, app.prefix / f, 1 << 28) or b'').decode('utf-8', 'replace').splitlines():
+            if line.startswith('['):
+                m = re.match(r'\[Software\\\\(?:Wow6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\(.+?)\]', line, re.I)
+                key = reg_text(m[1]) if m else None
+            elif key and (m := re.match(r'"(DisplayName|DisplayVersion)"=(?:str\(\d\):)?"(.*)"$', line)):
+                title, version, _ = found.get(key, ('', '', ''))
+                found[key] = (reg_text(m[2]), version, scope) if m[1] == 'DisplayName' else (title, reg_text(m[2]), scope)
+    return {k: v for k, v in found.items() if not v[0].startswith(('Wine Mono', 'Wine Gecko'))}
+
+
+def own_entry(before, now, title):
+    """The key under which the app itself is registered, of those that its installer added or changed (it may add libraries too)"""
+    new = [k for k, v in now.items() if before.get(k) != v]
+    word = (re.findall(r'[a-z0-9]+', title.lower()) or ['?'])[0]
+    return next((k for k in new if word in now[k][0].lower()), new[0] if len(new) == 1 else None)
+
+
+def match_catalogue(app, cat):
+    """The app of the catalogue that was installed here from a file, as conf['winget'], or None. The catalogue lists the names
+    under which installers register themselves, and the family names of packages."""
+    data = read_under(app.data, app.data / 'stage/app/AppxManifest.xml', 4 << 20)
+    if data:
+        try:
+            ident = find(ET.fromstring(data), 'Identity')[0]
+        except (ET.ParseError, IndexError):
+            return None
+        row = cat.by_family(f'{ident.get("Name", "")}_{publisher_id(ident.get("Publisher", ""))}')
+        return {'id': row['id'], 'version': ident.get('Version', '0'), 'kind': 'msix'} if row else None
+    found = []
+    for key, (_, version, scope) in uninstall_entries(app).items():
+        row = cat.by_product_code(key) if version else None
+        if row and not re.match(r'Microsoft\.(VCRedist|DotNet|EdgeWebView2|WindowsAppRuntime|DirectX)', row['id']):
+            found.append({'id': row['id'], 'version': version, 'scope': scope, 'key': key, 'shown': version})
+    return found[0] if len({f['id'] for f in found}) == 1 else None
+
+
+def winget_line(path, args, codes=()):
+    """The shell line that runs an installer without questions. Some start the app when they are done, or leave a helper behind:
+    after a while those are ended, or the installation would never be over."""
+    good = {0, 3010 & 255, 1641 & 255, *(int(c) & 255 for c in codes if re.fullmatch(r'-?\d+', str(c)))}
+    line = installer_line(path, types.SimpleNamespace(arguments=args.replace('\\', '\\\\')))
+    return f'({line}; r=$?; timeout 60 wineserver -w || wineserver -k; case $r in {"|".join(map(str, sorted(good)))}) exit 0;; esac; exit $r)'
+
+
+def put_portable(app, x, path, manifest):
+    """A program without an installer: one .exe, or a zip. Returns its menu entries."""
+    base = app.prefix / 'drive_c/app'
+    title = str(manifest.get('PackageName') or app.name)
+    if x['kind'] == 'portable':
+        name = re.sub(r'[^A-Za-z0-9._ -]', '', str((x.get('Commands') or [''])[0] or x['PackageIdentifier'].split('.')[-1])).strip(' .') or app.name
+        name = name if name.lower().endswith('.exe') else name + '.exe'
+        with open(path, 'rb') as f:
+            write_under(app.prefix, base / name, f)
+        files = [Path(name)]
+    else:
+        with zipfile.ZipFile(path) as z:
+            extract_zip(z, base)
+        files = [Path(str(n.get('RelativeFilePath', '')).replace('\\', '/')) for n in x.get('NestedInstallerFiles') or []]
+        files = [f for f in files if '..' not in f.parts and not f.is_absolute()]
+    return exe_entries(app, ['app' / f for f in files if (base / f).is_file() and has_window(base / f)], title if len(files) == 1 else None)
+
+
+def unpack_installer(app, x, path):
+    """The installer in a zip"""
+    inner = Path(str(((x.get('NestedInstallerFiles') or [{}])[0] or {}).get('RelativeFilePath', '')).replace('\\', '/'))
+    box = app.updates / 'unpacked'
+    rm_any(box)
+    with zipfile.ZipFile(path) as z:
+        extract_zip(z, box)
+    if '..' in inner.parts or inner.is_absolute() or not (box / inner).is_file():
+        raise UpdateFailed('the archive does not hold the installer that the catalogue names')
+    return box / inner
+
+
+def winget_step(app, manifest, x, path, update, wait=True):
+    """Install the downloaded file. Returns its menu entries, or None when the app is open (then nothing was done)."""
+    import winget
+    if x['kind'] == 'zip' and x['inner'] != 'portable':
+        path = unpack_installer(app, x, path)
+    if x['inner'] in ('msix', 'appx'):
+        return install_package(app, path, [], wait)
+    if x['inner'] == 'portable':
+        if not wait and send_line(app, ''):
+            return None
+        return put_portable(app, x, path, manifest)
+    args, silent = winget.switches(x, update)
+    links, programs = registered_schemes(app), installed_programs(app)
+    if not silent:
+        print('Starting the installer. Finish it in its own window.', flush=True)
+    rc = sandbox(app, winget_line(path, args, x.get('InstallerSuccessCodes') or ()), wait=wait, gui=not silent)
+    if rc is None:
+        return None
+    if rc:
+        raise UpdateFailed(f'the installer ended with error {rc}, see {app.dir}/last-run.log')
+    return entries_from_menu(app, links) or main_first(app, exe_entries(
+        app, zip_programs(sorted(installed_programs(app) - programs), str(manifest.get('PackageName') or app.name))))
+
+
+def winget_get(app, cat, row, like=None):
+    """(manifest, installer, downloaded file) of the newest version of an app"""
+    import winget
+    manifest = cat.manifest(row)
+    x = winget.choose(manifest, os.environ.get('LANG', 'en'), like)
+    if not x:
+        raise UpdateFailed(f'{row["id"]} has no installer that can be used here (only for ARM computers, or only from the Microsoft Store)')
+    app.updates.mkdir(exist_ok=True)
+    rm_any(app.updates / 'unpacked')
+    return manifest, x, lambda: winget.download(x, app.updates, show_progress())
+
+
+def winget_deps(app, cat, x, seen):
+    """Install what an app needs (the .NET runtime, WebView2) into its own Windows environment"""
+    import winget
+    for ident in winget.dependencies(x):
+        if ident.lower() in seen:
+            continue
+        seen.add(ident.lower())
+        row = cat.get(ident)
+        try:
+            if not row:
+                raise UpdateFailed('it is not in the catalogue')
+            manifest, dep, get_file = winget_get(app, cat, row)
+            winget_deps(app, cat, dep, seen)
+            print(plain(f'Installing {row["name"]} {row["version"]}, which the app needs...'), flush=True)
+            if dep['inner'] in ('msix', 'appx'):
+                add_framework(app, unpack_installer(app, dep, get_file()) if dep['kind'] == 'zip' else get_file())
+            else:
+                winget_step(app, manifest, dep, get_file(), False)
+        except (UpdateFailed, winget.CatalogueError, zipfile.BadZipFile) as e:
+            warn(f'{ident}, which the app asks for, was not installed: {e}. The app may not start.')
+
+
+def install_winget(app, cat, row):
+    """Returns (menu entries, what to remember in app.json)"""
+    import winget
+    try:
+        manifest, x, get_file = winget_get(app, cat, row)
+        winget_deps(app, cat, x, {row['id'].lower()})
+        print(plain(f'Downloading {row["name"]} {row["version"]} from {urllib.parse.urlsplit(x["InstallerUrl"]).hostname}...'), flush=True)
+        path, before = get_file(), uninstall_entries(app)
+        print('Installing...', flush=True)
+        entries = winget_step(app, manifest, x, path, False)
+    except (UpdateFailed, winget.CatalogueError, zipfile.BadZipFile) as e:
+        die(f'cannot install {row["id"]}: {e}')
+    for f in app.updates.iterdir():
+        rm_any(f)
+    now = uninstall_entries(app)
+    key = own_entry(before, now, str(manifest.get('PackageName') or app.name))
+    links = {str(s).lower() for s in x.get('Protocols') or []}
+    for e in entries.values():
+        e['title'] = str(manifest.get('PackageName') or e['title']) if e['title'] == app.name else e['title']
+    for e in list(entries.values())[:1]:        # many apps register their links only when they first run
+        e['schemes'] = sorted(links | set(e['schemes']))
+    return entries, {'browser': {'http', 'https'} <= links, 'winget': {
+        'id': row['id'], 'version': row['version'], 'kind': x['kind'], 'scope': x['scope'], 'arch': str(x['Architecture']).lower(),
+        **({'key': key, 'shown': now[key][1]} if key else {})}}
+
+
+def winget_current(app, src, row):
+    """Is the newest version of the catalogue installed? Many apps also update themselves: then the version that the app
+    registered has changed, and it counts."""
+    from winget import version_key as key
+    if key(src.get('version')) >= key(row['version']):
+        return True
+    shown = uninstall_entries(app).get(src.get('key'), ('', '', ''))[1]
+    if not shown:
+        return False
+    return key(shown) >= key(row['arp_min']) if row['arp_min'] else shown != src.get('shown') and key(shown) >= key(row['version'])
+
+
+def entry_exists(app, e):
+    """Is the program (or Start menu link) of a menu entry still there?"""
+    if 'package_exe' in e:
+        return (app.data / 'stage/app' / e['package_exe']).is_file()
+    m = re.search(r'[A-Za-z]:\\.*\.lnk', e.get('line', ''), re.I)
+    return app.unix(e['exe']).is_file() if 'exe' in e else bool(m) and app.unix(m[0]).is_file()
+
+
+def update_winget(app, state, quiet):
+    import winget
+    cat = catalogue(3600)
+    if cat.stale:
+        raise UpdateFailed(cat.stale)
+    conf = app.conf
+    src = conf.get('winget') or match_catalogue(app, cat)
+    if not src:
+        return 'skipped', 'no update source: it is neither in the winget catalogue nor installed from a recipe'
+    row = cat.get(src['id'])
+    if not row:
+        return 'skipped', f'{src["id"]} is no longer in the winget catalogue'
+    if not conf.get('winget'):
+        conf['winget'] = src
+        app.save(conf)
+    old = src.get('version')
+    if winget_current(app, src, row):
+        state.pop('pending', None)
+        return 'current', f'up to date ({old})'
+    manifest, x, get_file = winget_get(app, cat, row, src)
+    loose = ('msix', 'appx', 'zip', 'portable')
+    if x['kind'] != src['kind'] if src.get('kind') else x['kind'] in loose:
+        return 'skipped', f'{row["version"]} comes as another kind of installer: remove the app and install it again to get it'
+    if quiet and not winget.switches(x, True)[1] and x['inner'] not in loose:
+        state['pending'] = ''
+        return 'waiting', f'{row["version"]} is there, and its installer asks questions. Run: transom update {app.name}'
+    path = get_file()
+    refresh_prefix(app)
+    before = uninstall_entries(app)
+    entries = winget_step(app, manifest, x, path, True, wait=False)
+    if entries is None:
+        state['pending'] = row['version']
+        return 'waiting', f'{old} -> {row["version"]} is downloaded. It is installed when you close the app'
+    for f in app.updates.iterdir():
+        rm_any(f)
+    now = uninstall_entries(app)
+    key = src.get('key') if src.get('key') in now else own_entry(before, now, str(manifest.get('PackageName') or app.name))
+    conf = app.conf
+    conf['winget'] = {**src, 'version': row['version'], 'kind': x['kind'], **({'key': key, 'shown': now[key][1]} if key else {})}
+    main = next(iter(conf['entries'].values()))
+    if entries and (x['kind'] in loose or not entry_exists(app, main)):
+        conf['entries'] = entries       # the program has another name or folder now
+    app.save(conf)
+    write_menu(app, conf)
+    state.pop('pending', None)
+    return 'updated', f'{old} -> {row["version"]}'
+
+
+def confirm_winget(row, asked, yes):
+    """A short name can mean another app than the one you think of: say which one it is"""
+    if yes or row['id'].lower() == asked.lower():
+        return
+    print(plain(f'{asked}: {row["name"]} {row["version"]}, {row["id"]} in the winget catalogue'))
+    if not sys.stdin.isatty():
+        die(f'to install it without being asked, give its id ({row["id"]}) or add --yes')
+    if input('Install it? [Y/n] ').strip().lower() not in ('', 'y', 'yes'):
+        die('nothing was installed')
+
+
+def pick_winget(name):
+    """(catalogue, app) for a name on the command line"""
+    import winget
+    try:
+        cat = catalogue()
+    except winget.CatalogueError as e:
+        die(f'there is no file or recipe called {name}, and the winget catalogue cannot be read: {e}')
+    rows = cat.find(name)
+    if len(rows) == 1:
+        return cat, rows[0]
+    some = rows or cat.search(name.split())[:8]
+    die((f'{name} means more than one app. Give the id of one:' if rows else f'there is no file, recipe or app called {name}.' +
+         (' Did you mean one of these?' if some else ' Try: transom search WORD')) + ''.join(f'\n  {r["id"]:40} {r["name"]}' for r in some[:12]))
+
+
+def cmd_search(args):
+    import winget
+    if not args:
+        die('give a word to look for')
+    try:
+        rows = catalogue().search(args)
+    except winget.CatalogueError as e:
+        die(e)
+    for r in rows[:25]:
+        print(plain(f'{r["id"]:44} {r["version"]:16} {r["name"]}'))
+    if not rows:
+        die('no app of the winget catalogue has these words in its name')
+    if len(rows) > 25:
+        print(f'... and {len(rows) - 25} more: give more words')
+
+
 def fetch_installer(app, recipe, update, progress=None):
     """Download the installer of an update to app.dir/updates (not to the app's own data folder: the app could have put a
     link there, and this process writes the file). It is checked by lib/omaha.py; the sandbox sees the folder read only."""
@@ -1471,9 +1876,9 @@ def update_app(app, progress=None):
     """Look for a new version of an app that was installed from a recipe, and install it. Returns (status, text):
     current, updated, failed or skipped. A failure leaves the old version as it was."""
     conf = app.conf
-    if not conf.get('recipe') or conf.get('installing'):
-        return 'skipped', 'not installed from a recipe: no update source'
-    recipe = load_recipe(conf['recipe'])
+    if conf.get('installing') or conf.get('updates') is False:
+        return 'skipped', 'it is not installed completely' if conf.get('installing') else 'its updates are switched off ("updates": false)'
+    recipe = load_recipe(conf['recipe']) if conf.get('recipe') else None
     lock = open(app.dir / 'update.lock', 'w')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1481,7 +1886,15 @@ def update_app(app, progress=None):
         return 'skipped', 'an update is already running'
     state = update_state(app)
     try:
-        import omaha
+        import omaha, winget
+        if not recipe:
+            try:
+                result = update_winget(app, state, progress is None)
+            except (winget.CatalogueError, OSError, zipfile.BadZipFile) as e:
+                raise UpdateFailed(str(e))
+            if result[0] in ('current', 'updated'):
+                state.update(fails=0, offline=0, checked=int(time.time()), version=app.conf['winget']['version'])
+            return result
         old = installed_version(app, recipe)
         try:
             update = omaha.check(recipe, old or '0.0.0.0', timeout=20)
@@ -1527,19 +1940,25 @@ def cmd_update(args):
         die('give the name of an app, or --all')
     bad = False
     for app in apps:
+        counted = True
         try:
             status, text = update_app(app, None if quiet else lambda done, total: None)
         except SystemExit as e:     # for example: bwrap is missing; the other apps get their turn
-            status, text = 'failed', str(e.code)
+            status, text, counted = 'failed', str(e.code).removeprefix('transom: '), False
         except Exception as e:      # an odd answer of one server must not stop the updates of the others
-            status, text = 'failed', f'{type(e).__name__}: {e}'
+            status, text, counted = 'failed', f'{type(e).__name__}: {e}', False
+        if not counted:
             state = update_state(app)
-            state_file(app).write_text(json.dumps({**state, 'fails': state.get('fails', 0) + 1, 'error': text}))
+            with contextlib.suppress(OSError):
+                state_file(app).write_text(json.dumps({**state, 'fails': state.get('fails', 0) + 1, 'error': text}))
         if status == 'skipped' and '--all' in args:
             continue
         state = update_state(app)
         fails = max(state.get('fails', 0), state.get('offline', 0) if status == 'failed' and 'network error' in text else 0)
         bad = bad or status == 'offline' and not quiet
+        if status == 'waiting' and text != state.get('told'):       # once for each version
+            state_file(app).write_text(json.dumps({**state, 'told': text}))
+            notify(f'{app.name}: {text}.', 'Windows app update')
         if not quiet or status in ('updated', 'failed'):
             print(f'{app.name}: {text}')
         if status == 'updated':
@@ -1572,7 +1991,7 @@ def install_recipe(app, recipe):
         if update is None:
             die(f'the update server has no installer for {recipe["id"]}')
         print(f'Downloading {recipe.get("title", recipe["id"])} {update.version}...', flush=True)
-        path = fetch_installer(app, recipe, update)
+        path = fetch_installer(app, recipe, update, show_progress())
     except (omaha.UpdateError, UpdateFailed, OSError) as e:
         die(f'cannot get {recipe["id"]}: {e}')
     print('Installing...', flush=True)
@@ -1615,7 +2034,7 @@ def check_file(f, kind):
 
 
 def cmd_install(args):
-    name, frameworks, files, portable, options = None, [], [], False, []
+    name, frameworks, files, portable, options, yes = None, [], [], False, [], False
     if '--' in args:
         args, options = args[:args.index('--')], args[args.index('--') + 1:]
     it = iter(args)
@@ -1626,18 +2045,27 @@ def cmd_install(args):
             frameworks.append(Path(next(it, '')).resolve())
         elif a == '--portable':
             portable = True
+        elif a == '--yes':
+            yes = True
         elif a.startswith('--'):
             die(f'unknown option {a}')
         else:
             files.append(a)
     if len(files) != 1:
-        die('give one file, or the name of a recipe, to install')
-    recipe, package, kind = None, False, ''
-    if not os.path.exists(files[0]):
-        if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', files[0]):
+        die('give one file, or the name of an app, to install (a name with spaces needs quotes)')
+    recipe, package, kind, listed = None, False, '', None
+    if not os.path.exists(files[0]) or os.path.isdir(files[0]) and '/' not in files[0]:
+        if '/' in files[0]:
             die(f'no such file: {files[0]}')
-        recipe = load_recipe(files[0])
-        name = name or files[0]
+        if (RECIPES / f'{files[0]}.json').is_file():
+            recipe = load_recipe(files[0])
+            name = name or files[0]
+        else:
+            listed = pick_winget(files[0])
+            row = listed[1]
+            name = name or (row['moniker'] if NAME.fullmatch(row['moniker'] or '') else slug(row['name']))
+            if not App(name).dir.exists():
+                confirm_winget(row, files[0], yes)
     else:
         f = Path(files[0]).resolve()
         if not f.is_file():
@@ -1658,19 +2086,23 @@ def cmd_install(args):
         app.dir.mkdir()     # two installs of one name at once: the second one stops here
     except FileExistsError:
         die(f'{name} is already installed, or is being installed. Use another --name, or "transom remove {name}" first')
-    app.save({'user': 'user', 'entries': {}, 'share': [], 'env': {}, 'block_hosts': [], 'camera': False, 'microphone': False, 'installing': True})
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     try:
+        app.save({'user': 'user', 'entries': {}, 'share': [], 'env': {}, 'block_hosts': [], 'camera': False, 'microphone': False, 'installing': True})
         new_prefix(app)
         if recipe:
             entries = install_recipe(app, recipe)
+        elif listed:
+            entries, more = install_winget(app, *listed)
         else:
             entries = install_package(app, f, frameworks) if package else install_zip(app, f) if kind == '.zip' else install_program(app, f, portable, options)
         if not entries:
             die('no program was found after the installation' + ('. If the file is the program itself, not an installer, use --portable'
                 if kind == '.exe' else ''))
     except KeyboardInterrupt:
+        if app.conf_file.exists() and not app.conf.get('installing'):
+            die(f'interrupted. {name} is installed')
         abandon(app)
         die('interrupted: nothing was kept')
     except BaseException:
@@ -1685,15 +2117,24 @@ def cmd_install(args):
     conf.pop('installing')
     if recipe:
         use_recipe(conf, files[0], recipe)
+    elif listed:
+        conf.update(more)
+    elif not portable and kind != '.zip':
+        import winget
+        with contextlib.suppress(winget.CatalogueError, OSError):      # no network: "transom update" looks again
+            if src := match_catalogue(app, catalogue()):
+                conf['winget'] = src
+                print(plain(f'Updates come from the winget catalogue ({src["id"]}).'))
     # the app or a framework it brings (app.data/windows) has the WinUI compositor
     if wants_d3dcompiler(app.data if package else app.prefix / 'drive_c'):
         conf['d3dcompiler'] = True
-        add_d3dcompiler(app)
     app.save(conf)
     write_menu(app, conf)
+    if conf.get('d3dcompiler'):
+        add_d3dcompiler(app)        # "transom run" tries again when this is cut off
     print(plain(f'Installed {name}: ' + ', '.join(e['title'] for e in entries.values())))
     print(f'Start it from the app menu, or with: transom run {name}')
-    if recipe and shutil.which('systemctl') and 'TRANSOM_HOME' not in os.environ and not timer_file().exists():
+    if (recipe or conf.get('winget')) and shutil.which('systemctl') and 'TRANSOM_HOME' not in os.environ and not timer_file().exists() and not (BASE / 'auto-update-off').exists():
         try:
             cmd_auto_update(['on'])
             print('Transom keeps this app up to date by itself. To switch that off: transom auto-update off')
@@ -1733,10 +2174,18 @@ def cmd_run(args):
         if a.startswith('file://') and not p.is_absolute():
             die(f'{a} is not a file on this computer')
         if a.startswith('file://') or (p.is_absolute() and p.exists()):
-            p = Path(os.path.realpath(p))
+            given, p = Path(os.path.abspath(p)), Path(os.path.realpath(p))
+            shares = {os.path.realpath(Path(d).expanduser()): Path(d).expanduser() for d in conf.get('share', [])}
+            # The app can write in these folders: a link there may be its own work, to get at a file that you never meant to open
+            for d in filter(None, (dl, downloads(conf), *shares, *shares.values())):
+                if given.is_relative_to(d) and not p.is_relative_to(os.path.realpath(d)):
+                    die(f'{given} is a link to {p}, outside the folder that {app.name} may use. Open that file itself if you mean it')
+            shared = next((d for real, d in shares.items() if p.is_relative_to(real)), None)
             if dl and p.is_relative_to(dl):
                 p = app.home / 'Downloads' / p.relative_to(dl)
-            elif not any(p.is_relative_to(os.path.realpath(Path(d).expanduser())) for d in conf.get('share', [])):
+            elif shared:
+                p = shared / p.relative_to(os.path.realpath(shared))
+            else:
                 why = unsafe_share(p)
                 if why:
                     die(f'{app.name} may not write to {p}: {why}')
@@ -1762,17 +2211,20 @@ def cmd_run(args):
         line = f'{theme}; {line}'
     refresh_prefix(app)
     start = time.monotonic()
-    rc = sandbox(app, ' '.join([line, *out]), extra_rw=[f for f in files if f.exists()])
+    rc = sandbox(app, ' '.join([line, *out]), extra_rw=[f for f in files if f.exists()], work=False)
     if rc and time.monotonic() - start < 8:     # from the menu, nothing at all would be seen
         text = f'{app.name} ended right after its start. To see why: transom logs {app.name}'
         warn(text)
         notify(text)
+    if not app.joined and update_state(app).get('pending') and app.conf_file.exists():      # an update that waited for the app to close
+        with contextlib.suppress(SystemExit):
+            cmd_update([app.name, '--quiet'])
     sys.exit(rc)
 
 
 def cmd_exec(args):
     app, rest = get(args)
-    r = sandbox(app, 'wine ' + shlex.join(rest))
+    r = sandbox(app, 'wine ' + shlex.join(rest), work=False)
     if app.joined:      # the app is open: the command runs in it, and what it prints goes to the log of that run
         print(f'{app.name} is open: the command was sent to it. Its output is in the log: transom logs {app.name}')
     else:
@@ -1782,15 +2234,31 @@ def cmd_exec(args):
 
 def cmd_list(_):
     for app in all_apps():
-        conf = app.conf
+        try:
+            conf = app.conf
+        except SystemExit as e:
+            print(f'{app.name:20} {str(e.code).removeprefix("transom: ")}')
+            continue
         titles = ', '.join(e['title'] for e in conf['entries'].values())
         print(f'{app.name:20} ' + (plain(titles) if not conf.get('installing') else '(not installed completely)') +
-              (f'  [recipe {conf["recipe"]}]' if conf.get('recipe') else ''))
+              (f'  [recipe {conf["recipe"]}]' if conf.get('recipe') else
+               plain(f'  [{conf["winget"]["id"]} {conf["winget"]["version"]}]') if conf.get('winget') else ''))
+
+
+def close_app(app):
+    """Close the app as Windows does when it shuts down, so that it can save its settings. False if it is still open after that"""
+    if send_line(app, 'wineboot -e -f; wineserver -k'):
+        for _ in range(60):
+            time.sleep(0.25)
+            if not send_line(app, ''):
+                return True
+    return False
 
 
 def cmd_stop(args):
     app, _ = get(args)
-    lock_app(app).close()
+    close_app(app)
+    lock_app(app).close()       # what does not close is ended
     print(f'{app.name} is closed')
 
 
@@ -1848,6 +2316,7 @@ def cmd_auto_update(args):
     if mode != 'status' and not shutil.which('systemctl'):
         die('auto-update needs systemd (systemctl was not found). Run "transom update --all" from cron instead.')
     if mode == 'on':
+        (BASE / 'auto-update-off').unlink(missing_ok=True)
         unit_dir.mkdir(parents=True, exist_ok=True)
         service.write_text('[Unit]\nDescription=Update the Windows apps of Transom\n\n[Service]\nType=oneshot\nNice=10\nTimeoutStartSec=3h\n'
                            f'ExecStart={systemd_quote(LAUNCHER)} update --all --quiet\n')
@@ -1861,9 +2330,25 @@ def cmd_auto_update(args):
         service.unlink(missing_ok=True)
         timer.unlink(missing_ok=True)
         subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        if BASE.is_dir():
+            (BASE / 'auto-update-off').touch()      # the next installation does not switch them on again
         print('Automatic updates are off.')
     else:
         print('on' if timer.exists() else 'off')
+
+
+# What the runtime loads from the system when it is there, and what an app lacks without it
+LIBRARIES = {'libX11.so.6': 'no window can be shown', 'libXext.so.6': 'no window can be shown', 'libXi.so.6': 'no precise scrolling and pointer input',
+             'libXrandr.so.2': 'no changes of screens and sizes', 'libXcursor.so.1': 'no coloured pointers', 'libXcomposite.so.1': 'no composed windows',
+             'libEGL.so.1': 'no graphics acceleration', 'libGL.so.1': 'no graphics acceleration', 'libvulkan.so.1': 'no Vulkan',
+             'libfreetype.so.6': 'no text', 'libfontconfig.so.1': 'fonts of the system are not found', 'libgnutls.so.30': 'no secure connections (https)',
+             'libpulse.so.0': 'no sound', 'libgstreamer-1.0.so.0': 'no video and audio formats in many apps', 'libdbus-1.so.3': 'no notifications'}
+
+
+def find_library(name):
+    """Is there a 64-bit system library of this name? Loaded in another process: this one stays small"""
+    return subprocess.run([sys.executable, '-I', '-c', 'import ctypes, sys; ctypes.CDLL(sys.argv[1])', name], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
 
 
 def doctor_checks():
@@ -1872,7 +2357,7 @@ def doctor_checks():
     add = lambda level, text: out.append((level, text))
     bw = shutil.which('bwrap')
     if not bw:
-        add('fail', 'bwrap (bubblewrap) is not installed. Install it: sudo apt install bubblewrap (Fedora: dnf install bubblewrap)')
+        add('fail', f'bwrap (bubblewrap) is not installed. Install it: {get_package("bubblewrap")}')
     else:
         r = subprocess.run(['bwrap', '--unshare-user', '--disable-userns', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
                             '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '/usr/bin/true'],
@@ -1905,14 +2390,17 @@ def doctor_checks():
     if shutil.which('Xephyr') or shutil.which('Xwayland'):
         add('ok', 'Xephyr/Xwayland found: "x11": "isolated" can be used')
     else:
-        add('warn', 'no Xephyr or Xwayland: "x11": "isolated" cannot be used (sudo apt install xserver-xephyr)')
+        add('warn', 'no Xephyr or Xwayland: "x11": "isolated" cannot be used ' + NESTED_X)
     add('ok' if RUN.is_dir() else 'fail', f'XDG_RUNTIME_DIR {RUN}' if RUN.is_dir() else f'XDG_RUNTIME_DIR ({RUN}) does not exist')
     add('ok' if shutil.which('xdg-dbus-proxy') else 'warn', 'xdg-dbus-proxy found' if shutil.which('xdg-dbus-proxy') else
-        'xdg-dbus-proxy is missing: apps get no notifications and no media controls (sudo apt install xdg-dbus-proxy)')
+        f'xdg-dbus-proxy is missing: apps get no notifications and no media controls ({get_package("xdg-dbus-proxy")})')
     if os.environ.get('DBUS_SESSION_BUS_ADDRESS', '').startswith('unix:abstract'):
         add('warn', 'the session bus is on an abstract socket: a sandbox with the host network can reach it and skip the filter')
     add('ok' if (RUN / 'pulse/native').exists() else 'warn', 'sound server found' if (RUN / 'pulse/native').exists() else
         f'no sound server socket at {RUN}/pulse/native: apps will be silent')
+    for lib, why in LIBRARIES.items():
+        if not find_library(lib):
+            add('warn', f'{lib} is missing: {why}')
     for tool, why in (('fc-match', 'fonts (fontconfig)'), ('gdbus', 'opening links in your browser'), ('notify-send', 'notices'),
                       ('xdg-user-dir', 'finding the Downloads folder'), ('update-desktop-database', 'the menu')):
         if not shutil.which(tool):
@@ -1993,7 +2481,7 @@ def cmd_import_winapp(args):
 
 
 def main(argv):
-    cmds = {'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
+    cmds = {'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
             'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu}
     if argv[:1] in (['--version'], ['version']):

@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Offline tests of lib/winget.py and of installing and updating apps from the winget catalogue. A small web server on this
+computer stands in for Microsoft's, with a catalogue made here; the installers are shell scripts for the fake Wine."""
+import contextlib, hashlib, http.server, io, json, os, sqlite3, struct, sys, threading, time, unittest, zipfile, zlib
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_transom as base
+from test_transom import PE_GUI, T, needs_bwrap, needs_x
+
+sys.path.insert(0, str(base.ROOT / 'lib'))
+import winget as W
+
+
+def mszip(data, block=32768):
+    out, before = b'', b''
+    for i in range(0, len(data), block):
+        c = zlib.compressobj(9, zlib.DEFLATED, -15, zdict=before) if before else zlib.compressobj(9, zlib.DEFLATED, -15)
+        z = b'CK' + c.compress(data[i:i + block]) + c.flush()
+        out += struct.pack('<I', len(z)) + z
+        before = data[:i + block][-32768:]
+    return b'\x0a\x51\xe5\xc0' + struct.pack('<HBBQQ', 24, 0, 2, len(data), min(len(data), block)) + out
+
+
+def yaml(value, depth=0):
+    """Enough YAML for a manifest, in the style of the real ones"""
+    pad, out = ' ' * depth, ''
+    if isinstance(value, dict):
+        for k, v in value.items():
+            out += f'{pad}{k}:' + (f'\n{yaml(v, depth + (0 if isinstance(v, list) else 2))}' if isinstance(v, (dict, list)) else f' {v}\n')
+        return out
+    return ''.join(f'{pad}- ' + (yaml(v, depth + 2).lstrip() if isinstance(v, dict) else f'{v}\n') for v in value)
+
+
+class Server:
+    """http://127.0.0.1:PORT/ with the files in self.files; publish() makes the catalogue"""
+
+    def __init__(self, test):
+        self.files, self.hits, self.apps = {}, [], {}
+        me = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                me.hits.append(self.path)
+                data = me.files.get(self.path)
+                self.send_response(200 if data is not None else 404)
+                self.send_header('Content-Length', str(len(data or b'')))
+                self.end_headers()
+                self.wfile.write(data or b'')
+
+            def log_message(self, *a):
+                pass
+        s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.url = f'http://127.0.0.1:{s.server_port}'
+        test.addCleanup(lambda: (s.shutdown(), s.server_close()))
+
+    def add(self, ident, version, installer, name=None, moniker=None, code=None, kind='nullsoft', **more):
+        path = f'/dl/{ident}-{version}.bin'
+        self.files[path] = installer
+        manifest = {'InstallerType': kind, 'Installers': [
+            {'Architecture': 'arm64', 'InstallerSha256': '0' * 64, 'InstallerUrl': self.url + '/arm'},
+            {'Architecture': 'x64', 'InstallerSha256': hashlib.sha256(installer).hexdigest().upper(), 'InstallerUrl': self.url + path, **more}],
+            'PackageIdentifier': ident, 'PackageName': name or ident, 'PackageVersion': version}
+        text = yaml(manifest).encode()
+        self.files[f'/manifests/{ident}/{version}'] = text
+        a = self.apps.setdefault(ident, {'versions': [], 'name': name or ident, 'moniker': moniker, 'code': code})
+        a['versions'].insert(0, (version, hashlib.sha256(text).hexdigest()))
+        self.publish()
+
+    def publish(self):
+        p = base.TESTROOT / f'index-{os.getpid()}.db'
+        p.unlink(missing_ok=True)
+        db = sqlite3.connect(p)
+        db.executescript('create table packages(rowid integer primary key, id, name, moniker, latest_version, arp_min_version, arp_max_version, hash blob);'
+                         'create table productcodes2(productcode, package); create table pfns2(pfn, package);')
+        for n, (ident, a) in enumerate(self.apps.items(), 1):
+            data = mszip(('sV: 1.0\nvD:\n' + ''.join(f'- v: {v}\n  rP: manifests/{ident}/{v}\n  s256H: {h}\n' for v, h in a['versions'])).encode())
+            h = hashlib.sha256(data)
+            self.files[f'/packages/{ident}/{h.hexdigest()[:8]}/versionData.mszyml'] = data
+            db.execute('insert into packages values (?,?,?,?,?,null,null,?)', (n, ident, a['name'], a['moniker'], a['versions'][0][0], h.digest()))
+            if a['code']:
+                db.execute('insert into productcodes2 values (?,?)', (a['code'], n))
+        db.commit()
+        db.close()
+        z = io.BytesIO()
+        with zipfile.ZipFile(z, 'w') as f:
+            f.writestr('Public/index.db', p.read_bytes())
+        p.unlink()
+        self.files['/source2.msix'] = z.getvalue()
+
+
+def installer(version, exe='Tool.exe', code='tool_is1', status=0, extra=''):
+    """A fake installer: puts a program into Program Files, registers it, and notes how it was called"""
+    return f'''MZ=1
+echo "{version}: $*" >> "${{WINEPREFIX%/prefix}}/data/installer.log"
+d="$WINEPREFIX/drive_c/Program Files/Tool"; mkdir -p "$d"
+python3 -c "import sys;open(sys.argv[1],'wb').write(bytes.fromhex(sys.argv[2]))" "$d/{exe}" {PE_GUI.hex()}
+printf '[Software\\\\\\\\Microsoft\\\\\\\\Windows\\\\\\\\CurrentVersion\\\\\\\\Uninstall\\\\\\\\{code}] 1\\n"DisplayName"="Tool {version}"\\n"DisplayVersion"="{version}"\\n' > "$WINEPREFIX/system.reg"
+{extra}
+exit {status}
+'''.encode()
+
+
+class Formats(unittest.TestCase):
+    def test_yaml(self):
+        text = r'''# a comment
+Author: A: B
+Empty:
+Quoted: "Copyright \xA9 \"x\" \u4E13 a long
+  text\n\nnew  \
+  \ joined"
+Single: 'it''s # no comment'
+Plain: a text that
+  goes on
+
+  after a break   # comment
+Version: 1.10
+List:
+- one
+- two: 2
+  three:
+    four: 4
+-   - nested
+Installers:
+- Architecture: x64
+  Switches:
+    Silent: /S /D="C:\x y"
+- Architecture: x86
+Block: |-
+  line 1
+    line 2
+Url: https://example.com/a?b=c#d
+None: []
+'''
+        self.assertEqual(W.read_yaml(text), {
+            'Author': 'A: B', 'Empty': None, 'Quoted': 'Copyright © "x" 专 a long text\n\nnew   joined', 'Single': "it's # no comment",
+            'Plain': 'a text that goes on\nafter a break', 'Version': '1.10', 'List': ['one', {'two': '2', 'three': {'four': '4'}}, ['nested']],
+            'Installers': [{'Architecture': 'x64', 'Switches': {'Silent': '/S /D="C:\\x y"'}}, {'Architecture': 'x86'}],
+            'Block': 'line 1\n  line 2', 'Url': 'https://example.com/a?b=c#d', 'None': []})
+
+    def test_damaged_yaml_is_an_error_not_a_crash(self):
+        for bad in ('a: "no end', 'a: b\n   c d\n x: y\n  - z', '- a\n b', 'a:\n' + ''.join(' ' * i + '- \n' for i in range(400)), '\t\tx', '"'):
+            with contextlib.suppress(W.CatalogueError):
+                W.read_yaml(bad)
+
+    def test_mszip(self):
+        data = os.urandom(3000) * 40 + b'end'
+        self.assertEqual(W.unpack_mszip(mszip(data)), data)
+        good = mszip(b'text' * 100)
+        for bad in (b'', good[:20], good[:-9], b'x' + good[1:], good[:8] + b'\xff' * 8 + good[16:]):
+            with self.assertRaises(W.CatalogueError):
+                W.unpack_mszip(bad)
+
+    def test_versions(self):
+        order = ['0.9', '1.0-beta', '1.0', '1.0.1', '1.2', '1.10', '2026.1', '2026.11.3']
+        self.assertEqual(sorted(order[::-1], key=W.version_key), order)
+        self.assertEqual(W.version_key('v1.2.0.0'), W.version_key('1.2'))
+
+    def test_choose(self):
+        def i(**k):
+            return {'InstallerSha256': 'a' * 64, 'InstallerUrl': 'https://x/y', **k}
+        m = {'InstallerType': 'exe', 'InstallerSwitches': {'Silent': '/q', 'Custom': '/all'}, 'Installers': [
+            i(Architecture='arm64'), i(Architecture='x86', InstallerType='nullsoft'), i(Architecture='x64', Scope='machine'),
+            i(Architecture='x64', Scope='user', InstallerSwitches={'Custom': '/me'}), i(Architecture='x64', InstallerType='pwa')]}
+        x = W.choose(m)
+        self.assertEqual((x['Architecture'], x['scope'], W.switches(x)), ('x64', 'user', ('/q /me', True)))
+        self.assertEqual(W.choose(m, like={'scope': 'machine'})['scope'], 'machine')      # an update stays where the app is
+        self.assertEqual(W.choose(m, like={'arch': 'x86', 'kind': 'nullsoft'})['Architecture'], 'x86')
+        self.assertIsNone(W.choose({'InstallerType': 'exe', 'Installers': [i(Architecture='arm64')]}))
+        bad = [i(Architecture='x64', InstallerUrl='file:///etc/passwd'), i(Architecture='x64', InstallerSha256='')]
+        self.assertIsNone(W.choose({'InstallerType': 'exe', 'Installers': bad}))
+
+    def test_dependencies(self):
+        x = {'Dependencies': {'PackageDependencies': [{'PackageIdentifier': p} for p in ('Microsoft.VCRedist.2015+.x64', 'Microsoft.DotNet.DesktopRuntime.8')]}}
+        self.assertEqual(W.dependencies(x), ['Microsoft.DotNet.DesktopRuntime.8'])
+
+
+class Catalogue(base.Base):
+    def setUp(self):
+        super().setUp()
+        self.s = Server(self)
+        p = mock.patch.object(W, 'CDN', self.s.url)
+        p.start()
+        self.addCleanup(p.stop)
+        self.w.env['TRANSOM_WINGET_URL'] = self.s.url
+        self.s.add('Acme.Tool', '1.0', installer('1.0'), name='Tool', moniker='tool', code='tool_is1')
+
+    def install(self, *args):
+        r = self.w.cli('install', *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return T.App('tool')
+
+    def update(self, app):
+        """transom update, some hours later: the local copy of the catalogue is old by then"""
+        os.utime(self.w.base / 'cache/winget.db', (1, 1))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return T.update_app(app)
+
+    def log(self, app):
+        return (app.data / 'installer.log').read_text()
+
+    def test_find_and_search(self):
+        self.s.add('Acme.Tool.de', '1.0', b'x', name='Tool (de)', moniker='tool')
+        self.s.add('Other.Thing', '2', b'x', name='Thing', moniker='same')
+        self.s.add('Another.Thing', '2', b'x', name='Thing 2', moniker='same')
+        c = W.Catalogue(self.w.base / 'cache')
+        self.assertEqual([r['id'] for r in c.find('TOOL')], ['Acme.Tool'])      # not its variant
+        self.assertEqual(len(c.find('same')), 2)
+        self.assertEqual([r['id'] for r in c.search(['tool'])], ['Acme.Tool', 'Acme.Tool.de'])
+        self.assertEqual(c.search(['%']), [])
+        self.assertEqual(c.by_product_code('Tool_is1')['id'], 'Acme.Tool')
+
+    def test_security_a_changed_file_is_refused(self):
+        """Every step names the hash of the next: a manifest or installer that was changed on the way is not used"""
+        c = W.Catalogue(self.w.base / 'cache')
+        row, d = c.get('Acme.Tool'), self.w.root / 'd'
+        d.mkdir()
+        x = W.choose(c.manifest(row))
+        self.assertEqual(W.download(x, d).read_bytes(), installer('1.0'))
+        for f in d.iterdir():
+            f.unlink()
+        self.s.files['/dl/Acme.Tool-1.0.bin'] = b'evil'
+        with self.assertRaisesRegex(W.CatalogueError, 'SHA-256'):
+            W.download(x, d)
+        self.assertEqual(list(d.iterdir()), [])
+        self.s.files['/manifests/Acme.Tool/1.0'] += b'x: y\n'
+        with self.assertRaisesRegex(W.CatalogueError, 'checksum'):
+            c.manifest(row)
+
+    def test_an_unknown_app_is_skipped(self):
+        app = self.w.app()
+        self.assertEqual(T.update_app(app)[0], 'skipped')
+        r = self.w.cli('update', '--all')
+        self.assertEqual((r.returncode, r.stdout), (0, ''), r.stderr)
+
+    def test_no_network_uses_the_old_copy(self):
+        W.Catalogue(self.w.base / 'cache')
+        with mock.patch.object(W, 'CDN', 'http://127.0.0.1:9'):
+            c = W.Catalogue(self.w.base / 'cache', -1)
+            self.assertIn('network error', c.stale)
+            self.assertEqual(len(c.find('tool')), 1)
+            with self.assertRaises(W.CatalogueError):
+                W.Catalogue(self.w.base / 'other')
+
+    @needs_bwrap
+    @needs_x
+    def test_install_and_update(self):
+        r = self.w.cli('install', 'tool', input='')
+        self.assertIn('Acme.Tool', r.stdout)            # a short name is not enough when nobody can confirm it
+        self.assertNotEqual(r.returncode, 0)
+        app = self.install('tool', '--yes')
+        self.assertEqual(app.conf['winget'], {'id': 'Acme.Tool', 'version': '1.0', 'kind': 'nullsoft', 'scope': '', 'arch': 'x64',
+                                              'key': 'tool_is1', 'shown': '1.0'})
+        self.assertEqual([e['exe'] for e in app.conf['entries'].values()], ['C:\\Program Files\\Tool\\Tool.exe'])
+        self.assertEqual(self.log(app), '1.0: /S\n')
+        self.assertEqual(self.update(app)[0], 'current')
+        self.s.add('Acme.Tool', '1.1', installer('1.1'))
+        self.assertEqual(self.update(app), ('updated', '1.0 -> 1.1'))
+        self.assertEqual(self.log(app), '1.0: /S\n1.1: /S\n')
+        self.assertEqual(list(app.updates.iterdir()), [])
+        self.assertEqual(self.update(app)[0], 'current')
+
+    @needs_bwrap
+    @needs_x
+    def test_a_failed_update_keeps_the_old_version(self):
+        app = self.install('Acme.Tool')
+        self.s.add('Acme.Tool', '1.1', installer('1.0', status=5))
+        status, text = self.update(app)
+        self.assertEqual(status, 'failed')
+        self.assertIn('error 5', text)
+        self.assertEqual(app.conf['winget']['version'], '1.0')
+        self.assertEqual(T.update_state(app)['fails'], 1)
+
+    @needs_bwrap
+    @needs_x
+    def test_an_app_that_updated_itself(self):
+        app = self.install('Acme.Tool')
+        self.s.add('Acme.Tool', '1.1', installer('1.1'))
+        reg = app.prefix / 'system.reg'
+        reg.write_text(reg.read_text().replace('1.0', '1.2'))
+        self.assertEqual(self.update(app)[0], 'current')
+        self.assertEqual(self.log(app), '1.0: /S\n')
+
+    @needs_bwrap
+    @needs_x
+    def test_an_open_app_is_updated_when_it_closes(self):
+        app = self.install('Acme.Tool')
+        (app.prefix / 'drive_c/hold.exe').write_text('x')
+        app.save({**app.conf, 'entries': {'tool': {'title': 'Tool', 'exe': 'C:\\hold.exe', 'icon': None, 'schemes': []}}})
+        self.s.add('Acme.Tool', '1.1', installer('1.1'))
+        os.utime(self.w.base / 'cache/winget.db', (1, 1))
+        run = threading.Thread(target=self.w.cli, args=('run', 'tool'))
+        run.start()
+        for _ in range(100):
+            if (app.data / 'running').exists():
+                break
+            time.sleep(0.1)
+        r = self.w.cli('update', 'tool')
+        self.assertIn('installed when you close', r.stdout)
+        self.assertEqual(app.conf['winget']['version'], '1.0')
+        (app.data / 'quit').touch()
+        run.join(60)
+        self.assertEqual(app.conf['winget']['version'], '1.1')
+        self.assertNotIn('pending', T.update_state(app))
+
+    @needs_bwrap
+    @needs_x
+    def test_an_app_installed_from_a_file_gets_updates(self):
+        f = self.w.root / 'ToolSetup.exe'
+        f.write_bytes(installer('1.0'))
+        r = self.w.cli('install', str(f), '--name', 'tool')
+        self.assertIn('Acme.Tool', r.stdout, r.stderr)
+        app = T.App('tool')
+        self.s.add('Acme.Tool', '1.1', installer('1.1'))
+        self.assertEqual(self.update(app)[0], 'updated')
+        app.save({**app.conf, 'updates': False})
+        self.s.add('Acme.Tool', '1.2', installer('1.2'))
+        self.assertEqual(self.update(app)[0], 'skipped')
+
+    @needs_bwrap
+    @needs_x
+    def test_zip_portable_and_dependency(self):
+        def package(v):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, 'w') as z:
+                z.writestr(f'zt-{v}/zt.exe', PE_GUI)
+            return b.getvalue()
+
+        def add(v):
+            self.s.add('Acme.Zip', v, package(v), name='Zip Tool', kind='zip', NestedInstallerType='portable',
+                       NestedInstallerFiles=[{'RelativeFilePath': f'zt-{v}\\zt.exe'}],
+                       Dependencies={'PackageDependencies': [{'PackageIdentifier': 'Acme.Tool'}]})
+        add('1')
+        r = self.w.cli('install', 'Acme.Zip', '--name', 'tool')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        app = T.App('tool')
+        self.assertEqual(self.log(app), '1.0: /S\n')           # what it needs came first
+        self.assertEqual([(e['title'], e['exe']) for e in app.conf['entries'].values()], [('Zip Tool', 'C:\\app\\zt-1\\zt.exe')])
+        add('2')
+        self.assertEqual(self.update(app)[0], 'updated')
+        self.assertEqual([e['exe'] for e in app.conf['entries'].values()], ['C:\\app\\zt-2\\zt.exe'])
+
+    @needs_bwrap
+    @needs_x
+    def test_security_an_archive_cannot_name_a_file_outside(self):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, 'w') as z:
+            z.writestr('a.exe', PE_GUI)
+        self.s.add('Acme.Zip', '1', b.getvalue(), kind='zip', NestedInstallerType='exe', NestedInstallerFiles=[{'RelativeFilePath': '..\\..\\..\\a.exe'}])
+        r = self.w.cli('install', 'Acme.Zip')
+        self.assertIn('does not hold the installer', r.stderr)
+        self.assertEqual(list((self.w.base / 'apps').iterdir()), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

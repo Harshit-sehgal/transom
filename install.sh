@@ -36,7 +36,8 @@ while [ $# -gt 0 ]; do
     --uninstall) mode=uninstall; shift ;;
     --purge) purge=1; shift ;;
     --yes) yes=1; shift ;;
-    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) [ -f "${BASH_SOURCE[0]:-}" ] || die "see https://github.com/$TRANSOM_REPO"
+      sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (try --help)" ;;
   esac
 done
@@ -84,7 +85,9 @@ if [ "$mode" = uninstall ]; then
   if [ "$purge" = 1 ]; then
     if [ "$yes" != 1 ]; then
       echo "This deletes $base with every app, its Wine prefix and its data."
-      printf 'Type "purge" to go on: '; read -r answer
+      printf 'Type "purge" to go on: '
+      # piped into bash, this script itself is the standard input
+      if [ -t 0 ]; then read -r answer; else read -r answer </dev/tty || die "no terminal to ask on: add --yes"; fi
       [ "$answer" = purge ] || die "not confirmed, nothing deleted"
     fi
     case $(readlink -f "$base") in /|"$(readlink -f "$HOME")") die "TRANSOM_HOME is $base: that is not a Transom folder" ;; esac
@@ -93,13 +96,15 @@ if [ "$mode" = uninstall ]; then
     rm -rf "$base"
   else
     away
-    rm -rf "${base:?}/runtime" "${base:?}/runtime.prev" "${base:?}/lib" "${base:?}/lib.prev"
+    rm -rf "${base:?}/runtime" "${base:?}/runtime.prev" "${base:?}/lib" "${base:?}/lib.prev" "${base:?}/fonts" "${base:?}/cache"
     [ -d "$base/apps" ] && say "kept your apps in $base/apps (add --purge to delete them)"
   fi
   [ "$(readlink "$bindir/transom" 2>/dev/null || true)" = "$base/lib/transom" ] && rm -f "$bindir/transom"
   say "uninstalled"
   exit 0
 fi
+
+case $base in *%*|*$'\n'*) die "TRANSOM_HOME must not have a % or a line break: menu entries cannot name such a folder" ;; esac
 
 # ---- checks ------------------------------------------------------------------------------------------------------
 [ "$(uname -m)" = x86_64 ] || die "this release is for x86_64 PCs; this one is $(uname -m)"
@@ -125,13 +130,14 @@ pkg() {
     xdg-dbus-proxy:*) echo xdg-dbus-proxy ;;
     python3:pacman) echo python ;;
     python3:*) echo python3 ;;
-    openssl:*|cabextract:*|zstd:*|curl:*) echo "$1" ;;
+    openssl:*|cabextract:*|zstd:*|curl:*|gzip:*) echo "$1" ;;
+    awk:*) echo gawk ;;
     fc-match:*) echo fontconfig ;;
     tar:*) echo tar ;;
     sha256sum:*) echo coreutils ;;
   esac
 }
-need=(bwrap xdg-dbus-proxy python3 openssl cabextract zstd fc-match tar sha256sum)
+need=(bwrap xdg-dbus-proxy python3 openssl cabextract zstd fc-match tar gzip awk sha256sum)
 [ -z "$local_dir" ] && need+=(curl)
 missing=() pkgs=()
 for c in "${need[@]}"; do
@@ -141,7 +147,7 @@ done
 if [ ${#missing[@]} -gt 0 ]; then
   echo "install.sh: missing programs: ${missing[*]}" >&2
   case $pm in
-    apt) echo "  sudo apt install ${pkgs[*]}" >&2 ;;
+    apt) echo "  sudo apt update && sudo apt install ${pkgs[*]}" >&2 ;;
     dnf) echo "  sudo dnf install ${pkgs[*]}" >&2 ;;
     pacman) echo "  sudo pacman -S ${pkgs[*]}" >&2 ;;
     zypper) echo "  sudo zypper install ${pkgs[*]}" >&2 ;;
@@ -232,10 +238,15 @@ echo "$version" > "$stage/lib/VERSION"
 [ -x "$stage/runtime/bin/wine" ] && [ -x "$stage/lib/transom" ] || die "the archives do not hold what was expected"
 
 put() { # put NAME: the staged NAME becomes $base/NAME, the old one becomes NAME.prev
-  rm -rf "$base/$1.prev"
-  [ -e "$base/$1" ] && mv -T "$base/$1" "$base/$1.prev"
+  if [ -n "$again" ]; then rm -rf "${base:?}/$1" # the same version once more: .prev stays the version before it
+  else
+    rm -rf "$base/$1.prev"
+    [ -e "$base/$1" ] && mv -T "$base/$1" "$base/$1.prev"
+  fi
   mv -T "$stage/$1" "$base/$1"
 }
+again=''
+[ "$(cat "$base/lib/VERSION" 2>/dev/null || true)" = "$version" ] && [ -d "$base/runtime.prev" ] && [ -d "$base/lib.prev" ] && again=1
 put runtime
 put lib
 ln -sfn "$base/lib/transom" "$bindir/transom"
