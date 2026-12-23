@@ -6,7 +6,7 @@
 They use their own X display :96 (Xvfb) and a folder in ~/code/transom-test; they never touch ~/.local/share/winapp,
 ~/.local/share/transom, ~/.wine or the real menu. Tests marked "security" fail when the fix they cover is taken out.
 """
-import configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
+import atexit, configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
 import random, types, unittest, zipfile, zlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import find_spec, module_from_spec, spec_from_loader
@@ -78,7 +78,8 @@ if not Path('/tmp/.X11-unix/X96').exists() and shutil.which('Xvfb'):      # our 
         time.sleep(0.1)
 
 
-def tearDownModule():
+@atexit.register          # test_winget uses the display and the folder too
+def clean_up():
     if _xvfb:
         _xvfb.terminate()
         _xvfb.wait()
