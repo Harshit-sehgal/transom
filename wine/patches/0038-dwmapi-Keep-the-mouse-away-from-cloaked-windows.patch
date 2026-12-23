@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: build <build@localhost>
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 11:38:16 +0530
 Subject: [PATCH] dwmapi: Keep the mouse away from cloaked windows.
 

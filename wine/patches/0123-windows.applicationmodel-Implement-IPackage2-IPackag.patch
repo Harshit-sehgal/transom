@@ -1,0 +1,671 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:29:56 +0530
+Subject: [PATCH] windows.applicationmodel: Implement IPackage2, IPackage3,
+ IPackage4 and IPackage8.
+
+
+diff --git a/dlls/windows.applicationmodel/package.c b/dlls/windows.applicationmodel/package.c
+index 51de09b8210efabd49f89d7b6b31dabcca1f57d9..799b10c236399051b36154099ccf3d714d267dba 100644
+--- a/dlls/windows.applicationmodel/package.c
++++ b/dlls/windows.applicationmodel/package.c
+@@ -21,7 +21,6 @@
+ #include "wine/debug.h"
+ 
+ #include "appmodel.h"
+-#include "pathcch.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(model);
+ 
+@@ -118,6 +117,16 @@ static const struct IActivationFactoryVtbl factory_vtbl =
+     factory_ActivateInstance,
+ };
+ 
++LONG WINAPI GetCurrentPackageFamilyName( UINT32 *length, WCHAR *name );
++LONG WINAPI GetCurrentPackageId( UINT32 *length, BYTE *buffer );
++LONG WINAPI GetCurrentPackagePath( UINT32 *length, WCHAR *path );
++
++/* The program may be in a folder of the package, so its own path does not say where the package is. */
++static HRESULT get_installed_path( WCHAR *buffer, UINT32 size )
++{
++    return HRESULT_FROM_WIN32( GetCurrentPackagePath( &size, buffer ) );
++}
++
+ struct storage_folder
+ {
+     IStorageFolder IStorageFolder_iface;
+@@ -328,8 +337,9 @@ static HRESULT WINAPI storage_item_get_Path( IStorageItem *iface, HSTRING *value
+ 
+     TRACE( "iface %p, value %p\n", iface, value );
+ 
+-    if (!GetModuleFileNameW( NULL, buffer, MAX_PATH )) return HRESULT_FROM_WIN32( GetLastError() );
+-    if (FAILED( hr = PathCchRemoveFileSpec( buffer, ARRAY_SIZE(buffer) ) )) return hr;
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if (FAILED(hr = get_installed_path( buffer, ARRAY_SIZE(buffer) ))) return hr;
+ 
+     return WindowsCreateString( buffer, wcslen(buffer), value );
+ }
+@@ -374,8 +384,6 @@ static const struct IStorageItemVtbl storage_item_vtbl =
+     storage_item_IsOfType,
+ };
+ 
+-LONG WINAPI GetCurrentPackageFamilyName( UINT32 *length, WCHAR *name );
+-LONG WINAPI GetCurrentPackageId( UINT32 *length, BYTE *buffer );
+ 
+ /* Describes the package of the current process, the only one IPackageStatics can return. */
+ struct package_id
+@@ -571,9 +579,122 @@ static const struct IPackageIdVtbl package_id_vtbl =
+     package_id_get_FamilyName,
+ };
+ 
++struct package_status
++{
++    IPackageStatus IPackageStatus_iface;
++    LONG ref;
++};
++
++static inline struct package_status *impl_from_IPackageStatus( IPackageStatus *iface )
++{
++    return CONTAINING_RECORD( iface, struct package_status, IPackageStatus_iface );
++}
++
++static HRESULT WINAPI package_status_QueryInterface( IPackageStatus *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IPackageStatus ))
++    {
++        *out = iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI package_status_AddRef( IPackageStatus *iface )
++{
++    return InterlockedIncrement( &impl_from_IPackageStatus( iface )->ref );
++}
++
++static ULONG WINAPI package_status_Release( IPackageStatus *iface )
++{
++    struct package_status *impl = impl_from_IPackageStatus( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI package_status_GetIids( IPackageStatus *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI package_status_GetRuntimeClassName( IPackageStatus *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.ApplicationModel.PackageStatus";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
++}
++
++static HRESULT WINAPI package_status_GetTrustLevel( IPackageStatus *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++/* A process that runs has a package that works. */
++#define DEFINE_STATUS( name, result )                                                              \
++    static HRESULT WINAPI package_status_##name( IPackageStatus *iface, boolean *value )           \
++    {                                                                                              \
++        TRACE( "iface %p, value %p\n", iface, value );                                             \
++        if (!value) return E_INVALIDARG;                                                           \
++        *value = result;                                                                           \
++        return S_OK;                                                                               \
++    }
++
++DEFINE_STATUS( VerifyIsOK, TRUE )
++DEFINE_STATUS( get_NotAvailable, FALSE )
++DEFINE_STATUS( get_PackageOffline, FALSE )
++DEFINE_STATUS( get_DataOffline, FALSE )
++DEFINE_STATUS( get_Disabled, FALSE )
++DEFINE_STATUS( get_NeedsRemediation, FALSE )
++DEFINE_STATUS( get_LicenseIssue, FALSE )
++DEFINE_STATUS( get_Modified, FALSE )
++DEFINE_STATUS( get_Tampered, FALSE )
++DEFINE_STATUS( get_DependencyIssue, FALSE )
++DEFINE_STATUS( get_Servicing, FALSE )
++DEFINE_STATUS( get_DeploymentInProgress, FALSE )
++
++static const struct IPackageStatusVtbl package_status_vtbl =
++{
++    package_status_QueryInterface,
++    package_status_AddRef,
++    package_status_Release,
++    /* IInspectable methods */
++    package_status_GetIids,
++    package_status_GetRuntimeClassName,
++    package_status_GetTrustLevel,
++    /* IPackageStatus methods */
++    package_status_VerifyIsOK,
++    package_status_get_NotAvailable,
++    package_status_get_PackageOffline,
++    package_status_get_DataOffline,
++    package_status_get_Disabled,
++    package_status_get_NeedsRemediation,
++    package_status_get_LicenseIssue,
++    package_status_get_Modified,
++    package_status_get_Tampered,
++    package_status_get_DependencyIssue,
++    package_status_get_Servicing,
++    package_status_get_DeploymentInProgress,
++};
++
+ struct package
+ {
+     IPackage IPackage_iface;
++    IPackage2 IPackage2_iface;
++    IPackage3 IPackage3_iface;
++    IPackage4 IPackage4_iface;
++    IPackage8 IPackage8_iface;
+     LONG ref;
+ };
+ 
+@@ -598,6 +719,34 @@ static HRESULT WINAPI package_QueryInterface( IPackage *iface, REFIID iid, void
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID( iid, &IID_IPackage2 ))
++    {
++        *out = &impl->IPackage2_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IPackage3 ))
++    {
++        *out = &impl->IPackage3_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IPackage4 ))
++    {
++        *out = &impl->IPackage4_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IPackage8 ))
++    {
++        *out = &impl->IPackage8_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
+     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -630,8 +779,8 @@ static HRESULT WINAPI package_GetIids( IPackage *iface, ULONG *iid_count, IID **
+ 
+ static HRESULT WINAPI package_GetRuntimeClassName( IPackage *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    return WindowsCreateString( RuntimeClass_Windows_ApplicationModel_Package,
++                                wcslen( RuntimeClass_Windows_ApplicationModel_Package ), class_name );
+ }
+ 
+ static HRESULT WINAPI package_GetTrustLevel( IPackage *iface, TrustLevel *trust_level )
+@@ -680,8 +829,11 @@ static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFo
+ 
+ static HRESULT WINAPI package_get_IsFramework( IPackage *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI package_get_Dependencies( IPackage *iface, IVectorView_Package **value )
+@@ -706,18 +858,336 @@ static const struct IPackageVtbl package_vtbl =
+     package_get_Dependencies,
+ };
+ 
++DEFINE_IINSPECTABLE( package2, IPackage2, struct package, IPackage_iface )
++
++/* The names are in the manifest, where they may refer to resources. The package has a name of its own too. */
++static HRESULT WINAPI package2_get_DisplayName( IPackage2 *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    return get_id_string( offsetof(PACKAGE_ID, name), value );
++}
++
++static HRESULT WINAPI package2_get_PublisherDisplayName( IPackage2 *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    return get_id_string( offsetof(PACKAGE_ID, publisherId), value );
++}
++
++static HRESULT WINAPI package2_get_Description( IPackage2 *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL; /* an empty string */
++    return S_OK;
++}
++
++static HRESULT WINAPI package2_get_Logo( IPackage2 *iface, IUriRuntimeClass **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI package2_get_IsResourcePackage( IPackage2 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI package2_get_IsBundle( IPackage2 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI package2_get_IsDevelopmentMode( IPackage2 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = FALSE;
++    return S_OK;
++}
++
++static const struct IPackage2Vtbl package2_vtbl =
++{
++    package2_QueryInterface,
++    package2_AddRef,
++    package2_Release,
++    /* IInspectable methods */
++    package2_GetIids,
++    package2_GetRuntimeClassName,
++    package2_GetTrustLevel,
++    /* IPackage2 methods */
++    package2_get_DisplayName,
++    package2_get_PublisherDisplayName,
++    package2_get_Description,
++    package2_get_Logo,
++    package2_get_IsResourcePackage,
++    package2_get_IsBundle,
++    package2_get_IsDevelopmentMode,
++};
++
++DEFINE_IINSPECTABLE( package3, IPackage3, struct package, IPackage_iface )
++
++static HRESULT WINAPI package3_get_Status( IPackage3 *iface, IPackageStatus **value )
++{
++    struct package_status *impl;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++
++    impl->IPackageStatus_iface.lpVtbl = &package_status_vtbl;
++    impl->ref = 1;
++
++    *value = &impl->IPackageStatus_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI package3_get_InstalledDate( IPackage3 *iface, DateTime *value )
++{
++    WIN32_FILE_ATTRIBUTE_DATA data;
++    WCHAR buffer[MAX_PATH];
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    if (FAILED(hr = get_installed_path( buffer, ARRAY_SIZE(buffer) ))) return hr;
++    if (!GetFileAttributesExW( buffer, GetFileExInfoStandard, &data )) return HRESULT_FROM_WIN32( GetLastError() );
++    value->UniversalTime = ((INT64)data.ftCreationTime.dwHighDateTime << 32) | data.ftCreationTime.dwLowDateTime;
++    return S_OK;
++}
++
++static HRESULT WINAPI package3_GetAppListEntriesAsync( IPackage3 *iface, IAsyncOperation_IVectorView_AppListEntry **operation )
++{
++    FIXME( "iface %p, operation %p stub!\n", iface, operation );
++    return E_NOTIMPL;
++}
++
++static const struct IPackage3Vtbl package3_vtbl =
++{
++    package3_QueryInterface,
++    package3_AddRef,
++    package3_Release,
++    /* IInspectable methods */
++    package3_GetIids,
++    package3_GetRuntimeClassName,
++    package3_GetTrustLevel,
++    /* IPackage3 methods */
++    package3_get_Status,
++    package3_get_InstalledDate,
++    package3_GetAppListEntriesAsync,
++};
++
++DEFINE_IINSPECTABLE( package4, IPackage4, struct package, IPackage_iface )
++
++static HRESULT WINAPI package4_get_SignatureKind( IPackage4 *iface, PackageSignatureKind *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = PackageSignatureKind_Developer; /* a signature that is not from the Store */
++    return S_OK;
++}
++
++static HRESULT WINAPI package4_get_IsOptional( IPackage4 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI package4_VerifyContentIntegrityAsync( IPackage4 *iface, IAsyncOperation_boolean **operation )
++{
++    FIXME( "iface %p, operation %p stub!\n", iface, operation );
++    return E_NOTIMPL;
++}
++
++static const struct IPackage4Vtbl package4_vtbl =
++{
++    package4_QueryInterface,
++    package4_AddRef,
++    package4_Release,
++    /* IInspectable methods */
++    package4_GetIids,
++    package4_GetRuntimeClassName,
++    package4_GetTrustLevel,
++    /* IPackage4 methods */
++    package4_get_SignatureKind,
++    package4_get_IsOptional,
++    package4_VerifyContentIntegrityAsync,
++};
++
++DEFINE_IINSPECTABLE( package8, IPackage8, struct package, IPackage_iface )
++
++/* Only sparse packages have an external location. */
++static HRESULT WINAPI package8_get_EffectiveExternalLocation( IPackage8 *iface, IStorageFolder **value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI package8_get_MachineExternalLocation( IPackage8 *iface, IStorageFolder **value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI package8_get_UserExternalLocation( IPackage8 *iface, IStorageFolder **value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI package8_get_InstalledPath( IPackage8 *iface, HSTRING *value )
++{
++    WCHAR buffer[MAX_PATH];
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if (FAILED(hr = get_installed_path( buffer, ARRAY_SIZE(buffer) ))) return hr;
++    return WindowsCreateString( buffer, wcslen( buffer ), value );
++}
++
++static HRESULT WINAPI package8_get_MutablePath( IPackage8 *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI package8_get_EffectivePath( IPackage8 *iface, HSTRING *value )
++{
++    WCHAR buffer[MAX_PATH];
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if (FAILED(hr = get_installed_path( buffer, ARRAY_SIZE(buffer) ))) return hr;
++    return WindowsCreateString( buffer, wcslen( buffer ), value );
++}
++
++static HRESULT WINAPI package8_get_EffectiveExternalPath( IPackage8 *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI package8_get_MachineExternalPath( IPackage8 *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI package8_get_UserExternalPath( IPackage8 *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI package8_GetLogoAsRandomAccessStreamReference( IPackage8 *iface, Size size,
++                                                                     __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI package8_GetAppListEntries( IPackage8 *iface, IVectorView_AppListEntry **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI package8_get_IsStub( IPackage8 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++
++    if (!value) return E_INVALIDARG;
++    *value = FALSE;
++    return S_OK;
++}
++
++static const struct IPackage8Vtbl package8_vtbl =
++{
++    package8_QueryInterface,
++    package8_AddRef,
++    package8_Release,
++    /* IInspectable methods */
++    package8_GetIids,
++    package8_GetRuntimeClassName,
++    package8_GetTrustLevel,
++    /* IPackage8 methods */
++    package8_get_EffectiveExternalLocation,
++    package8_get_MachineExternalLocation,
++    package8_get_UserExternalLocation,
++    package8_get_InstalledPath,
++    package8_get_MutablePath,
++    package8_get_EffectivePath,
++    package8_get_EffectiveExternalPath,
++    package8_get_MachineExternalPath,
++    package8_get_UserExternalPath,
++    package8_GetLogoAsRandomAccessStreamReference,
++    package8_GetAppListEntries,
++    package8_get_IsStub,
++};
++
+ DEFINE_IINSPECTABLE( package_statics, IPackageStatics, struct package_statics, IActivationFactory_iface )
+ 
+ static HRESULT WINAPI package_statics_get_Current( IPackageStatics *iface, IPackage **value )
+ {
+     struct package *impl;
++    UINT32 size = 0;
++    LONG ret;
+ 
+     TRACE( "iface %p, value %p\n", iface, value );
+ 
+     if (!value) return E_INVALIDARG;
++    *value = NULL;
++    if ((ret = GetCurrentPackageId( &size, NULL )) != ERROR_INSUFFICIENT_BUFFER) return HRESULT_FROM_WIN32( ret );
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+ 
+     impl->IPackage_iface.lpVtbl = &package_vtbl;
++    impl->IPackage2_iface.lpVtbl = &package2_vtbl;
++    impl->IPackage3_iface.lpVtbl = &package3_vtbl;
++    impl->IPackage4_iface.lpVtbl = &package4_vtbl;
++    impl->IPackage8_iface.lpVtbl = &package8_vtbl;
+     impl->ref = 1;
+ 
+     *value = &impl->IPackage_iface;
+diff --git a/include/windows.applicationmodel.idl b/include/windows.applicationmodel.idl
+index c387316dc5a909d140a16f3aa9ae493bdec51b7e..2b31dc71ccf19e2326b8f9585b18844b0c0fb13f 100644
+--- a/include/windows.applicationmodel.idl
++++ b/include/windows.applicationmodel.idl
+@@ -37,6 +37,7 @@ namespace Windows.ApplicationModel.Core {
+ 
+ namespace Windows.ApplicationModel {
+     typedef enum AppExecutionContext AppExecutionContext;
++    typedef enum PackageSignatureKind PackageSignatureKind;
+     typedef struct PackageVersion PackageVersion;
+ 
+     interface IAppDisplayInfo;
+@@ -54,6 +55,8 @@ namespace Windows.ApplicationModel {
+     interface IPackage;
+     interface IPackage2;
+     interface IPackage3;
++    interface IPackage4;
++    interface IPackage8;
+     interface IPackageStatus;
+     interface IPackageId;
+     interface IPackageIdWithMetadata;
+@@ -106,6 +109,18 @@ namespace Windows.ApplicationModel {
+         Guest   = 2,
+     };
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum PackageSignatureKind
++    {
++        None       = 0,
++        Developer  = 1,
++        Enterprise = 2,
++        Store      = 3,
++        System     = 4,
++    };
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0)
+     ]
+@@ -264,6 +279,39 @@ namespace Windows.ApplicationModel {
+         HRESULT GetAppListEntriesAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Core.AppListEntry *> *> **operation);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.Package),
++        uuid(65aed1ae-b95b-450c-882b-6255187f397e)
++    ]
++    interface IPackage4 : IInspectable
++    {
++        [propget] HRESULT SignatureKind([out, retval] Windows.ApplicationModel.PackageSignatureKind *value);
++        [propget] HRESULT IsOptional([out, retval] boolean *value);
++        HRESULT VerifyContentIntegrityAsync([out, retval] Windows.Foundation.IAsyncOperation<boolean> **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.ApplicationModel.Package),
++        uuid(2c584f7b-ce2a-4be6-a093-77cfbb2a7ea1)
++    ]
++    interface IPackage8 : IInspectable
++    {
++        [propget] HRESULT EffectiveExternalLocation([out, retval] Windows.Storage.StorageFolder **value);
++        [propget] HRESULT MachineExternalLocation([out, retval] Windows.Storage.StorageFolder **value);
++        [propget] HRESULT UserExternalLocation([out, retval] Windows.Storage.StorageFolder **value);
++        [propget] HRESULT InstalledPath([out, retval] HSTRING *value);
++        [propget] HRESULT MutablePath([out, retval] HSTRING *value);
++        [propget] HRESULT EffectivePath([out, retval] HSTRING *value);
++        [propget] HRESULT EffectiveExternalPath([out, retval] HSTRING *value);
++        [propget] HRESULT MachineExternalPath([out, retval] HSTRING *value);
++        [propget] HRESULT UserExternalPath([out, retval] HSTRING *value);
++        HRESULT GetLogoAsRandomAccessStreamReference([in] Windows.Foundation.Size size, [out, retval] Windows.Storage.Streams.RandomAccessStreamReference **operation);
++        HRESULT GetAppListEntries([out, retval] Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Core.AppListEntry *> **value);
++        [propget] HRESULT IsStub([out, retval] boolean *value);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.ApplicationModel.PackageStatus),
+@@ -453,11 +501,11 @@ namespace Windows.ApplicationModel {
+         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.ApplicationModel.IPackage2;
+         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.ApplicationModel.IPackage3;
+         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.ApplicationModel.IPackageWithMetadata; */
+-        /* [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.ApplicationModel.IPackage4; */
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.ApplicationModel.IPackage4;
+         /* [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.ApplicationModel.IPackage5; */
+         /* [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.ApplicationModel.IPackage6; */
+         /* [contract(Windows.Foundation.UniversalApiContract, 8.0)] interface Windows.ApplicationModel.IPackage7; */
+-        /* [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.ApplicationModel.IPackage8; */
++        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.ApplicationModel.IPackage8;
+     }
+ 
+     [

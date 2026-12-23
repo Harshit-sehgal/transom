@@ -344,6 +344,38 @@ class Catalogue(base.Base):
         add('2')
         self.assertEqual(self.update(app)[0], 'updated')
         self.assertEqual([e['exe'] for e in app.conf['entries'].values()], ['C:\\app\\zt-2\\zt.exe'])
+        self.assertEqual(app.conf['parts'], {'Acme.Tool': '1.0'})
+        self.s.add('Acme.Tool', '1.1', installer('1.1'))        # and it gets its own updates
+        self.assertEqual(self.update(app)[0], 'current')
+        self.assertEqual(self.log(app), '1.0: /S\n1.1: /S\n')
+        self.assertEqual(app.conf['parts'], {'Acme.Tool': '1.1'})
+
+    @needs_bwrap
+    @needs_x
+    def test_webview2_comes_with_an_app_that_uses_it(self):
+        self.s.add('Microsoft.EdgeWebView2Runtime', '99', installer('99', exe='msedgewebview2.exe', code='wv'), kind='exe',
+                   InstallerSwitches={'Silent': '/silent /install'})
+        loader = 'touch "$d/WebView2Loader.dll"'
+        self.s.add('Acme.Web', '1', installer('web', exe='Web.exe', code='web_is1', extra=loader), name='Web')
+        self.install('Acme.Web', '--name', 'tool')
+        app = T.App('tool')
+        self.assertEqual(self.log(app), 'web: /S\n99: /silent /install\n')
+        self.assertEqual(app.conf['parts'], {'Microsoft.EdgeWebView2Runtime': '99'})
+        self.assertEqual([e['exe'] for e in app.conf['entries'].values()], ['C:\\Program Files\\Tool\\Web.exe'])
+        self.assertFalse(T.wants_webview2(app, app.conf['entries']))
+        self.assertEqual(list(app.updates.iterdir()), [])
+
+    def test_framework_packages(self):
+        def package(arch, framework):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, 'w') as z:
+                z.writestr('AppxManifest.xml', f'<Package><Identity Name="F.{arch}" ProcessorArchitecture="{arch}" Publisher="CN=x" Version="1.0.0.0"/>'
+                                               f'<Properties><Framework>{framework}</Framework></Properties></Package>')
+            return b.getvalue()
+        f = self.w.base / 'runtime.exe'
+        f.write_bytes(b'MZ' * 500 + package('arm64', 'true') + package('x64', 'true') + package('x64', 'false') + b'PK\5\6' + package('x86', 'true') + b'end')
+        names = [T.find(T.manifest(p), 'Identity')[0].get('Name') for p in T.framework_packages(f, self.w.base)]
+        self.assertEqual(names, ['F.x64', 'F.x86'])
 
     @needs_bwrap
     @needs_x

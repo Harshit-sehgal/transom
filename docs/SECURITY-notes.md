@@ -132,6 +132,17 @@ Tests: `Hostile.*`, `Cmdline.test_x11_isolated_has_no_host_display`, `tests/test
 - **S37 (low)** `install.sh --local` checked files and then unpacked them from a folder that others might change. It works on a copy now;
   `--purge` refuses folders that are not Transom's.
 
+### The winget catalogue and other additions of 0.2
+
+- **Catalogue.** The index, the version lists and the manifests come over HTTPS from Microsoft's server. The index names the
+  SHA-256 of each version list, the list that of each manifest, and the manifest that of the installer; a file with another sum is
+  deleted. The index itself is only as safe as that HTTPS connection, because its package signature is not checked. Its text is
+  untrusted all the same: names are shown without control characters and never become paths or shell words unquoted. What an
+  installer does stays in the sandbox of its app. Tests: `Catalogue.test_security_*` in `tests/test_winget.py`.
+- **Parts of Windows.** WebView2 and Microsoft's frameworks come from the same catalogue with the same checks, one copy for each app.
+- **Printers.** `"printers"` gives the app the socket of the print service, through which it can see and send print jobs. It is off by default.
+- **Fonts.** The app sees fonts of the system as links in `C:\windows\Fonts`. They point into `/usr`, which is read only.
+
 ### Settings that close what cannot be closed by default
 
 | setting in `app.json` | for |

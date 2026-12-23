@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:29:56 +0530
+Subject: [PATCH] kernelbase: Accept well-formed language tags without locale
+ data, as Windows 10 does.
+
+
+diff --git a/dlls/kernelbase/locale.c b/dlls/kernelbase/locale.c
+index aa9c6595050632b6f222511fa2f5e6c3c2238ce1..3845b963d9aa951daf702d5f86053f0840bac314 100644
+--- a/dlls/kernelbase/locale.c
++++ b/dlls/kernelbase/locale.c
+@@ -640,7 +640,7 @@ static const struct geo_id *find_geo_name_entry( const WCHAR *name )
+ }
+ 
+ 
+-static const NLS_LOCALE_DATA *get_locale_by_name( const WCHAR *name, LCID *lcid )
++static const NLS_LOCALE_DATA *get_known_locale_by_name( const WCHAR *name, LCID *lcid )
+ {
+     const NLS_LOCALE_LCNAME_INDEX *entry;
+ 
+@@ -660,6 +660,60 @@ static const NLS_LOCALE_DATA *get_locale_by_name( const WCHAR *name, LCID *lcid
+ }
+ 
+ 
++/* Windows 10 takes any well-formed language tag; .NET makes cultures from them */
++static BOOL is_language_tag( const WCHAR *name )
++{
++    unsigned int len = 0, part = 0;
++
++    for (const WCHAR *p = name; ; p++)
++    {
++        if (!*p || *p == '-' || *p == '_')
++        {
++            if (!len || len > 8 || (!part && (len < 2 || len > 3))) return FALSE;
++            if (!*p) return p - name < LOCALE_NAME_MAX_LENGTH;
++            part++;
++            len = 0;
++        }
++        else if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (part && *p >= '0' && *p <= '9')) len++;
++        else return FALSE;
++    }
++}
++
++
++/* cut off the last part of a language tag */
++static BOOL get_parent_name( const WCHAR *name, WCHAR parent[LOCALE_NAME_MAX_LENGTH] )
++{
++    WCHAR *p;
++
++    lstrcpynW( parent, name, LOCALE_NAME_MAX_LENGTH );
++    for (p = parent + wcslen( parent ); p > parent; p--) if (*p == '-' || *p == '_') break;
++    *p = 0;
++    return p > parent;
++}
++
++
++/* For a tag without data of its own this is the data of the closest language, and LOCALE_CUSTOM_UNSPECIFIED. */
++static const NLS_LOCALE_DATA *get_locale_by_name( const WCHAR *name, LCID *lcid )
++{
++    const NLS_LOCALE_DATA *locale = get_known_locale_by_name( name, lcid );
++    const NLS_LOCALE_LCID_INDEX *entry;
++    WCHAR parent[LOCALE_NAME_MAX_LENGTH];
++
++    if (locale || !is_language_tag( name )) return locale;
++
++    lstrcpynW( parent, name, ARRAY_SIZE(parent) );
++    while (!locale)
++    {
++        get_parent_name( parent, parent );
++        locale = get_known_locale_by_name( parent, lcid );  /* there is always one for an empty name */
++    }
++    if (*parent && !locale->inotneutral && (entry = find_lcid_entry( locale->idefaultlanguage )))
++        locale = get_locale_data( entry->idx );
++    *lcid = LOCALE_CUSTOM_UNSPECIFIED;
++    return locale;
++}
++
++
+ static const NLS_LOCALE_DATA *find_locale_from_geoid( GEOID id )
+ {
+     const NLS_LOCALE_DATA *locale;
+@@ -752,7 +806,7 @@ static const struct sortguid *get_language_sort( const WCHAR *name )
+             }
+             if (!name[0]) break;
+             name = locale_strings + (SORTIDFROMLCID( lcid ) ? locale->sname : locale->sparent) + 1;
+-            if (!(locale = get_locale_by_name( name, &lcid ))) break;
++            if (!(locale = get_known_locale_by_name( name, &lcid ))) break;
+         }
+         RegCloseKey( key );
+     }
+@@ -2001,13 +2055,13 @@ void init_locale( HMODULE module )
+ 
+     if (!RtlLcidToLocaleName( LOCALE_CUSTOM_DEFAULT, &strW, 2, TRUE ))
+     {
+-        user_locale = get_locale_by_name( strW.Buffer, &user_lcid );
++        user_locale = get_known_locale_by_name( strW.Buffer, &user_lcid );
+         if (user_lcid == LOCALE_CUSTOM_UNSPECIFIED) user_lcid = LOCALE_CUSTOM_DEFAULT;
+         RtlFreeUnicodeString( &strW );
+     }
+     if (!RtlLcidToLocaleName( LOCALE_CUSTOM_UI_DEFAULT, &strW, 2, TRUE ))
+     {
+-        user_ui_locale = get_locale_by_name( strW.Buffer, &user_ui_lcid );
++        user_ui_locale = get_known_locale_by_name( strW.Buffer, &user_ui_lcid );
+         if (user_ui_lcid == LOCALE_CUSTOM_UNSPECIFIED) user_ui_lcid = LOCALE_CUSTOM_UI_DEFAULT;
+         RtlFreeUnicodeString( &strW );
+     }
+@@ -6170,6 +6224,23 @@ INT WINAPI DECLSPEC_HOTPATCH GetLocaleInfoEx( const WCHAR *name, LCTYPE info, WC
+         SetLastError( ERROR_INVALID_PARAMETER );
+         return 0;
+     }
++    if (lcid == LOCALE_CUSTOM_UNSPECIFIED && name != LOCALE_NAME_USER_DEFAULT && *name != '!')
++    {
++        WCHAR parent[LOCALE_NAME_MAX_LENGTH];
++
++        switch (LOWORD(info))
++        {
++        case LOCALE_SPARENT:
++            get_parent_name( name, parent );
++            name = parent;
++            /* fall through */
++        case LOCALE_SNAME:
++            if (!(info & LOCALE_RETURN_NUMBER)) return locale_return_data( name, wcslen( name ) + 1, info, buffer, len );
++            break;
++        case LOCALE_ILANGUAGE:
++            return locale_return_number( lcid, info, buffer, len );
++        }
++    }
+     return get_locale_info( locale, lcid, info, buffer, len );
+ }
+ 
+@@ -7111,7 +7182,7 @@ LCID WINAPI DECLSPEC_HOTPATCH LocaleNameToLCID( const WCHAR *name, DWORD flags )
+         SetLastError( ERROR_INVALID_PARAMETER );
+         return 0;
+     }
+-    if (!(flags & LOCALE_ALLOW_NEUTRAL_NAMES) && !locale->inotneutral)
++    if (!(flags & LOCALE_ALLOW_NEUTRAL_NAMES) && !locale->inotneutral && lcid != LOCALE_CUSTOM_UNSPECIFIED)
+         lcid = locale->idefaultlanguage;
+     return lcid;
+ }
+@@ -7196,7 +7267,7 @@ INT WINAPI DECLSPEC_HOTPATCH ResolveLocaleName( LPCWSTR name, LPWSTR buffer, INT
+ {
+     LCID lcid;
+     UINT pos, datalen;
+-    const NLS_LOCALE_DATA *locale = get_locale_by_name( name, &lcid );
++    const NLS_LOCALE_DATA *locale = get_known_locale_by_name( name, &lcid );
+ 
+     if (!locale)
+     {
+@@ -7214,7 +7285,7 @@ INT WINAPI DECLSPEC_HOTPATCH ResolveLocaleName( LPCWSTR name, LPWSTR buffer, INT
+             for (p = tmp + wcslen(tmp) - 1; p >= tmp; p--) if (*p == '-' || *p == '_') break;
+             if (p <= tmp) break;
+             *p = 0;
+-            locale = get_locale_by_name( tmp, &lcid );
++            locale = get_known_locale_by_name( tmp, &lcid );
+         }
+     }
+ 

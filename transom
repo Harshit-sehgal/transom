@@ -23,7 +23,7 @@ your home folder. Settings are in app.json in the app's folder: "share" (more fo
 other windows or the keyboard), "notifications" (false), "hangwatch" (true writes C:\\hang-DATE.txt in the app's prefix
 when a window stops answering: what each thread was doing, for finding the bug). See docs/SECURITY-notes.md.
 """
-import configparser, contextlib, errno, fcntl, glob, hashlib, json, os, re, select, shlex, shutil, signal, socket, stat, struct
+import configparser, contextlib, errno, fcntl, glob, hashlib, json, mmap, os, re, select, shlex, shutil, signal, socket, stat, struct
 import subprocess, sys, tempfile, threading, time, types
 import urllib.parse, urllib.request, unicodedata, zipfile
 import xml.etree.ElementTree as ET
@@ -1116,7 +1116,12 @@ def install_package(app, package, frameworks, wait=True):
         if dep.get('Name') in have:
             continue
         if dep.get('Name') != 'Microsoft.VCLibs.140.00.UWPDesktop':
-            print(plain(f'Note: the app asks for {dep.get("Name")}. If it does not start, add that package with --with.'))
+            import winget
+            try:            # the frameworks of Microsoft have the same name in the catalogue
+                app.updates.mkdir(exist_ok=True)
+                winget_deps(app, catalogue(), [str(dep.get('Name'))], set())
+            except (winget.CatalogueError, OSError) as e:
+                warn(plain(f'the app asks for {dep.get("Name")}, which was not installed: {e}. If it does not start, add that package with --with'))
             continue
         print('Getting the Visual C++ libraries from Microsoft...', flush=True)
         with tempfile.NamedTemporaryFile(suffix='.appx') as tmp:
@@ -1331,7 +1336,7 @@ def starts_nothing(app, target):
     ext = target.rsplit('\\', 1)[-1].rpartition('.')[2].lower()
     if target and '.' in target.rsplit('\\', 1)[-1] and ext in ('txt', 'htm', 'html', 'url', 'pdf', 'chm', 'hlp', 'rtf', 'md', 'doc', 'docx', 'xml', 'ini'):
         return True
-    if ext != 'exe' or not target.isascii():
+    if ext != 'exe' or not target.isascii() or '~' in target:      # a short name: PROGRA~1
         return False
     at = app.prefix / 'drive_c'
     for part in target[3:].split('\\'):        # Windows does not care about upper and lower case
@@ -1445,7 +1450,8 @@ def installed_programs(app):
     c = app.prefix / 'drive_c'
     folders = [c / 'Program Files', c / 'Program Files (x86)', *(c / 'users').glob('*/AppData/Local')]
     folders = [d for d in folders if d.resolve() == c.resolve() / d.relative_to(c)]      # no links of the app
-    return {e.relative_to(c) for d in folders for e in walk_files(d) if e.suffix.lower() == '.exe' and has_window(e)}
+    return {e.relative_to(c) for d in folders for e in walk_files(d) if e.suffix.lower() == '.exe' and has_window(e)
+            and not re.search(r'/Microsoft/Edge(WebView|Core|Update)/', str(e))}       # an installer may bring WebView2
 
 
 def quote_exec(words):
@@ -1728,10 +1734,27 @@ def winget_get(app, cat, row, like=None):
     return manifest, x, lambda: winget.download(x, app.updates, show_progress())
 
 
-def winget_deps(app, cat, x, seen):
+def framework_packages(path, folder):
+    """The framework packages for this computer inside Microsoft's installer of the Windows App Runtime. The installer itself
+    needs parts of Windows that Wine does not have, but it is only a wrapper: whole packages, one after another."""
+    with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+        start = 0
+        while (at := d.find(b'PK\5\6', start)) >= 0:
+            end = at + 22 + int.from_bytes(d[at + 20:at + 22], 'little')
+            part = folder / f'framework-{at}.msix'
+            part.write_bytes(d[start:end])
+            start = end
+            with contextlib.suppress(zipfile.BadZipFile, KeyError, IndexError, ET.ParseError):
+                root = manifest(part)
+                if any(e.text == 'true' for e in find(root, 'Framework')) and \
+                        find(root, 'Identity')[0].get('ProcessorArchitecture') in ('x64', 'x86', 'neutral'):
+                    yield part
+
+
+def winget_deps(app, cat, idents, seen):
     """Install what an app needs (the .NET runtime, WebView2) into its own Windows environment"""
     import winget
-    for ident in winget.dependencies(x):
+    for ident in idents:
         if ident.lower() in seen:
             continue
         seen.add(ident.lower())
@@ -1740,14 +1763,65 @@ def winget_deps(app, cat, x, seen):
             if not row:
                 raise UpdateFailed('it is not in the catalogue')
             manifest, dep, get_file = winget_get(app, cat, row)
-            winget_deps(app, cat, dep, seen)
+            winget_deps(app, cat, winget.dependencies(dep), seen)
             print(plain(f'Installing {row["name"]} {row["version"]}, which the app needs...'), flush=True)
             if dep['inner'] in ('msix', 'appx'):
                 add_framework(app, unpack_installer(app, dep, get_file()) if dep['kind'] == 'zip' else get_file())
+            elif row['id'].startswith('Microsoft.WindowsAppRuntime.'):
+                if not [add_framework(app, f) for f in framework_packages(get_file(), app.updates)]:
+                    raise UpdateFailed('there is no package for this computer in it')
             else:
                 winget_step(app, manifest, dep, get_file(), False)
+                conf = app.conf
+                conf.setdefault('parts', {})[row['id']] = row['version']
+                app.save(conf)
         except (UpdateFailed, winget.CatalogueError, zipfile.BadZipFile) as e:
             warn(f'{ident}, which the app asks for, was not installed: {e}. The app may not start.')
+
+
+def update_parts(app, cat):
+    """Newer versions of what winget_deps installed. An open app gets them the next time."""
+    import winget
+    for ident, old in app.conf.get('parts', {}).items():
+        row = cat.get(ident)
+        if not row or winget.version_key(row['version']) <= winget.version_key(old):
+            continue
+        manifest, x, get_file = winget_get(app, cat, row)
+        try:
+            if winget_step(app, manifest, x, get_file(), True, wait=False) is None:
+                return
+        except UpdateFailed as e:       # it also ends with an error when it has updated itself before
+            warn(f'{ident} {row["version"]}: {e}')
+        conf = app.conf
+        conf['parts'][ident] = row['version']
+        app.save(conf)
+
+
+def wants_webview2(app, entries):
+    """Does the app show web pages with WebView2, which is a part of Windows, and is that not there yet?"""
+    mark, wanted = 'EmbeddedBrowserWebView.dll'.encode('utf-16le'), False      # in the loader, also when it is linked into a program
+    for d in (app.prefix / 'drive_c', app.data / 'stage/app'):
+        for f in walk_files(d):
+            if f.name.lower() == 'msedgewebview2.exe':
+                return False
+            wanted = wanted or f.name.lower() == 'webview2loader.dll'
+    for e in entries.values():
+        with contextlib.suppress(KeyError, OSError, ValueError):
+            with os.fdopen(open_under(app.prefix, app.unix(e['exe'])), 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                wanted = wanted or d.find(mark) >= 0
+    return wanted
+
+
+def add_webview2(app, entries):
+    import winget
+    if wants_webview2(app, entries):
+        try:
+            app.updates.mkdir(exist_ok=True)
+            winget_deps(app, catalogue(), ['Microsoft.EdgeWebView2Runtime'], set())
+        except (winget.CatalogueError, OSError) as e:
+            warn(f'WebView2, which the app uses to show pages, was not installed: {e}')
+        for f in app.updates.iterdir():
+            rm_any(f)
 
 
 def install_winget(app, cat, row):
@@ -1755,7 +1829,7 @@ def install_winget(app, cat, row):
     import winget
     try:
         manifest, x, get_file = winget_get(app, cat, row)
-        winget_deps(app, cat, x, {row['id'].lower()})
+        winget_deps(app, cat, winget.dependencies(x), {row['id'].lower()})
         print(plain(f'Downloading {row["name"]} {row["version"]} from {urllib.parse.urlsplit(x["InstallerUrl"]).hostname}...'), flush=True)
         path, before = get_file(), uninstall_entries(app)
         print('Installing...', flush=True)
@@ -1946,6 +2020,8 @@ def update_app(app, progress=None):
         if not recipe:
             try:
                 result = update_winget(app, state, progress is None)
+                if result[0] != 'waiting':
+                    update_parts(app, catalogue(3600))
             except (winget.CatalogueError, OSError, zipfile.BadZipFile) as e:
                 raise UpdateFailed(str(e))
             if result[0] in ('current', 'updated'):
@@ -2168,6 +2244,7 @@ def cmd_install(args):
             warn(f'the log of this failed installation is {log}')
         delete_app(app)
         raise
+    add_webview2(app, entries)
     conf = app.conf
     conf['entries'] = entries
     conf.pop('installing')

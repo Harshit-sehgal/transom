@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: build <build@localhost>
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:12:47 +0530
 Subject: [PATCH] windows.networking.connectivity: Notify only packaged apps
  without a change of the network.

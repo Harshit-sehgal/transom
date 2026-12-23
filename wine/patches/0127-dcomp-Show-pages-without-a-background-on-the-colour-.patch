@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:37:35 +0530
+Subject: [PATCH] dcomp: Show pages without a background on the colour of the
+ theme, not on black.
+
+
+diff --git a/dlls/dcomp/Makefile.in b/dlls/dcomp/Makefile.in
+index 8d53136676f4b3ce59829622a0720e5e0fc6bf91..f78e5235d28191bb92b3cd008cec3d8a7a5198cd 100644
+--- a/dlls/dcomp/Makefile.in
++++ b/dlls/dcomp/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE   = dcomp.dll
+-IMPORTS  = d2d1 dwmapi user32 gdi32 d3dcompiler
++IMPORTS  = d2d1 dwmapi user32 gdi32 advapi32 d3dcompiler
+ 
+ VER_PRODUCTVERSION = 10,0,14393,0
+ 
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 4eb025947901bb1197c9b2da6d73aca2fda7f0f3..04b89694279527b451b1652c2fee404af4c557ce 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1370,6 +1370,21 @@ static void dcomp_target_present_back_buffer(struct composition_target *target)
+     ReleaseDC(target->hwnd, dst_dc);
+ }
+ 
++/* The usual background of an app in the light or the dark theme */
++static COLORREF dcomp_theme_background(void)
++{
++    static DWORD light = 1, checked;
++    DWORD now = GetTickCount(), size = sizeof(light);
++
++    if (!checked || now - checked > 1000)
++    {
++        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
++                L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size)) light = 1;
++        checked = now | 1;
++    }
++    return light ? RGB(0xf3, 0xf3, 0xf3) : RGB(0x20, 0x20, 0x20);
++}
++
+ /* What shows where the tree of a target has no pixels. A WS_EX_NOREDIRECTIONBITMAP window has none of its own,
+  * so on Windows the pixels of the window behind it show. They are its painted background, black if there is none.
+  * ponytail: one colour from the middle; copy the pixels if a window paints more than a plain background there. */
+@@ -1377,7 +1392,7 @@ DWORD dcomp_target_background(const struct composition_target *target)
+ {
+     COLORREF color = CLR_INVALID;
+     HWND hwnd = target->hwnd;
+-    DWORD pid;
++    DWORD pid = GetCurrentProcessId();
+     POINT pt;
+     RECT rect;
+     HDC dc;
+@@ -1396,6 +1411,9 @@ DWORD dcomp_target_background(const struct composition_target *target)
+         color = GetPixel(dc, pt.x, pt.y);
+         ReleaseDC(hwnd, dc);
+     }
++    /* WebView2 shows a page without a background on the window of the app, which another process draws */
++    else if (hwnd && hwnd != GetDesktopWindow() && (GetWindowLongW(target->hwnd, GWL_STYLE) & WS_CHILD) && pid != GetCurrentProcessId())
++        color = dcomp_theme_background();
+     if (color == CLR_INVALID) color = 0;
+     return 0xff000000 | GetRValue(color) << 16 | GetGValue(color) << 8 | GetBValue(color);
+ }

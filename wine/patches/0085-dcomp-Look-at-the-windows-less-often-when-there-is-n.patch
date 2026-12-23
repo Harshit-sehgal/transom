@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: build <build@localhost>
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 12:46:34 +0530
 Subject: [PATCH] dcomp: Look at the windows less often when there is nothing
  to draw.

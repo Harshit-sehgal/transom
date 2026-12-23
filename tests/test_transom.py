@@ -1365,6 +1365,7 @@ class Install(Base):
             self.assertEqual(T.lnk_target(app, f'wine "C:\\P\\{name}.lnk"'), target)
             (folder / f'{name}.desktop').write_text(f'[Desktop Entry]\nName={name}\nExec=env WINEPREFIX="/x" wine C:\\\\\\\\P\\\\\\\\{name}.lnk\n')
         self.assertEqual([(e['title'], e['window_class']) for e in T.entries_from_menu(app, set()).values()], [('VLC', 'vlc.exe')])
+        self.assertFalse(T.starts_nothing(app, 'C:\\PROGRA~1\\TOOL~1.EXE'))      # Windows Installer makes links with short names
         self.assertEqual(T.lnk_target(app, 'wine "C:\\P\\none.lnk"'), '')
         for bad in (b'', b'L' * 30, struct.pack('<I', 76) + bytes(16) + struct.pack('<I', 3) + bytes(60), b'\0' * 20 + b'\3' + b'\xff' * 200):
             T.write_under(app.prefix, app.unix('C:\\P\\bad.lnk'), bad)
