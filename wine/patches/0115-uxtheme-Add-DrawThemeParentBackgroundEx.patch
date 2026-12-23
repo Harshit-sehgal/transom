@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:02:37 +0530
+Subject: [PATCH] uxtheme: Add DrawThemeParentBackgroundEx().
+
+
+diff --git a/dlls/uxtheme/draw.c b/dlls/uxtheme/draw.c
+index 2a1f023e38c6c064692a8ae259d87df9fd2a60db..54064213d8329e187c21c786469741cd0525d362 100644
+--- a/dlls/uxtheme/draw.c
++++ b/dlls/uxtheme/draw.c
+@@ -141,6 +141,18 @@ HRESULT WINAPI DrawThemeParentBackground(HWND hwnd, HDC hdc, RECT *prc)
+     return S_OK;
+ }
+ 
++/***********************************************************************
++ *      DrawThemeParentBackgroundEx                         (UXTHEME.@)
++ */
++HRESULT WINAPI DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD flags, const RECT *rect)
++{
++    RECT copy;
++
++    TRACE("(%p,%p,%#lx,%p)\n", hwnd, hdc, flags, rect);
++
++    if (rect) copy = *rect;
++    return DrawThemeParentBackground(hwnd, hdc, rect ? &copy : NULL);
++}
+ 
+ /***********************************************************************
+  *      DrawThemeBackground                                 (UXTHEME.@)
+diff --git a/dlls/uxtheme/uxtheme.spec b/dlls/uxtheme/uxtheme.spec
+index e781b16f669f1ba1000594f65ba1cc8ed50002ab..1584381d0169489198f7daee477ea97c3c5ec59e 100644
+--- a/dlls/uxtheme/uxtheme.spec
++++ b/dlls/uxtheme/uxtheme.spec
+@@ -70,6 +70,7 @@
+ @ stdcall DrawThemeEdge(ptr ptr long long ptr long long ptr)
+ @ stdcall DrawThemeIcon(ptr ptr long long ptr ptr long)
+ @ stdcall DrawThemeParentBackground(ptr ptr ptr)
++@ stdcall DrawThemeParentBackgroundEx(ptr ptr long ptr)
+ @ stdcall DrawThemeText(ptr ptr long long wstr long long long ptr)
+ @ stdcall DrawThemeTextEx(ptr ptr long long wstr long long ptr ptr)
+ @ stdcall EnableThemeDialogTexture(ptr long)

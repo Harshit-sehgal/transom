@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:02:37 +0530
+Subject: [PATCH] win32u: Find the core function when a KHR name has none.
+
+Blender calls vkGetDeviceBufferMemoryRequirementsKHR without enabling the extension.
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 3265d7467c8b09e8f19fdb73da5f0f66b921b12e..44db1c658272667c90549ab9e329bdb81cb819c5 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -762,6 +762,23 @@ static void init_device_queues( struct vulkan_device *device, const VkDeviceQueu
+     device->queue_count += create_info->queueCount;
+ }
+ 
++/* Some applications call the KHR name of a function that is part of the core version they use, without enabling the extension.
++ * Windows drivers accept that, but host drivers don't return a pointer for it. */
++static PFN_vkVoidFunction get_device_proc_addr( VkDevice host_device, const char *name )
++{
++    PFN_vkVoidFunction proc = p_vkGetDeviceProcAddr( host_device, name );
++    size_t len = strlen( name );
++    char core[128];
++
++    if (!proc && len > 3 && len < sizeof(core) && !strcmp( name + len - 3, "KHR" ))
++    {
++        memcpy( core, name, len - 3 );
++        core[len - 3] = 0;
++        proc = p_vkGetDeviceProcAddr( host_device, core );
++    }
++    return proc;
++}
++
+ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, const VkDeviceCreateInfo *client_create_info,
+                                        const VkAllocationCallbacks *allocator, VkDevice *client_device_ptr )
+ {
+@@ -796,7 +813,7 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device,
+     device->physical_device = physical_device;
+ 
+ #define USE_VK_FUNC( name )                                                          \
+-    device->p_##name = (void *)p_vkGetDeviceProcAddr( device->host.device, #name );  \
++    device->p_##name = (void *)get_device_proc_addr( device->host.device, #name );   \
+     if (!device->p_##name) TRACE( "Device proc %s not found.\n", #name );
+     ALL_VK_DEVICE_FUNCS
+ #undef USE_VK_FUNC

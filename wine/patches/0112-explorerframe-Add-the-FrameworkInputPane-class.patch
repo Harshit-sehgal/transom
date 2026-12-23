@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:02:37 +0530
+Subject: [PATCH] explorerframe: Add the FrameworkInputPane class.
+
+Avalonia creates it for every window and ends when it is missing.
+
+diff --git a/dlls/explorerframe/Makefile.in b/dlls/explorerframe/Makefile.in
+index 139fda5cf6ec8257f4102facf199c13baf538090..e81f76f6e8f4f1c4c23292c411a0507d48a387d2 100644
+--- a/dlls/explorerframe/Makefile.in
++++ b/dlls/explorerframe/Makefile.in
+@@ -7,5 +7,6 @@ VER_OLESELFREGISTER = 1
+ SOURCES = \
+ 	explorerframe.idl \
+ 	explorerframe_main.c \
++	inputpane.c \
+ 	nstc.c \
+ 	taskbarlist.c
+diff --git a/dlls/explorerframe/explorerframe.idl b/dlls/explorerframe/explorerframe.idl
+index 4f1e057d4df326ebb3085f0997de3575c4a0424f..e8b796791559e41e39e9fc7b8c7c2c34ea851a7e 100644
+--- a/dlls/explorerframe/explorerframe.idl
++++ b/dlls/explorerframe/explorerframe.idl
+@@ -33,3 +33,10 @@ coclass NamespaceTreeControl { interface INameSpaceTreeControl2; }
+     uuid(56fdf344-fd6d-11d0-958a-006097c9a090)
+ ]
+ coclass TaskbarList { interface ITaskbarList; }
++
++[
++    helpstring("Framework Input Pane"),
++    threading(both),
++    uuid(d5120aa3-46ba-44c5-822d-ca8092c1fc72)
++]
++coclass FrameworkInputPane { interface IFrameworkInputPane; }
+diff --git a/dlls/explorerframe/explorerframe_main.c b/dlls/explorerframe/explorerframe_main.c
+index 0ba7e8a0c73237731033552201fda4d9ee647413..1c35aee074fe9a56791d56af82d704cfa9cbaee8 100644
+--- a/dlls/explorerframe/explorerframe_main.c
++++ b/dlls/explorerframe/explorerframe_main.c
+@@ -164,6 +164,7 @@ static const IClassFactoryVtbl EFCF_Vtbl =
+ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv)
+ {
+     static IClassFactoryImpl NSTCClassFactory = {{&EFCF_Vtbl}, NamespaceTreeControl_Constructor};
++    static IClassFactoryImpl InputPaneFactory = {{&EFCF_Vtbl}, FrameworkInputPane_Constructor};
+     static IClassFactoryImpl TaskbarListFactory = {{&EFCF_Vtbl}, TaskbarList_Constructor};
+ 
+     TRACE("%s, %s, %p\n", debugstr_guid(rclsid), debugstr_guid(riid), ppv);
+@@ -174,5 +175,8 @@ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv)
+     if(IsEqualGUID(&CLSID_TaskbarList, rclsid))
+         return IClassFactory_QueryInterface(&TaskbarListFactory.IClassFactory_iface, riid, ppv);
+ 
++    if(IsEqualGUID(&CLSID_FrameworkInputPane, rclsid))
++        return IClassFactory_QueryInterface(&InputPaneFactory.IClassFactory_iface, riid, ppv);
++
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/explorerframe/explorerframe_main.h b/dlls/explorerframe/explorerframe_main.h
+index 0a8276a2eef1a29925d083d7dc287bb625a94c3f..b197640f412992e86ef89bc6aa67b508359e5cfe 100644
+--- a/dlls/explorerframe/explorerframe_main.h
++++ b/dlls/explorerframe/explorerframe_main.h
+@@ -31,6 +31,7 @@ extern LONG EFRAME_refCount;
+ static inline void EFRAME_LockModule(void) { InterlockedIncrement( &EFRAME_refCount ); }
+ static inline void EFRAME_UnlockModule(void) { InterlockedDecrement( &EFRAME_refCount ); }
+ 
++HRESULT FrameworkInputPane_Constructor(IUnknown *outer, REFIID riid, void **ppv);
+ HRESULT NamespaceTreeControl_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv);
+ HRESULT TaskbarList_Constructor(IUnknown*,REFIID,void**);
+ 
+diff --git a/dlls/explorerframe/inputpane.c b/dlls/explorerframe/inputpane.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..edd92291981797cb3f54abe81d7bb4d64b7f75fb
+--- /dev/null
++++ b/dlls/explorerframe/inputpane.c
+@@ -0,0 +1,145 @@
++/*
++ * Framework input pane: where the on-screen keyboard is
++ *
++ * Copyright 2026 Transom contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "explorerframe_main.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(explorerframe);
++
++/* There is no on-screen keyboard: handlers are never called, and the location is empty. */
++
++struct input_pane
++{
++    IFrameworkInputPane IFrameworkInputPane_iface;
++    LONG refcount;
++};
++
++static inline struct input_pane *impl_from_IFrameworkInputPane(IFrameworkInputPane *iface)
++{
++    return CONTAINING_RECORD(iface, struct input_pane, IFrameworkInputPane_iface);
++}
++
++static HRESULT WINAPI input_pane_QueryInterface(IFrameworkInputPane *iface, REFIID riid, void **out)
++{
++    TRACE("iface %p, riid %s, out %p\n", iface, debugstr_guid(riid), out);
++
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IFrameworkInputPane))
++    {
++        IFrameworkInputPane_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI input_pane_AddRef(IFrameworkInputPane *iface)
++{
++    struct input_pane *pane = impl_from_IFrameworkInputPane(iface);
++    return InterlockedIncrement(&pane->refcount);
++}
++
++static ULONG WINAPI input_pane_Release(IFrameworkInputPane *iface)
++{
++    struct input_pane *pane = impl_from_IFrameworkInputPane(iface);
++    ULONG refcount = InterlockedDecrement(&pane->refcount);
++
++    if (!refcount)
++    {
++        free(pane);
++        EFRAME_UnlockModule();
++    }
++    return refcount;
++}
++
++static DWORD next_cookie(void)
++{
++    static LONG cookie;
++    return InterlockedIncrement(&cookie);
++}
++
++static HRESULT WINAPI input_pane_Advise(IFrameworkInputPane *iface, IUnknown *window,
++        IFrameworkInputPaneHandler *handler, DWORD *cookie)
++{
++    TRACE("iface %p, window %p, handler %p, cookie %p\n", iface, window, handler, cookie);
++
++    if (!window || !handler || !cookie) return E_INVALIDARG;
++    *cookie = next_cookie();
++    return S_OK;
++}
++
++static HRESULT WINAPI input_pane_AdviseWithHWND(IFrameworkInputPane *iface, HWND hwnd,
++        IFrameworkInputPaneHandler *handler, DWORD *cookie)
++{
++    TRACE("iface %p, hwnd %p, handler %p, cookie %p\n", iface, hwnd, handler, cookie);
++
++    if (!handler || !cookie) return E_INVALIDARG;
++    *cookie = next_cookie();
++    return S_OK;
++}
++
++static HRESULT WINAPI input_pane_Unadvise(IFrameworkInputPane *iface, DWORD cookie)
++{
++    TRACE("iface %p, cookie %lu\n", iface, cookie);
++    return S_OK;
++}
++
++static HRESULT WINAPI input_pane_Location(IFrameworkInputPane *iface, RECT *rect)
++{
++    TRACE("iface %p, rect %p\n", iface, rect);
++
++    if (!rect) return E_INVALIDARG;
++    SetRectEmpty(rect);
++    return S_OK;
++}
++
++static const IFrameworkInputPaneVtbl input_pane_vtbl =
++{
++    input_pane_QueryInterface,
++    input_pane_AddRef,
++    input_pane_Release,
++    input_pane_Advise,
++    input_pane_AdviseWithHWND,
++    input_pane_Unadvise,
++    input_pane_Location,
++};
++
++HRESULT FrameworkInputPane_Constructor(IUnknown *outer, REFIID riid, void **out)
++{
++    struct input_pane *pane;
++    HRESULT hr;
++
++    TRACE("outer %p, riid %s, out %p\n", outer, debugstr_guid(riid), out);
++
++    *out = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!(pane = malloc(sizeof(*pane)))) return E_OUTOFMEMORY;
++
++    pane->IFrameworkInputPane_iface.lpVtbl = &input_pane_vtbl;
++    pane->refcount = 1;
++    EFRAME_LockModule();
++
++    hr = IFrameworkInputPane_QueryInterface(&pane->IFrameworkInputPane_iface, riid, out);
++    IFrameworkInputPane_Release(&pane->IFrameworkInputPane_iface);
++    return hr;
++}
+diff --git a/include/shobjidl.idl b/include/shobjidl.idl
+index e62ef6f003de4d12c4a29a4ad75ff13703fd61ef..029adfdb78ec806bf07e940bab5b1b5ad40ec2f9 100644
+--- a/include/shobjidl.idl
++++ b/include/shobjidl.idl
+@@ -2599,6 +2599,33 @@ interface INameSpaceTreeControl : IUnknown
+     HRESULT CollapseAll();
+ }
+ 
++/*****************************************************************************
++ * IFrameworkInputPane interface
++ */
++[
++    object,
++    uuid(226c537b-1e76-4d9e-a760-33db29922f18),
++    pointer_default(unique)
++]
++interface IFrameworkInputPaneHandler : IUnknown
++{
++    HRESULT Showing([in] RECT *rect, [in] BOOL ensure_focused_in_view);
++    HRESULT Hiding([in] BOOL ensure_focused_in_view);
++}
++
++[
++    object,
++    uuid(5752238b-24f0-495a-82f1-2fd593056796),
++    pointer_default(unique)
++]
++interface IFrameworkInputPane : IUnknown
++{
++    HRESULT Advise([in] IUnknown *window, [in] IFrameworkInputPaneHandler *handler, [out] DWORD *cookie);
++    HRESULT AdviseWithHWND([in] HWND hwnd, [in] IFrameworkInputPaneHandler *handler, [out] DWORD *cookie);
++    HRESULT Unadvise([in] DWORD cookie);
++    HRESULT Location([out] RECT *rect);
++}
++
+ /*****************************************************************************
+  * INameSpaceTreeControl2 interface
+  */
+@@ -3934,6 +3961,14 @@ library ShellObjects
+         interface INameSpaceTreeControl2;
+     }
+ 
++    [
++        uuid(d5120aa3-46ba-44c5-822d-ca8092c1fc72)
++    ]
++    coclass FrameworkInputPane
++    {
++        interface IFrameworkInputPane;
++    }
++
+     [
+         uuid(4df0c730-df9d-4ae3-9153-aa6b82e9795a)
+     ]

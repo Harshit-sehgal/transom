@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 15:30:44 +0530
+Subject: [PATCH] powershell, tasklist: Let installers made with
+ electron-builder see that the app is not running.
+
+
+diff --git a/programs/powershell/main.c b/programs/powershell/main.c
+index 25a4d13d340ed5239d70fc25b828ffe4c93861fc..3d1fc9c09bb2ae62fa9e5e33385b462ea72bceb7 100644
+--- a/programs/powershell/main.c
++++ b/programs/powershell/main.c
+@@ -22,12 +22,15 @@ WINE_DEFAULT_DEBUG_CHANNEL(powershell);
+ 
+ int __cdecl wmain(int argc, WCHAR *argv[])
+ {
+-    int i;
++    int i, ret = 0;
+ 
+     WINE_FIXME("stub.\n");
+     for (i = 0; i < argc; i++)
+     {
+         WINE_FIXME("argv[%d] %s\n", i, wine_dbgstr_w(argv[i]));
++        /* Installers made with electron-builder ask whether PowerShell can list processes. When it says yes they ask it
++         * whether the app is running, and take the 0 of this stub for that. When it says no they use tasklist. */
++        if (wcsstr( argv[i], L"Get-Command" ) || wcsstr( argv[i], L"Get-CimInstance" )) ret = 1;
+         if (!wcsicmp(argv[i], L"-command") && i < argc - 1 && !wcscmp(argv[i + 1], L"-"))
+         {
+             char command[4096], *p;
+@@ -44,5 +47,5 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+             }
+         }
+     }
+-    return 0;
++    return ret;
+ }
+diff --git a/programs/tasklist/tasklist.c b/programs/tasklist/tasklist.c
+index 6bbb9921d4fe2908994de4a6e292d596a14b4266..400ead1ae985126b75e993d8e70bf7cc8319c497 100644
+--- a/programs/tasklist/tasklist.c
++++ b/programs/tasklist/tasklist.c
+@@ -416,8 +416,15 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+                 goto done;
+             }
+ 
+-            filter->value = wcstok(NULL, L" ", &buffer);
+-            if (!filter->value)
++            /* the rest: names of programs can have spaces */
++            filter->value = wcstok(NULL, L"", &buffer);
++            while (filter->value && *filter->value == ' ') filter->value++;
++            if (filter->value)
++            {
++                WCHAR *end = filter->value + wcslen(filter->value);
++                while (end > filter->value && end[-1] == ' ') *--end = 0;
++            }
++            if (!filter->value || !*filter->value)
+             {
+                 tasklist_error(STRING_FILTER_NOT_RECOGNIZED);
+                 free(filter);

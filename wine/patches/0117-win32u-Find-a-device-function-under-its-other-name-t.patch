@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:12:47 +0530
+Subject: [PATCH] win32u: Find a device function under its other name too.
+
+Blender uses vkGetDeviceBufferMemoryRequirementsKHR with VK_KHR_maintenance4 on a Vulkan 1.2 device: the host has no pointer for the core name then.
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 44db1c658272667c90549ab9e329bdb81cb819c5..06ef3b1c4b4825e620e282633bd539055c9ec095 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -762,19 +762,20 @@ static void init_device_queues( struct vulkan_device *device, const VkDeviceQueu
+     device->queue_count += create_info->queueCount;
+ }
+ 
+-/* Some applications call the KHR name of a function that is part of the core version they use, without enabling the extension.
+- * Windows drivers accept that, but host drivers don't return a pointer for it. */
++/* The functions here serve both the core name and the KHR name of a function, but the host has a pointer only for the names that the
++ * API version or the enabled extensions of the device include: use whichever there is. */
+ static PFN_vkVoidFunction get_device_proc_addr( VkDevice host_device, const char *name )
+ {
+     PFN_vkVoidFunction proc = p_vkGetDeviceProcAddr( host_device, name );
+     size_t len = strlen( name );
+-    char core[128];
++    char other[128];
+ 
+-    if (!proc && len > 3 && len < sizeof(core) && !strcmp( name + len - 3, "KHR" ))
++    if (!proc && len > 3 && len < sizeof(other) - 3)
+     {
+-        memcpy( core, name, len - 3 );
+-        core[len - 3] = 0;
+-        proc = p_vkGetDeviceProcAddr( host_device, core );
++        strcpy( other, name );
++        if (!strcmp( name + len - 3, "KHR" )) other[len - 3] = 0;
++        else strcat( other, "KHR" );
++        proc = p_vkGetDeviceProcAddr( host_device, other );
+     }
+     return proc;
+ }

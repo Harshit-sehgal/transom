@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:02:37 +0530
+Subject: [PATCH] ole32: Refuse RevokeDragDrop() for a window of another
+ process.
+
+The interface pointer in the window property is not valid here. Tauri and wry call this for the windows of WebView2.
+
+diff --git a/dlls/ole32/ole2.c b/dlls/ole32/ole2.c
+index c18a46a31315cf13c1b66395328c6db76f638f07..b480413738ad49c90c57c1525d7f73dfd07edb5e 100644
+--- a/dlls/ole32/ole2.c
++++ b/dlls/ole32/ole2.c
+@@ -630,6 +630,7 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
+   HANDLE map;
+   IStream *stream;
+   IDropTarget *drop_target;
++  DWORD pid = 0;
+   HRESULT hr;
+ 
+   TRACE("(%p)\n", hwnd);
+@@ -640,6 +641,14 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
+     return DRAGDROP_E_INVALIDHWND;
+   }
+ 
++  /* the pointer in the window property is valid only in the process that registered it */
++  GetWindowThreadProcessId(hwnd, &pid);
++  if (pid != GetCurrentProcessId())
++  {
++    WARN("window %p belongs to another process\n", hwnd);
++    return DRAGDROP_E_INVALIDHWND;
++  }
++
+   /* no registration data */
+   if (!(map = get_droptarget_handle(hwnd)))
+     return DRAGDROP_E_NOTREGISTERED;

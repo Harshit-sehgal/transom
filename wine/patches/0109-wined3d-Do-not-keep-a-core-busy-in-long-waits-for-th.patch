@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 15:30:44 +0530
+Subject: [PATCH] wined3d: Do not keep a core busy in long waits for the
+ command stream.
+
+
+diff --git a/dlls/wined3d/wined3d_private.h b/dlls/wined3d/wined3d_private.h
+index 9d0de105482da5fead6c8931eb0d78f27b7acd59..28f1eebd57fe61ef8453bd2dda057a23ee95393d 100644
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -3742,6 +3742,7 @@ enum wined3d_cs_queue_id
+ #define WINED3D_CS_COMMAND_WAIT_WITH_QUERIES_TIMEOUT 100
+ /* How long to wait for the CS from the client thread, in µs. */
+ #define WINED3D_CS_CLIENT_WAIT_TIMEOUT  0
++#define WINED3D_CS_CLIENT_LONG_WAIT_TIMEOUT 250 /* µs */
+ #define WINED3D_CS_QUEUE_MASK           (WINED3D_CS_QUEUE_SIZE - 1)
+ 
+ C_ASSERT(!(WINED3D_CS_QUEUE_SIZE & (WINED3D_CS_QUEUE_SIZE - 1)));
+@@ -3937,13 +3938,18 @@ static inline void wined3d_resource_reference(struct wined3d_resource *resource)
+ }
+ 
+ #define WINED3D_PAUSE_SPIN_COUNT 200u
++#define WINED3D_PAUSE_YIELD_COUNT (WINED3D_PAUSE_SPIN_COUNT + 500u)
+ 
+ static inline void wined3d_pause(unsigned int *spin_count)
+ {
+     static const LARGE_INTEGER timeout = {.QuadPart = WINED3D_CS_CLIENT_WAIT_TIMEOUT * -10};
++    static const LARGE_INTEGER long_timeout = {.QuadPart = WINED3D_CS_CLIENT_LONG_WAIT_TIMEOUT * -10};
+ 
+-    if (++*spin_count >= WINED3D_PAUSE_SPIN_COUNT)
+-        NtDelayExecution(FALSE, &timeout);
++    if (++*spin_count < WINED3D_PAUSE_SPIN_COUNT)
++        return;
++    /* The command stream thread may be waiting for the display to show a frame. Yielding all that time kept a
++     * whole processor core busy for as long as a page had something that moved. */
++    NtDelayExecution(FALSE, *spin_count < WINED3D_PAUSE_YIELD_COUNT ? &timeout : &long_timeout);
+ }
+ 
+ static inline BOOL wined3d_ge_wrap(ULONG x, ULONG y)

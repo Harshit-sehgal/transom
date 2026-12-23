@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:52:18 +0530
+Subject: [PATCH] windows.storage.applicationdata: Have no current data without
+ a package.
+
+
+diff --git a/dlls/windows.storage.applicationdata/applicationdata.c b/dlls/windows.storage.applicationdata/applicationdata.c
+index c85c65d9aa11481fc95fbfe9dab0c18bbfeac825..25702d0e0b27d1a0486699c585e2f438f8dd678b 100644
+--- a/dlls/windows.storage.applicationdata/applicationdata.c
++++ b/dlls/windows.storage.applicationdata/applicationdata.c
+@@ -1761,10 +1761,15 @@ DEFINE_IINSPECTABLE( application_data_statics, IApplicationDataStatics, struct a
+ static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStatics *iface, IApplicationData **value )
+ {
+     struct application_data *impl;
++    UINT32 len = 0;
+ 
+     TRACE( "iface %p, value %p\n", iface, value );
+ 
+     if (!value) return E_INVALIDARG;
++    *value = NULL;
++    /* Microsoft.Data.Sqlite takes this failure for "not a packaged app", and any later one for an error. */
++    if (GetCurrentPackageFamilyName( &len, NULL ) == APPMODEL_ERROR_NO_PACKAGE)
++        return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+ 
+     impl->IApplicationData_iface.lpVtbl = &application_data_vtbl;

@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:44:14 +0530
+Subject: [PATCH] vkd3d-shader/hlsl: Do not join casts of the same value to
+ different types.
+
+
+diff --git a/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c b/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
+index a58f6051b69687fb8a80a9263393e62a4529d685..8f71bfddca8032a4720930027d277cbceaa2cebd 100644
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
+@@ -3913,6 +3913,10 @@ static bool is_same_vectorizable_expr(struct hlsl_ir_expr *a, struct hlsl_ir_exp
+     if (a->op != b->op)
+         return false;
+ 
++    /* The same value can be cast to different types. */
++    if (a->node.data_type->e.numeric.type != b->node.data_type->e.numeric.type)
++        return false;
++
+     for (size_t j = 0; j < HLSL_MAX_OPERANDS; ++j)
+     {
+         if (!a->operands[j].node)

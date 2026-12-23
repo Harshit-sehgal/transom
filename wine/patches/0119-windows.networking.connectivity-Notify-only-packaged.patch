@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:12:47 +0530
+Subject: [PATCH] windows.networking.connectivity: Notify only packaged apps
+ without a change of the network.
+
+The handler of JavaFX crashes when it is called before the toolkit has started.
+
+diff --git a/dlls/windows.networking.connectivity/network_information.c b/dlls/windows.networking.connectivity/network_information.c
+index a6b2b83a201194bfab7afeb3e8416b8e29ae0c5c..809252dfeca68ee004055b51b0b927c1ee68dbd0 100644
+--- a/dlls/windows.networking.connectivity/network_information.c
++++ b/dlls/windows.networking.connectivity/network_information.c
+@@ -24,6 +24,7 @@
+ #include "ws2ipdef.h"
+ #include "iphlpapi.h"
+ #include "roapi.h"
++#include "appmodel.h"
+ #include "netioapi.h"
+ #include "wine/list.h"
+ 
+@@ -1118,6 +1119,7 @@ static HRESULT WINAPI network_information_statics_add_NetworkStatusChanged( INet
+ {
+     struct status_registration *reg;
+     HANDLE thread;
++    UINT32 len = 0;
+ 
+     TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
+ 
+@@ -1133,6 +1135,10 @@ static HRESULT WINAPI network_information_statics_add_NetworkStatusChanged( INet
+     LeaveCriticalSection( &status_cs );
+     *cookie = reg->token;
+ 
++    /* Desktop programs don't expect a notification without a change: the handler of JavaFX ends the program when it
++     * comes before the toolkit is ready. */
++    if (GetCurrentPackageFullName( &len, NULL ) == APPMODEL_ERROR_NO_PACKAGE) return S_OK;
++
+     InterlockedIncrement( &reg->ref );
+     if ((thread = CreateThread( NULL, 0, status_notify_thread, reg, 0, NULL ))) CloseHandle( thread );
+     else status_registration_release( reg );

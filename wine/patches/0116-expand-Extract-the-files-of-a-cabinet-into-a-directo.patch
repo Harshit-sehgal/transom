@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:02:37 +0530
+Subject: [PATCH] expand: Extract the files of a cabinet into a directory.
+
+
+diff --git a/programs/expand/Makefile.in b/programs/expand/Makefile.in
+index 29df876503acde3499356ddc877aad491994dc03..b050de56fcc2faa52703fc51d3b6c953c06fb171 100644
+--- a/programs/expand/Makefile.in
++++ b/programs/expand/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = expand.exe
+-IMPORTS   = setupapi
++IMPORTS   = setupapi shlwapi
+ 
+ EXTRADLLFLAGS = -mconsole
+ 
+diff --git a/programs/expand/expand.c b/programs/expand/expand.c
+index 18e36d77a6b39da46f05b0771778b7243a156b12..007d319830657b361adfb23dcd4b6f0c803e0cd6 100644
+--- a/programs/expand/expand.c
++++ b/programs/expand/expand.c
+@@ -25,6 +25,7 @@
+ #include <windows.h>
+ #include <lzexpand.h>
+ #include <setupapi.h>
++#include <shlwapi.h>
+ 
+ static int WINAPIV myprintf(const char* format, ...)
+ {
+@@ -82,6 +83,71 @@ static UINT CALLBACK extract_callback( PVOID context, UINT notification, UINT_PT
+     }
+ }
+ 
++struct extract_files
++{
++    const char *pattern, *dir;
++    unsigned int count;
++};
++
++/* extract the files that match the pattern into a directory */
++static UINT CALLBACK extract_files_callback( PVOID context, UINT notification, UINT_PTR param1, UINT_PTR param2 )
++{
++    FILE_IN_CABINET_INFO_A *info = (FILE_IN_CABINET_INFO_A *)param1;
++    struct extract_files *files = context;
++    const char *name;
++    char *p;
++
++    if (notification != SPFILENOTIFY_FILEINCABINET) return NO_ERROR;
++
++    name = info->NameInCabinet;
++    while (*name == '\\' || *name == '/') name++;
++    if (strstr( name, ".." ) || strchr( name, ':' )) return FILEOP_SKIP;
++    if (!PathMatchSpecA( PathFindFileNameA( name ), files->pattern )) return FILEOP_SKIP;
++    if (snprintf( info->FullTargetName, sizeof(info->FullTargetName), "%s\\%s", files->dir, name ) >= sizeof(info->FullTargetName))
++        return FILEOP_SKIP;
++
++    for (p = info->FullTargetName + strlen( files->dir ) + 1; *p; p++)
++    {
++        if (*p == '/') *p = '\\';
++        if (*p != '\\') continue;
++        *p = 0;
++        CreateDirectoryA( info->FullTargetName, NULL );
++        *p = '\\';
++    }
++    files->count++;
++    return FILEOP_DOIT;
++}
++
++/* expand source.cab -F:files directory */
++static int expand_files( const char *prog, const char *source, const char *pattern, const char *dest )
++{
++    char infile[MAX_PATH], dir[MAX_PATH];
++    struct extract_files files = { pattern, dir };
++    DWORD attrs, len;
++
++    GetFullPathNameA( source, sizeof(infile), infile, NULL );
++    if (!(len = GetFullPathNameA( dest, sizeof(dir), dir, NULL )) || len >= sizeof(dir)) return 1;
++    if (dir[len - 1] == '\\') dir[len - 1] = 0;
++
++    attrs = GetFileAttributesA( dir );
++    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
++    {
++        myprintf( "%s: %s is not a directory\n", prog, dir );
++        return 1;
++    }
++    if (!SetupIterateCabinetA( infile, 0, extract_files_callback, &files ))
++    {
++        myprintf( "%s: cabinet extraction failed\n", prog );
++        return 1;
++    }
++    if (!files.count)
++    {
++        myprintf( "%s: no file matches %s\n", prog, pattern );
++        return 1;
++    }
++    return 0;
++}
++
+ static BOOL option_equal(LPCSTR str1, LPCSTR str2)
+ {
+     if (str1[0] != '/' && str1[0] != '-')
+@@ -94,13 +160,39 @@ int __cdecl main(int argc, char *argv[])
+     int ret = 0;
+     char infile[MAX_PATH], outfile[MAX_PATH], actual_name[MAX_PATH];
+     char outfile_basename[MAX_PATH], *basename_index;
++    const char *pattern = NULL, *names[2];
++    int i, count = 0;
+     UINT comp;
+ 
++    for (i = 1; i < argc; i++)
++    {
++        if ((argv[i][0] == '/' || argv[i][0] == '-') && (argv[i][1] == 'f' || argv[i][1] == 'F') && argv[i][2] == ':')
++            pattern = argv[i] + 3;
++        else if (count < 2) names[count++] = argv[i];
++    }
++    if (count == 2 && !pattern && !option_equal( names[0], "R" ) && !option_equal( names[0], "r" ))
++    {
++        DWORD attrs = GetFileAttributesA( names[1] );
++        HANDLE file = CreateFileA( names[0], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++        char magic[4];
++        DWORD len;
++
++        if (file != INVALID_HANDLE_VALUE)
++        {
++            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
++                ReadFile( file, magic, 4, &len, NULL ) && len == 4 && !memcmp( magic, "MSCF", 4 ))
++                pattern = "*";
++            CloseHandle( file );
++        }
++    }
++    if (pattern && count == 2) return expand_files( argv[0], names[0], pattern, names[1] );
++
+     if (argc < 3)
+     {
+         myprintf( "Usage:\n" );
+         myprintf( "\t%s infile outfile\n", argv[0] );
+         myprintf( "\t%s /r infile\n", argv[0] );
++        myprintf( "\t%s infile.cab /f:files directory\n", argv[0] );
+         return 1;
+     }
+ 

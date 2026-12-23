@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:59:00 +0530
+Subject: [PATCH] winex11: Draw offscreen on the windows of other processes.
+
+
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index cf032cb3bf9ae08371f860d6d04796ae4f87dbdb..a70caf6992129fb06c7d7e9dfb586b6b98083c19 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -222,6 +222,10 @@ static BOOL needs_client_window_clipping( HWND hwnd )
+ 
+ static BOOL needs_offscreen_rendering( HWND hwnd, BOOL raw )
+ {
++    DWORD pid;
++
++    /* only the process of a window can put a client window into it (the GPU process of Firefox draws on the browser's window) */
++    if (NtUserGetWindowThread( hwnd, &pid ) && pid != GetCurrentProcessId()) return TRUE;
+     if (!raw && NtUserGetDpiForWindow( hwnd ) != NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI )) return TRUE; /* needs DPI scaling */
+     if (NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow()) return TRUE; /* child window, needs compositing */
+     if (NtUserGetWindowRelative( hwnd, GW_CHILD )) return needs_client_window_clipping( hwnd ); /* window has children, needs compositing */

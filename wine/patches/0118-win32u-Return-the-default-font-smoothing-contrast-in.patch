@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:12:47 +0530
+Subject: [PATCH] win32u: Return the default font smoothing contrast instead of
+ 0.
+
+JavaFX draws text with a gamma of contrast / 1000, and everything was white.
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index cf6da6ab737c4ad298a451938e23d54cc9b42b87..e19bb64fe581da6341d7e1c8dbed0648fc2819cb 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6973,6 +6973,8 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
+         break;
+     case SPI_GETFONTSMOOTHINGCONTRAST:
+         ret = get_entry( &entry_FONTSMOOTHINGCONTRAST, val, ptr );
++        /* 0 in the registry means the default. JavaFX divides by it: its text is white on white with 0. */
++        if (ret && ptr && !*(UINT *)ptr) *(UINT *)ptr = 1400;
+         break;
+     case SPI_SETFONTSMOOTHINGCONTRAST:
+         ret = set_entry( &entry_FONTSMOOTHINGCONTRAST, val, ptr, winini );

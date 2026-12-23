@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Wed, 23 Dec 2026 16:02:37 +0530
+Subject: [PATCH] dcomp: Implement virtual surfaces, and do not wait for the
+ thread of a window.
+
+Avalonia draws every window into a virtual surface, and creates the target on its render thread while the
+thread of the window waits for that.
+
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index dd103f101d64f80716d98e7d445d709e35526c38..4eb025947901bb1197c9b2da6d73aca2fda7f0f3 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1842,6 +1842,19 @@ static HRESULT create_device_surface(struct composition_device *device, UINT wid
+     return hr;
+ }
+ 
++static HRESULT create_device_virtual_surface(struct composition_device *device, UINT width, UINT height,
++        DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode, IDCompositionVirtualSurface **surface)
++{
++    IDCompositionSurfaceFactory *factory;
++    HRESULT hr;
++
++    if (FAILED(hr = create_surface_factory(device, device->rendering_device, &factory)))
++        return hr;
++    hr = IDCompositionSurfaceFactory_CreateVirtualSurface(factory, width, height, pixel_format, alpha_mode, surface);
++    IDCompositionSurfaceFactory_Release(factory);
++    return hr;
++}
++
+ static HRESULT STDMETHODCALLTYPE device_CreateSurface(IDCompositionDevice *iface,
+         UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
+         IDCompositionSurface **surface)
+@@ -1857,9 +1870,10 @@ static HRESULT STDMETHODCALLTYPE device_CreateVirtualSurface(IDCompositionDevice
+         UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
+         IDCompositionVirtualSurface **surface)
+ {
+-    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++    TRACE("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p\n", iface,
+             width, height, pixel_format, alpha_mode, surface);
+-    return E_NOTIMPL;
++    return create_device_virtual_surface(impl_from_IDCompositionDevice(iface), width, height, pixel_format,
++            alpha_mode, surface);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE device_CreateSurfaceFromHandle(IDCompositionDevice *iface,
+@@ -2102,9 +2116,10 @@ static HRESULT STDMETHODCALLTYPE desktop_device_CreateVirtualSurface(IDCompositi
+         UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
+         IDCompositionVirtualSurface **surface)
+ {
+-    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++    TRACE("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p\n", iface,
+             width, height, pixel_format, alpha_mode, surface);
+-    return E_NOTIMPL;
++    return create_device_virtual_surface(impl_from_IDCompositionDeviceUnknown(iface), width, height, pixel_format,
++            alpha_mode, surface);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE desktop_device_CreateTranslateTransform(IDCompositionDeviceUnknown *iface,
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index f4a092d8a614e0475785d3df12e34a29a96e9d81..9b45acaf8196614d007b4a1ca08605052dd58d7c 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -28,13 +28,21 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
+ 
++static const struct IDCompositionVirtualSurfaceVtbl virtual_surface_vtbl;
++
++/* A virtual surface is the same object with another vtable: the whole of it is backed by memory. */
++static BOOL is_virtual_surface(IDCompositionSurfaceUnknown *iface)
++{
++    return (const void *)iface->lpVtbl == &virtual_surface_vtbl;
++}
++
+ static HRESULT STDMETHODCALLTYPE surface_QueryInterface(IDCompositionSurfaceUnknown *iface, REFIID iid, void **out)
+ {
+     TRACE("iface %p, iid %s, out %p!\n", iface, debugstr_guid(iid), out);
+ 
+     if (IsEqualGUID(iid, &IID_IUnknown)
+             || IsEqualGUID(iid, &IID_IDCompositionSurface)
+-            || IsEqualGUID(iid, &IID_IDCompositionSurfaceUnknown))
++            || IsEqualGUID(iid, is_virtual_surface(iface) ? &IID_IDCompositionVirtualSurface : &IID_IDCompositionSurfaceUnknown))
+     {
+         IUnknown_AddRef(iface);
+         *out = iface;
+@@ -107,10 +115,8 @@ static HRESULT STDMETHODCALLTYPE surface_BeginDraw(IDCompositionSurfaceUnknown *
+         rect = &whole_rect;
+     }
+ 
+-    /* TODO: Check if IDCompositionSurface is virtual when virtual IDCompositionSurface is implemented */
+-
+     /* The first BeginDraw must use the whole surface for non-virtual IDCompositionSurface */
+-    if (!surface->draw_surface && !(rect->left == 0 && rect->top == 0
++    if (!surface->draw_surface && !is_virtual_surface(iface) && !(rect->left == 0 && rect->top == 0
+             && rect->right == surface->width && rect->bottom == surface->height))
+         return E_INVALIDARG;
+ 
+@@ -1152,11 +1158,41 @@ static const struct IDCompositionSurfaceUnknownVtbl surface_vtbl =
+     surface_Unknown99,
+ };
+ 
++static HRESULT STDMETHODCALLTYPE virtual_surface_Resize(IDCompositionVirtualSurface *iface, UINT width, UINT height)
++{
++    return surface_Resize((IDCompositionSurfaceUnknown *)iface, width, height);
++}
++
++static HRESULT STDMETHODCALLTYPE virtual_surface_Trim(IDCompositionVirtualSurface *iface, const RECT *rectangles, UINT count)
++{
++    TRACE("iface %p, rectangles %p, count %u.\n", iface, rectangles, count);
++
++    /* only a hint that the memory for the rest isn't needed */
++    return S_OK;
++}
++
++static const struct IDCompositionVirtualSurfaceVtbl virtual_surface_vtbl =
++{
++    /* IUnknown methods */
++    (void *)surface_QueryInterface,
++    (void *)surface_AddRef,
++    (void *)surface_Release,
++    /* IDCompositionSurface methods */
++    (void *)surface_BeginDraw,
++    (void *)surface_EndDraw,
++    (void *)surface_SuspendDraw,
++    (void *)surface_ResumeDraw,
++    (void *)surface_Scroll,
++    /* IDCompositionVirtualSurface methods */
++    virtual_surface_Resize,
++    virtual_surface_Trim,
++};
++
+ struct composition_surface *unsafe_impl_from_IDCompositionSurface(IDCompositionSurface *iface)
+ {
+     if (!iface)
+         return NULL;
+-    assert((void *)iface->lpVtbl == (void *)&surface_vtbl);
++    assert((void *)iface->lpVtbl == (void *)&surface_vtbl || (void *)iface->lpVtbl == (void *)&virtual_surface_vtbl);
+     return CONTAINING_RECORD(iface, struct composition_surface, IDCompositionSurfaceUnknown_iface);
+ }
+ 
+@@ -1296,9 +1332,16 @@ static HRESULT STDMETHODCALLTYPE factory_CreateVirtualSurface(IDCompositionSurfa
+         UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
+         IDCompositionVirtualSurface **surface)
+ {
+-    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++    struct composition_surface_factory *factory = impl_from_IDCompositionSurfaceFactory(iface);
++    HRESULT hr;
++
++    TRACE("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p.\n", iface,
+             width, height, pixel_format, alpha_mode, surface);
+-    return E_NOTIMPL;
++
++    hr = create_surface(factory, max(width, 1), max(height, 1), pixel_format, alpha_mode, (IDCompositionSurface **)surface);
++    if (SUCCEEDED(hr))
++        (*surface)->lpVtbl = &virtual_surface_vtbl;
++    return hr;
+ }
+ 
+ static const struct IDCompositionSurfaceFactoryVtbl factory_vtbl =
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index 3adfd7b178a663b717892e3e7812a06d416d2c1f..88ceba8b2367db41eaaefe422f1e07820944ff13 100644
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -38,6 +38,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
+  * parts and around its rounded corners, so it is presented as a layered window here. The main
+  * window keeps the opaque swapchain path: it is fully painted and a CPU read-back would cost
+  * too much at its size. HACK: setting WS_EX_LAYERED on the application's window ourselves. */
++static DWORD CALLBACK add_layered_proc(void *arg)
++{
++    SetWindowLongW(arg, GWL_EXSTYLE, GetWindowLongW(arg, GWL_EXSTYLE) | WS_EX_LAYERED);
++    return 0;
++}
++
+ static BOOL target_wants_alpha(HWND hwnd)
+ {
+     DWORD style = GetWindowLongW(hwnd, GWL_STYLE), ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+@@ -47,7 +53,11 @@ static BOOL target_wants_alpha(HWND hwnd)
+     if (!(style & WS_POPUP) || (style & WS_CHILD) || !GetWindow(hwnd, GW_OWNER)) return FALSE;
+     if (!(ex_style & WS_EX_NOREDIRECTIONBITMAP)) return FALSE;
+     if (!(ex_style & WS_EX_LAYERED))
+-        SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED);
++    {
++        /* this sends messages: the thread of the window may be waiting for the caller */
++        if (GetWindowThreadProcessId(hwnd, NULL) == GetCurrentThreadId()) add_layered_proc(hwnd);
++        else QueueUserWorkItem(add_layered_proc, hwnd, WT_EXECUTELONGFUNCTION);
++    }
+     return TRUE;
+ }
+ 
+@@ -373,10 +383,11 @@ HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost
+     prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
+     SetPropW(target->hwnd, prop, target);
+     /* winex11 keeps a WS_EX_NOREDIRECTIONBITMAP window unmapped until it has a composition
+-     * target: let it re-evaluate now that it has one */
++     * target: let it re-evaluate now that it has one. A renderer (Avalonia) may call from a thread
++     * that the thread of the window is waiting for. */
+     if ((GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) && IsWindowVisible(hwnd))
+         SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+-                     | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
++                     | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+     dcomp_target_link_hwnd(target);
+     return S_OK;
+ }
