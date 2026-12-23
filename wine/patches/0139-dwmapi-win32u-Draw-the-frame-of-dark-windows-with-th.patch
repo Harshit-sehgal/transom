@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:42:02 +0530
+Subject: [PATCH] dwmapi, win32u: Draw the frame of dark windows with their own
+ caption dark.
+
+
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 03c39b04ba01e853af987a41ca593ee58a771c04..715ef06874f6481d0ce87affd7ac4978ed71c225 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -33,6 +33,7 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
+ 
+ static const WCHAR cloakedW[] = L"__wine_dwm_cloaked";
++static const WCHAR dark_modeW[] = L"__wine_dwm_dark_mode";
+ 
+ 
+ /**********************************************************************
+@@ -260,6 +261,14 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
+         if (!SetPropW(hwnd, cloakedW, ULongToHandle(!!*(const BOOL *)attribute)))
+             return HRESULT_FROM_WIN32(GetLastError());
+         return S_OK;
++    case DWMWA_USE_IMMERSIVE_DARK_MODE:
++    case DWMWA_USE_IMMERSIVE_DARK_MODE - 1:  /* its number before Windows 10 20H1 */
++        if (!attribute || size < sizeof(BOOL)) return E_INVALIDARG;
++        /* win32u draws the frame of the window with it */
++        if (!*(const BOOL *)attribute) RemovePropW(hwnd, dark_modeW);
++        else if (!SetPropW(hwnd, dark_modeW, ULongToHandle(1))) return HRESULT_FROM_WIN32(GetLastError());
++        RedrawWindow(hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE | RDW_NOCHILDREN);
++        return S_OK;
+     default:
+         if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
+         return S_OK;
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index bdb33530f7106d443f93cc3529822acc6ae99563..048fbeb4bc81061d4b11971cbc7e77fe059fcf5d 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -1722,6 +1722,27 @@ BOOL WINAPI NtUserDrawCaptionTemp( HWND hwnd, HDC hdc, const RECT *rect, HFONT f
+ }
+ 
+ /* Paint the non-client area for windows */
++/* A dark window that draws its own caption keeps the rest of the frame, to be resized with. Windows does not show
++ * that part; here it gets a colour that fits. */
++static BOOL draw_dark_frame( HWND hwnd, HDC hdc, const RECT *client, DWORD style )
++{
++    static const WCHAR dark_modeW[] =
++        {'_','_','w','i','n','e','_','d','w','m','_','d','a','r','k','_','m','o','d','e',0};
++    HBRUSH brush;
++    RECT rect;
++
++    if ((style & (WS_CAPTION | WS_THICKFRAME)) != (WS_CAPTION | WS_THICKFRAME)) return FALSE;
++    get_window_rect_rel( hwnd, COORDS_SCREEN, &rect, get_thread_dpi() );
++    if (client->top - rect.top >= get_system_metrics( SM_CYCAPTION )) return FALSE;
++    if (!NtUserGetProp( hwnd, dark_modeW )) return FALSE;
++
++    if (!(brush = NtGdiCreateSolidBrush( RGB( 0x20, 0x20, 0x20 ), NULL ))) return FALSE;
++    get_window_rect_rel( hwnd, COORDS_WINDOW, &rect, get_thread_dpi() );
++    fill_rect( hdc, &rect, brush );
++    NtGdiDeleteObjectApp( brush );
++    return TRUE;
++}
++
+ static void nc_paint( HWND hwnd, HRGN clip )
+ {
+     HDC hdc;
+@@ -1763,6 +1784,13 @@ static void nc_paint( HWND hwnd, HRGN clip )
+         return;
+     }
+ 
++    if (draw_dark_frame( hwnd, hdc, &rectClient, style ))
++    {
++        NtUserReleaseDC( hwnd, hdc );
++        NtGdiDeleteObjectApp( hrgn );
++        return;
++    }
++
+     get_window_rect_rel( hwnd, COORDS_WINDOW, &rect, get_thread_dpi() );
+     NtGdiGetAppClipBox( hdc, &clip_rect );
+ 

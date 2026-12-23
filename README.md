@@ -24,7 +24,7 @@ It is an alternative to plain Wine, Bottles and similar tools. What is different
 What is in it:
 
 - **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds
-  136 patches. [docs/ASIDE.md](docs/ASIDE.md) describes the ones that Aside needed.
+  139 patches. [docs/ASIDE.md](docs/ASIDE.md) describes the ones that Aside needed.
 - **A launcher** in Python with no dependencies outside the standard library. It gives every app its own Wine folder and
   its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox, adds it to the app menu, and installs updates.
 
@@ -115,11 +115,11 @@ mean that every function was tried.
 | Kind | Apps that run |
 |---|---|
 | Browsers | Aside (sign-in, video, updates tested: [docs/ASIDE.md](docs/ASIDE.md)), Dia, Firefox, Brave, Microsoft Edge |
-| Electron, WebView2 and Tauri | Obsidian, Visual Studio Code, Cursor, GitHub Desktop, pot, DevToys |
+| Electron, WebView2 and Tauri | Obsidian, Visual Studio Code, Cursor, GitHub Desktop, Joplin, draw.io, pot, DevToys |
 | The same, seen up to the login page | Discord, Slack, Notion, Figma, Postman, Signal, Spotify, Bitwarden, Claude, Steam |
-| Qt, GTK, Java, Avalonia | VLC, Krita, Inkscape, LibreOffice, Anki, MuseScore, Audacity 4, KeePassXC, qBittorrent, Telegram, JabRef, ILSpy, OpenUtau |
-| .NET and classic Windows programs | ShareX, ScreenToGif, Greenshot, HandBrake, Notepad++, 7-Zip, WinSCP, PuTTY, Rufus, SumatraPDF, IrfanView, Everything, WinDirStat, foobar2000, AIMP, MPC-HC, Rainmeter, ImageGlass, AutoHotkey |
-| Others | Git for Windows (Git Bash, Git CMD, Git GUI), Blender 5.3 (Vulkan), Zoom (up to the login page), Zotero, LocalSend |
+| Qt, GTK, Java, Avalonia | VLC, Krita, Inkscape, LibreOffice, Anki, MuseScore, Audacity 4, KeePassXC, qBittorrent, Telegram, CherryTree, JabRef, ILSpy, OpenUtau |
+| .NET and classic Windows programs | ShareX, ScreenToGif, Greenshot, HandBrake, Notepad++, 7-Zip, WinSCP, PuTTY, Rufus, SumatraPDF, IrfanView, Everything, WinDirStat, foobar2000, AIMP, MPC-HC, Rainmeter, ImageGlass, Mp3tag, HeidiSQL, AutoHotkey |
+| Others | Git for Windows (Git Bash, Git CMD, Git GUI), WezTerm, Thunderbird, Sublime Text, Blender 5.3 (Vulkan), Zoom (up to the login page), Zotero, LocalSend |
 
 What did not go well:
 
@@ -130,6 +130,7 @@ What did not go well:
 | Rufus | Its window opens, but it cannot write USB sticks: the sandbox has no disks |
 | ScreenToGif | A thin black strip at the bottom of the window |
 | WinMerge | It runs, but its menu bar is blank |
+| PowerShell | Not included. Where an app opens a PowerShell prompt, such as the terminal of Visual Studio Code, it gets `cmd.exe` |
 | Windows Terminal | Does not start: it needs a part of Windows (`Windows.UI.Xaml`) that Wine does not have |
 | paint.net | Does not start: it needs Direct2D effects that Wine does not have |
 

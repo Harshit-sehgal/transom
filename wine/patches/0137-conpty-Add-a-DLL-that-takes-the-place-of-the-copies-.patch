@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:42:02 +0530
+Subject: [PATCH] conpty: Add a DLL that takes the place of the copies that
+ terminals bring, which need the console driver of Windows.
+
+
+diff --git a/configure.ac b/configure.ac
+index 31bac7fa28f2e4a4aee1f78cda4b1ee08e445f6e..c3a2f28a66eb05e6645ad6606ca60ad6817d1ea1 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2482,6 +2482,7 @@ WINE_CONFIG_MAKEFILE(dlls/comsvcs/tests)
+ WINE_CONFIG_MAKEFILE(dlls/concrt140)
+ WINE_CONFIG_MAKEFILE(dlls/concrt140/tests)
+ WINE_CONFIG_MAKEFILE(dlls/connect)
++WINE_CONFIG_MAKEFILE(dlls/conpty)
+ WINE_CONFIG_MAKEFILE(dlls/coremessaging)
+ WINE_CONFIG_MAKEFILE(dlls/coremessaging/tests)
+ WINE_CONFIG_MAKEFILE(dlls/credui)
+diff --git a/dlls/conpty/Makefile.in b/dlls/conpty/Makefile.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff02c95b3b2eddac36608a55caeb279b4c5d75b3
+--- /dev/null
++++ b/dlls/conpty/Makefile.in
+@@ -0,0 +1,5 @@
++MODULE    = conpty.dll
++
++SOURCES = \
++	conpty.spec \
++	main.c
+diff --git a/dlls/conpty/conpty.spec b/dlls/conpty/conpty.spec
+new file mode 100644
+index 0000000000000000000000000000000000000000..196af2d09e58bb86f7429ef5cac29957e0737d31
+--- /dev/null
++++ b/dlls/conpty/conpty.spec
+@@ -0,0 +1,15 @@
++@ stdcall ClearPseudoConsole(ptr) ConptyClearPseudoConsole
++@ stdcall ClosePseudoConsole(ptr) ConptyClosePseudoConsole
++@ stdcall ConptyClearPseudoConsole(ptr)
++@ stdcall ConptyClosePseudoConsole(ptr)
++@ stdcall ConptyClosePseudoConsoleTimeout(ptr long)
++@ stdcall ConptyCreatePseudoConsole(long long long long ptr)
++@ stdcall ConptyCreatePseudoConsoleAsUser(long long long long long ptr)
++@ stdcall ConptyPackPseudoConsole(long long long ptr)
++@ stdcall ConptyReleasePseudoConsole(ptr)
++@ stdcall ConptyReparentPseudoConsole(ptr long)
++@ stdcall ConptyResizePseudoConsole(ptr long)
++@ stdcall ConptyShowHidePseudoConsole(ptr long)
++@ stdcall CreatePseudoConsole(long long long long ptr) ConptyCreatePseudoConsole
++@ stdcall ReleasePseudoConsole(ptr) ConptyReleasePseudoConsole
++@ stdcall ResizePseudoConsole(ptr long) ConptyResizePseudoConsole
+diff --git a/dlls/conpty/main.c b/dlls/conpty/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b715220021e127a10759ff7b0b2c902c816b3da4
+--- /dev/null
++++ b/dlls/conpty/main.c
+@@ -0,0 +1,126 @@
++/*
++ * Pseudo consoles for programs that bring their own copy of them
++ *
++ * Copyright 2026 Harshit Sehgal
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Terminals ship conpty.dll and OpenConsole.exe from the Windows Terminal project. Those need the
++ * console driver of Windows; this conpty.dll uses the pseudo consoles of kernelbase instead. */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wincon.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(console);
++
++/* what an HPCON points to; the same as in kernelbase */
++struct pseudo_console
++{
++    HANDLE signal;
++    HANDLE reference;
++    HANDLE process;
++};
++
++HRESULT WINAPI ConptyCreatePseudoConsole( COORD size, HANDLE input, HANDLE output, DWORD flags, HPCON *ret )
++{
++    return CreatePseudoConsole( size, input, output, flags, ret );
++}
++
++HRESULT WINAPI ConptyCreatePseudoConsoleAsUser( HANDLE token, COORD size, HANDLE input, HANDLE output,
++                                                DWORD flags, HPCON *ret )
++{
++    if (token && token != INVALID_HANDLE_VALUE) FIXME( "ignoring token %p\n", token );
++    return CreatePseudoConsole( size, input, output, flags, ret );
++}
++
++HRESULT WINAPI ConptyResizePseudoConsole( HPCON handle, COORD size )
++{
++    return ResizePseudoConsole( handle, size );
++}
++
++HRESULT WINAPI ConptyClearPseudoConsole( HPCON handle )
++{
++    FIXME( "%p stub\n", handle );
++    return handle ? S_OK : E_INVALIDARG;
++}
++
++HRESULT WINAPI ConptyShowHidePseudoConsole( HPCON handle, BOOL show )
++{
++    TRACE( "%p %d\n", handle, show );
++    return handle ? S_OK : E_INVALIDARG;
++}
++
++HRESULT WINAPI ConptyReparentPseudoConsole( HPCON handle, HWND parent )
++{
++    TRACE( "%p %p\n", handle, parent );
++    return handle ? S_OK : E_INVALIDARG;
++}
++
++/* let the console end together with its last client */
++HRESULT WINAPI ConptyReleasePseudoConsole( HPCON handle )
++{
++    struct pseudo_console *pseudo_console = handle;
++
++    TRACE( "%p\n", handle );
++
++    if (!pseudo_console) return E_INVALIDARG;
++    if (pseudo_console->reference) CloseHandle( pseudo_console->reference );
++    pseudo_console->reference = NULL;
++    return S_OK;
++}
++
++void WINAPI ConptyClosePseudoConsoleTimeout( HPCON handle, DWORD timeout )
++{
++    struct pseudo_console *pseudo_console = handle;
++
++    TRACE( "%p %lu\n", handle, timeout );
++
++    if (!pseudo_console) return;
++    if (pseudo_console->signal) CloseHandle( pseudo_console->signal );
++    if (pseudo_console->process)
++    {
++        if (timeout) WaitForSingleObject( pseudo_console->process, timeout );
++        CloseHandle( pseudo_console->process );
++    }
++    if (pseudo_console->reference) CloseHandle( pseudo_console->reference );
++    HeapFree( GetProcessHeap(), 0, pseudo_console );
++}
++
++/* unlike the function of kernelbase, this one does not wait for the console to end */
++void WINAPI ConptyClosePseudoConsole( HPCON handle )
++{
++    ConptyClosePseudoConsoleTimeout( handle, 0 );
++}
++
++HRESULT WINAPI ConptyPackPseudoConsole( HANDLE process, HANDLE reference, HANDLE signal, HPCON *ret )
++{
++    struct pseudo_console *pseudo_console;
++
++    TRACE( "%p %p %p %p\n", process, reference, signal, ret );
++
++    if (!ret) return E_INVALIDARG;
++    *ret = NULL;
++    if (!(pseudo_console = HeapAlloc( GetProcessHeap(), 0, sizeof(*pseudo_console) ))) return E_OUTOFMEMORY;
++    pseudo_console->signal    = signal;
++    pseudo_console->reference = reference;
++    pseudo_console->process   = process;
++    *ret = pseudo_console;
++    return S_OK;
++}
+diff --git a/dlls/ntdll/unix/loadorder.c b/dlls/ntdll/unix/loadorder.c
+index 54d485a5b588ef3723d9fe1648ca61d10d387cea..0fb4347facd80a6e97f745119dcf6908de262db8 100644
+--- a/dlls/ntdll/unix/loadorder.c
++++ b/dlls/ntdll/unix/loadorder.c
+@@ -498,6 +498,7 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
+                                const struct pe_mapping_info *pe_mapping )
+ {
+     static const WCHAR prefixW[] = {'\\','?','?','\\'};
++    static const WCHAR conptyW[] = {'c','o','n','p','t','y',0};
+     enum loadorder ret = LO_INVALID;
+     const WCHAR *path = nt_name->Buffer;
+     unsigned int len = nt_name->Length / sizeof(WCHAR);
+@@ -533,6 +534,12 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
+         if (((ret = get_load_order_value( std_key, app_key, basename )) != LO_INVALID))
+             goto done;
+ 
++        if (!wcsicmp( basename, conptyW ))  /* the copies that programs bring need the console driver of Windows */
++        {
++            ret = LO_BUILTIN_NATIVE;
++            goto done;
++        }
++
+         if (!main_exe_loaded)  /* if loading the main exe, try native first */
+         {
+             ret = LO_NATIVE_BUILTIN;
