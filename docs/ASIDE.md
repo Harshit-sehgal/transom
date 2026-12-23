@@ -36,12 +36,14 @@ On 2026-12-23, Aside for Windows on Pop!_OS 24.04 (GNOME on Wayland, Intel and N
 - Links from Linux open as a new tab. Aside's own self-test of its computer-control helper passes.
 - An update from an older version folder, closed; for the open case, stock Chromium from one version to the next with the
   same installer.
+- Recording: a small Windows program recorded a test tone correctly with `"microphone": true`, and was refused with `false`.
 
-Not tested: video calls, passkeys, printing, extensions from the store, and long tasks of the assistant.
+Not tested: video calls, passkeys, extensions from the store, and long tasks of the assistant.
 
 ## What is different from Windows
 
 - **The assistant can control only what is in its own sandbox**, not your Linux programs.
+- **Printers are not visible** in the sandbox. Save the page as a PDF in Downloads and print that from Linux.
 - **HEVC video** does not play. Films that need hardware copy protection do not either.
 - **No Windows Hello, no TPM.** Passkeys stored in Windows are not available.
 - **The browser's own sandbox is not a barrier in Wine.** Please read [SECURITY.md](../SECURITY.md).

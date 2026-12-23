@@ -103,6 +103,7 @@ mean that every function was tried.
 - **Kernel drivers:** most antivirus programs, VPN clients with their own driver, and games with kernel anti-cheat.
 - **Windows Hello, TPM keys and hardware copy protection.** Films in 4K from streaming services, for example.
 - **Apps that exist only in the Microsoft Store** and check their licence there.
+- **Printing directly.** The sandbox hides the printers. Save as PDF in Downloads and print it from Linux.
 - **ARM computers.** The runtime is built for x86-64.
 
 For games, use Steam with Proton. It is made for them and Transom is not.
