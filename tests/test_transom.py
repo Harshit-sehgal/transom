@@ -1194,6 +1194,24 @@ class Run(Base):
                 T.cmd_run([app.name, '--', str(bad)])
             sb.assert_not_called()
 
+    def test_an_app_answers_to_the_name_it_was_installed_by(self):
+        """transom install notepad++ makes the app "notepad": transom run notepad++ has to find it"""
+        app = self.w.app('notepad', asked='npp.name', winget={'id': 'Notepad++.Notepad++', 'version': '8'},
+                         entries={'main': {'title': 'Notepad++', 'exe': 'C:\\app\\demo.exe'}})
+        self.w.app('other')
+        for name in ('notepad', 'notepad++', 'Notepad++', 'notepad++.notepad++', 'NPP.name'):
+            self.assertEqual(T.get([name, 'x'])[0].name, app.name, name)
+        for name in ('notepad--', 'note', '+++', '../notepad', ''):       # "remove" uses this too: nothing that is only like it
+            with self.assertRaises(SystemExit, msg=name) as cm:
+                T.get([name])
+            self.assertIn('not installed', str(cm.exception))
+        self.w.app('second', asked='notepad++')
+        with self.assertRaises(SystemExit) as cm:
+            T.get(['notepad++'])
+        self.assertIn('notepad, second', str(cm.exception))
+        self.w.app('broken').conf_file.write_text('{')
+        self.assertEqual(T.get(['notepad++.notepad++'])[0].name, 'notepad')
+
     def test_unknown_and_unfinished_apps(self):
         with self.assertRaises(SystemExit) as cm:
             T.cmd_run(['nothere'])

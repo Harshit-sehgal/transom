@@ -2257,6 +2257,7 @@ def cmd_install(args):
         use_recipe(conf, files[0], recipe)
     elif listed:
         conf.update(more)
+        conf['asked'] = files[0]
     elif not portable and kind != '.zip':
         import winget
         with contextlib.suppress(winget.CatalogueError, OSError):      # no network: "transom update" looks again
@@ -2280,13 +2281,27 @@ def cmd_install(args):
             warn(f'automatic updates are not on: {e.code}. Update by hand with: transom update {name}')
 
 
+def other_names(app):
+    """What the app is called outside Transom, as in "transom install notepad++", which makes the app "notepad"."""
+    try:
+        conf = app.conf
+    except SystemExit:      # app.json is damaged: "transom list" says so
+        return set()
+    names = [conf.get('asked'), (conf.get('winget') or {}).get('id'), *(e.get('title') for e in conf.get('entries', {}).values())]
+    return {n.lower() for n in names if n}
+
+
 def get(args):
     if not args:
         die('give the name of an app')
-    app = App(args[0])
-    if not app.conf_file.exists():
-        die(f'{args[0]} is not installed (see: transom list)')
-    return app, args[1:]
+    if NAME.fullmatch(args[0]) and (app := App(args[0])).conf_file.exists():
+        return app, args[1:]
+    found = [app for app in all_apps() if args[0].lower() in other_names(app)]
+    if len(found) > 1:
+        die(f'{plain(args[0])} is installed more than once. Give one of these names: ' + ', '.join(app.name for app in found))
+    if not found:
+        die(f'{plain(args[0])} is not installed (see: transom list)')
+    return found[0], args[1:]
 
 
 def cmd_run(args):
