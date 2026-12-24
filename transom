@@ -846,7 +846,7 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
     inside.mkdir(exist_ok=True, mode=0o700)
     lock = open(inside / 'lock', 'w')
     fifo = inside / 'fifo'
-    tries, told = 0, False
+    tries, told, holder = 0, False, None
     while tries < 50:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -860,6 +860,10 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
                 notify(f'{app.name} is being updated. It starts when that is done.')
             time.sleep(0.5)
             continue
+        with contextlib.suppress(OSError):      # another start had its turn: only one that does not let go makes the app busy
+            now = os.lstat(inside / 'pid').st_mtime_ns
+            if now != holder:
+                holder, tries = now, 0
         tries += 1
         if not wait:
             lock.close()
