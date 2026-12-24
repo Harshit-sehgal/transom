@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:32:20 +0530
+Subject: [PATCH] win32u: Let the procedure of an early window run with the DPI
+ awareness that the process sets later.
+
+ShareX 22 (Avalonia) makes a hidden window, sets the awareness of the process, and makes its main window from the
+procedure of the hidden one. That procedure ran as unaware for good, so the main window was scaled as one of an
+unaware program while its content was drawn for an aware one: it stayed white at any scaling but 100%.
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index e19bb64fe581da6341d7e1c8dbed0648fc2819cb..d9443ec09bd1daa6839ad223f66214281c52f332 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -3261,7 +3261,9 @@ UINT get_thread_dpi_awareness_context(void)
+ 
+     if (!info->client_info || !(context = info->client_info->dpi_context))
+         context = ReadNoFence( &dpi_context );
+-    return context ? context : NTUSER_DPI_UNAWARE;
++    /* The process may still choose. A window that is made before it does keeps the flag, so that its procedure
++     * runs with the choice, not unaware for good. */
++    return context ? context : NTUSER_DPI_UNAWARE | NTUSER_DPI_CONTEXT_FLAG_PROCESS;
+ }
+ 
+ DWORD get_process_layout(void)
