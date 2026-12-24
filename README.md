@@ -11,9 +11,9 @@ Transom installs and runs Windows apps on Linux, each one in its own sandbox, an
 
 It is an alternative to plain Wine, Bottles and similar tools. What is different:
 
-- **Apps that Wine cannot run.** The Wine in it has more than 130 changes of its own. They make the
-  [Aside](https://aside.com) browser run, and other apps that are built with WinUI 3 or packed as MSIX. They also repair
-  things in new versions of Firefox, Krita, ShareX, Git for Windows and others.
+- **Apps that Wine cannot run.** The Wine in it carries 149 patches on top of [wine-uwp](https://github.com/designgears/wine-uwp).
+  Together they make the [Aside](https://aside.com) browser run, and other apps that are built with WinUI 3 or packed as MSIX. They
+  also repair things in new versions of Firefox, Krita, ShareX, Git for Windows and others.
 - **Apps by name.** You do not look for installers. Transom reads the catalogue of Microsoft's `winget`, which has thousands of
   apps, downloads the installer from its publisher and checks it.
 - **The parts of Windows that an app needs.** WebView2, the Windows App SDK, .NET and Visual C++ runtimes are fetched from Microsoft
@@ -24,7 +24,9 @@ It is an alternative to plain Wine, Bottles and similar tools. What is different
 What is in it:
 
 - **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds
-  149 patches. [docs/ASIDE.md](docs/ASIDE.md) describes the ones that Aside needed.
+  149 patches. Most were made for Transom. Four of them bring in work from wine-ultimate, qwilight-linux and wine-pogue, among it the
+  graphics code that WinUI 3 windows need: [NOTICE.md](NOTICE.md) names the authors. [docs/ASIDE.md](docs/ASIDE.md) describes the
+  patches that Aside needed.
 - **A launcher** in Python with no dependencies outside the standard library. It gives every app its own Wine folder and
   its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox, adds it to the app menu, and installs updates.
 
@@ -158,6 +160,11 @@ Transom is young. It was developed on one laptop, so what happens on yours is wo
 try the app that keeps you on Windows, and [open an issue](https://github.com/Harshit-sehgal/transom/issues/new/choose) if it does not
 work. [CONTRIBUTING.md](CONTRIBUTING.md) says how to change the launcher or Wine, and the
 [issues](https://github.com/Harshit-sehgal/transom/issues) marked "help wanted" are a place to start.
+
+## How it was made
+
+Transom is written with heavy use of an AI tool, Claude Code. Commits and patches made with it say so in a `Co-Authored-By` line; some
+of the early Wine patches have no such line. The Wine project does not accept code written by AI, so do not send these patches to it.
 
 ## Build it yourself
 
