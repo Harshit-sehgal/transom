@@ -46,4 +46,5 @@ patch into your checkout of Transom, with the next free number:
 Open a pull request against `main`. The tests and `shellcheck` run by themselves. Contributions are under the licence of the part that they
 change: see [NOTICE.md](NOTICE.md).
 
-Parts of Transom were written with AI tools. You may use them too, if you understand and have tested what you send.
+Transom is written with heavy use of AI tools. You may use them too, if you understand and have tested what you send. The Wine project
+does not accept code written by AI: do not send patches from here to it.
