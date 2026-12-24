@@ -157,9 +157,9 @@ for important accounts or run a program that you do not trust.
 ## Help to make it better
 
 Transom is young. It was developed on one laptop, so what happens on yours is worth knowing. You can help without writing code:
-try the app that keeps you on Windows, and [open an issue](https://github.com/Harshit-sehgal/transom/issues/new/choose) if it does not
-work. [CONTRIBUTING.md](CONTRIBUTING.md) says how to change the launcher or Wine, and the
-[issues](https://github.com/Harshit-sehgal/transom/issues) marked "help wanted" are a place to start.
+try the app that keeps you on Windows, and [say how it went](https://github.com/Harshit-sehgal/transom/issues/new?template=report.yml),
+good or bad. [docs/TESTING.md](docs/TESTING.md) has the steps; they take about ten minutes. [CONTRIBUTING.md](CONTRIBUTING.md) says how to
+change the launcher or Wine, and the [issues](https://github.com/Harshit-sehgal/transom/issues) marked "help wanted" are a place to start.
 
 ## How it was made
 
