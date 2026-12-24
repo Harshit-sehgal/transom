@@ -9,6 +9,10 @@ Transom installs and runs Windows apps on Linux, each one in its own sandbox, an
     transom run krita                # or from the app menu
     transom update --all
 
+![Transom installs Notepad++ with one command and opens it. A Python file is written and saved there, and runs in the Linux terminal. Then WinMerge, IrfanView, ShareX, 7-Zip and HandBrake, each in its own sandbox](docs/demo.gif)
+
+Real recordings of Transom 0.2.1, with animation around them. The parts that are sped up say so; this installation took 24 seconds.
+
 It is an alternative to plain Wine, Bottles and similar tools. What is different:
 
 - **Apps that Wine cannot run.** The Wine in it carries 149 patches on top of [wine-uwp](https://github.com/designgears/wine-uwp).
