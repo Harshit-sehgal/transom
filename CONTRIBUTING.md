@@ -4,8 +4,8 @@ Reports, fixes and ideas are welcome. For a large change, open an issue first, s
 
 ## Report how an app behaves
 
-This is the most useful help, and needs no code. Install an app, use it, and
-[open an issue](https://github.com/Harshit-sehgal/transom/issues/new/choose) if something is wrong. Reports from AMD graphics cards, KDE,
+This is the most useful help, and needs no code. Follow [docs/TESTING.md](docs/TESTING.md) and
+[say how it went](https://github.com/Harshit-sehgal/transom/issues/new?template=report.yml), good or bad. Reports from AMD graphics cards, KDE,
 and distributions other than Ubuntu and Pop!_OS are especially useful, because Transom was developed on one laptop.
 
 Read `transom logs NAME` before you paste it: it can contain names of your files.

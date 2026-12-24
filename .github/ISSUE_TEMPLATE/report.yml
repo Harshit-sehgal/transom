@@ -1,0 +1,87 @@
+name: How an app went
+description: You tried a Windows app in Transom. Say how it went, good or bad. It takes two minutes.
+title: "App report: "
+body:
+  - type: input
+    id: app
+    attributes:
+      label: App and version
+      placeholder: Notepad++ 8.8
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How far did you get?
+      options:
+        - It works. I used it for real work
+        - It works, with small faults
+        - It opens, but something important is broken
+        - It opens. I did not try more
+        - It installs, but does not open
+        - It does not install
+    validations:
+      required: true
+  - type: textarea
+    id: did
+    attributes:
+      label: What did you do with it?
+      description: What worked, and what did not? For example, opened a file, saved it, closed the app and opened it again.
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution and version
+      placeholder: Fedora 45
+    validations:
+      required: true
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop
+      options:
+        - GNOME
+        - KDE Plasma
+        - COSMIC
+        - Cinnamon
+        - XFCE
+        - Hyprland, Sway or another tiling desktop
+        - Another one
+    validations:
+      required: true
+  - type: dropdown
+    id: session
+    attributes:
+      label: Wayland or X11?
+      description: "`echo $XDG_SESSION_TYPE` tells you."
+      options:
+        - Wayland
+        - X11
+        - I do not know
+    validations:
+      required: true
+  - type: dropdown
+    id: gpu
+    attributes:
+      label: Graphics card
+      multiple: true
+      options:
+        - AMD
+        - Intel
+        - NVIDIA
+        - Another one, or a virtual machine
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`transom --version` and `transom doctor`"
+      description: Read it first. It shows the path of your home folder, which has your user name in it.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: The end of `transom logs NAME`, if something went wrong
+      description: Read it first. It can contain names of your files.
+      render: text
