@@ -152,6 +152,13 @@ Downloads folder and, unless you isolate it, the X11 screen, where any program c
 [SECURITY.md](SECURITY.md) says what the sandbox stops and what it does not. Please read it before you use a browser
 for important accounts or run a program that you do not trust.
 
+## Help to make it better
+
+Transom is young. It was developed on one laptop, so what happens on yours is worth knowing. You can help without writing code:
+try the app that keeps you on Windows, and [open an issue](https://github.com/Harshit-sehgal/transom/issues/new/choose) if it does not
+work. [CONTRIBUTING.md](CONTRIBUTING.md) says how to change the launcher or Wine, and the
+[issues](https://github.com/Harshit-sehgal/transom/issues) marked "help wanted" are a place to start.
+
 ## Build it yourself
 
     scripts/build-wine                    # the runtime, in Docker; under half an hour on a fast laptop

@@ -3,8 +3,8 @@
 #   0000-wine-uwp-base.patch.xz   pristine Wine tarball -> the repository's first commit
 #   0001-....patch, 0002-...      one file per later commit up to REV (default HEAD), as git format-patch writes them
 #   TREE                          git tree id of REV, so fetch-wine --check can prove a rebuilt source tree is identical
-# SOURCE_REPO is only read. Author lines with an address that is not a placeholder become
-# "Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>".
+# SOURCE_REPO is only read. The maintainer's own commits (made as somebody@localhost, or under their name) are published as
+# "Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>". Other authors keep their line.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 src=${1:?usage: export-patches SOURCE_REPO [REV]} rev=${2:-HEAD}
@@ -39,10 +39,10 @@ git -C "$g" format-patch -q --start-number 1 --no-numbered --no-stat --no-signat
   --no-renames -o "$stage" "$base..src" >/dev/null
 git -C "$g" rev-parse "src^{tree}" > "$stage/TREE"
 
-# keep personal addresses out of the published series
+# keep the maintainer's personal address out of the published series, and everybody else's credit in it
 for f in "$stage"/0*.patch; do
   awk 'hdr == 0 && /^From: / { match($0, /<[^>]*>/); a = substr($0, RSTART + 1, RLENGTH - 2)
-         if (a !~ /@(example\.invalid|users\.noreply\.github\.com)$/) { print "From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>"; hdr = 2; next } }
+         if (a ~ /@localhost$/ || (/^From: "?Harshit Sehgal"? </ && a !~ /@users\.noreply\.github\.com$/)) { print "From: Harshit Sehgal <190010074+Harshit-sehgal@users.noreply.github.com>"; hdr = 2; next } }
        /^$/ { hdr = 1 } { print }' "$f" > "$f.new"
   cmp -s "$f" "$f.new" || echo "export-patches: author rewritten in $(basename "$f")" >&2
   mv "$f.new" "$f"
