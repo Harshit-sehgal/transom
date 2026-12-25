@@ -30,3 +30,36 @@ jobs:
         run: |
           scripts/build-wine --work "$RUNNER_TEMP/build" --cpus "$(nproc)" --mem 14g
           tar -C "$RUNNER_TEMP/build" -c runtime | zstd -3 -T0 -o /home/runner/rt.tar.zst
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/rt.tar.zst
+          key: rt-${{ hashFiles('wine/**', 'scripts/build-wine', 'shim/**') }}
+          fail-on-cache-miss: true
+      - name: Prepare
+        run: |
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -q >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract zstd gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 $(sed -n '/## Debian/,/## Fedora/p' docs/PACKAGES.md | grep -oE '(lib|gstreamer|unixodbc)[a-z0-9.+-]*') >/dev/null
+          mkdir -p /home/runner/lab/{dl,rt-old}; cd /home/runner/lab
+          tar -I zstd -xf ../rt.tar.zst; mv runtime rt-new
+          curl -fsSL https://github.com/Harshit-sehgal/transom/releases/download/v0.2.2/transom-runtime-0.2.2-x86_64.tar.zst | zstd -dc --long=27 | tar -x -C rt-old
+          curl -fsSL -o dl/7z.msi https://github.com/ip7z/7zip/releases/download/26.02/7z2602-x64.msi
+          curl -fsSL -o dl/pwsh.msi https://github.com/PowerShell/PowerShell/releases/download/v7.5.4/PowerShell-7.5.4-win-x64.msi
+          x86_64-w64-mingw32-gcc -O2 -static -o sync64.exe "$GITHUB_WORKSPACE/lab/sync.c"
+          i686-w64-mingw32-gcc -O2 -static -o sync32.exe "$GITHUB_WORKSPACE/lab/sync.c"
+          (setsid Xvfb :96 -noreset -screen 0 1280x800x24 >/dev/null 2>&1 &) ; uname -r; ls -la dl rt-new rt-old
+      - run: python3 lab/measure.py 5
+      - name: End to end and unit tests with ntsync on
+        if: always()
+        run: |
+          sudo modprobe ntsync; ls -l /dev/ntsync
+          mkdir -p ~/code/transom-build; ln -s /home/runner/lab/rt-new ~/code/transom-build/runtime
+          tests/e2e.sh; python3 -I -m unittest discover -s tests 2>&1 | tail -5
