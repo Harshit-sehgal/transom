@@ -1007,16 +1007,21 @@ def runtime_id():
     return ''
 
 
-def refresh_prefix(app):
-    """After the runtime was replaced, bring the prefix up to date with wineboot -u, which Wine does by itself when its
-    wine.inf is newer. The registry is copied first and put back if it fails, so that a failure leaves the old prefix."""
+def refresh_prefix(app, unseen=False):
+    """After the runtime was replaced, bring the prefix up to date with wineboot -u. The registry is copied first and put back
+    if it fails, so that a failure leaves the old prefix. unseen: without Wine's window that asks to wait"""
     conf, rid = app.conf, runtime_id()
     if not rid or conf.get('runtime') == rid or conf.get('installing'):
         return
     regs = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in ('system.reg', 'user.reg', 'userdef.reg')}
     regs = {f: d for f, d in regs.items() if d}
     print('Bringing the Windows environment up to date for the new Wine...', flush=True)
-    r = sandbox(app, 'wineboot -u && wineserver -w', net=False, wait=False, gui=False)
+    # Wine does the same by itself when this file does not have the time of its wine.inf, and wineboot -u would do it all again
+    try:
+        line = f'echo {int((RUNTIME / "share/wine/wine.inf").stat().st_mtime)} > "$WINEPREFIX/.update-timestamp"; wineboot -u && wineserver -w'
+    except OSError:
+        line = 'wineboot -u && wineserver -w'
+    r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if unseen else '') + line, net=False, wait=False, gui=False)
     if r is None:
         return      # the app is open: at its next start
     now = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in regs}
@@ -2580,6 +2585,45 @@ def cmd_menu(args):
             remove_menu(app)
 
 
+def cmd_prepare(args):
+    """For install.sh: do now what every app would else do at its first start with the new runtime, one app after the other, the
+    last used first. "_prepare stop" ends that after the app it is at. What is left is done at the start of the app, as ever"""
+    (BASE / 'cache').mkdir(parents=True, exist_ok=True)
+    with open(BASE / 'cache/prepare.lock', 'a+') as lock:
+        for _ in range(480 if args == ['stop'] else 1):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                lock.seek(0)
+                with contextlib.suppress(OSError, ValueError):
+                    pid = int(lock.read())
+                    if args == ['stop'] and b'_prepare' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                        os.kill(pid, signal.SIGTERM)
+                time.sleep(0.25)
+        else:
+            sys.exit(1)
+        if args == ['stop']:
+            return
+        stop = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        os.nice(10)
+
+        def used(app):
+            try:
+                return (app.dir / 'last-run.log').stat().st_mtime
+            except OSError:
+                return 0
+        for app in sorted(all_apps(), key=used, reverse=True):
+            if stop.is_set():
+                return
+            with contextlib.suppress(SystemExit, OSError):      # the app tries it again when it starts, and says what is wrong
+                refresh_prefix(app, unseen=True)
+
+
 def cmd_remove(args):
     yes = '--yes' in args
     app, _ = get([a for a in args if a != '--yes'][:1])
@@ -2792,7 +2836,7 @@ def cmd_import_winapp(args):
 def main(argv):
     cmds = {'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
-            'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu}
+            'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu, '_prepare': cmd_prepare}
     if argv[:1] in (['--version'], ['version']):
         return print(f'transom {VERSION}')
     if argv[:1] in (['--help'], ['-h'], ['help']) or argv[1:2] in (['--help'], ['-h']) and argv[0] in cmds:

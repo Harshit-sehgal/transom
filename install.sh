@@ -56,10 +56,19 @@ running() {
   return 1
 }
 refuse_if_running() {
-  local r
-  if r=$(running); then
-    die "an app is still running (process ${r%% *}: ${r#* }). Close it with 'transom stop NAME', then run this again."
-  fi
+  local r i
+  for i in {1..20}; do
+    # an earlier installation may still be at work on the apps: it stops after the one it is at
+    if [ -x "$base/lib/transom" ]; then TRANSOM_HOME=$base "$base/lib/transom" _prepare stop >/dev/null 2>&1 || true; fi
+    r=$(running) || return 0
+    case $r in *"/lib/transom _prepare "*) sleep 0.5 ;; *) break ;; esac # it had only just started
+  done
+  die "an app is still running (process ${r%% *}: ${r#* }). Close it with 'transom stop NAME', then run this again."
+}
+
+# The first start of each app with another runtime would take many seconds: that work is done now, while nobody waits for it.
+prepare_apps() {
+  TRANSOM_HOME=$base setsid "$base/lib/transom" _prepare </dev/null >/dev/null 2>&1 &
 }
 
 # ---- uninstall and rollback --------------------------------------------------------------------------------------
@@ -72,6 +81,7 @@ if [ "$mode" = rollback ]; then
   [ -d "$base/runtime.prev" ] && [ -d "$base/lib.prev" ] || die "no previous version to go back to"
   swap runtime
   swap lib
+  prepare_apps
   say "rolled back; the replaced versions are kept as runtime.prev and lib.prev (run --rollback again to undo)"
   exit 0
 fi
@@ -251,6 +261,7 @@ put runtime
 put lib
 ln -sfn "$base/lib/transom" "$bindir/transom"
 TRANSOM_HOME=$base "$base/lib/transom" _menu on || say "the menu entries of your apps could not be written again"
+prepare_apps
 say "installed Transom $version in $base"
 case ":$PATH:" in *":$bindir:"*) ;; *) say "add $bindir to your PATH to run 'transom'" ;; esac
 [ -d "$base/runtime.prev" ] && say "the previous version is kept for './install.sh --rollback'"
