@@ -2508,6 +2508,19 @@ def find_library(name):
                           stderr=subprocess.DEVNULL).returncode == 0
 
 
+def ntsync_check(dev='/dev/ntsync', modules='/lib/modules'):
+    """(level, text) about ntsync, the part of Linux (6.14 and later) that makes locks and events of Windows apps fast, or
+    None: this kernel does not have it"""
+    if os.path.exists(dev):
+        if not os.access(dev, os.R_OK):
+            return 'warn', f'{dev} cannot be read by you: apps run without the fast locks of the kernel'
+        return 'ok', f'fast locks of the kernel ({dev})'
+    if glob.glob(f'{modules}/{os.uname().release}/kernel/drivers/misc/ntsync.ko*'):
+        return 'warn', ('the kernel has fast locks for Windows apps (ntsync), but they are not switched on. To switch them on, now and at '
+                        'each start: echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf && sudo modprobe ntsync')
+    return None
+
+
 def doctor_checks():
     """[(level, text)]: level is ok, warn or fail"""
     out = []
@@ -2526,6 +2539,8 @@ def doctor_checks():
         add('ok', f'Wine runtime in {RUNTIME}')
     else:
         add('fail', f'the Wine runtime is missing: {RUNTIME}/bin/wine and wineserver. Put the runtime folder there.')
+    if check := ntsync_check():
+        add(*check)
     display, wayland = os.environ.get('DISPLAY', ''), os.environ.get('WAYLAND_DISPLAY')
     problem = display_problem({})
     if not problem:
