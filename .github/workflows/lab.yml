@@ -1,0 +1,32 @@
+name: ntsync lab (measurement only, never merge)
+on:
+  push:
+    branches: [claude/project-thread-bjuijt-ntsync-lab]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    steps:
+      - run: |
+          uname -r; nproc; ls -l /dev/ntsync /dev/kvm || true
+          grep -i ntsync /boot/config-$(uname -r) || true
+          find /lib/modules/$(uname -r) -name 'ntsync*'
+          sudo apt-get update -q >/dev/null; sudo apt-get install -y -q linux-modules-extra-$(uname -r) | tail -2 || true
+          sudo modprobe ntsync && ls -l /dev/ntsync
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/rt.tar.zst
+          key: rt-${{ hashFiles('wine/**', 'scripts/build-wine', 'shim/**') }}
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-wine --work "$RUNNER_TEMP/build" --cpus "$(nproc)" --mem 14g
+          tar -C "$RUNNER_TEMP/build" -c runtime | zstd -3 -T0 -o /home/runner/rt.tar.zst
