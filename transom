@@ -1614,9 +1614,15 @@ def show_progress():
 
 # ---- apps of the winget catalogue (lib/winget.py)
 
-def catalogue(max_age=4 * 3600):
+def catalogue(max_age=4 * 3600, wait=10, enough=0):
     import winget
-    return winget.Catalogue(BASE / 'cache', max_age)
+    return winget.Catalogue(BASE / 'cache', max_age, wait, enough)
+
+
+def say_stale(cat):
+    if cat.stale:
+        hours = max(0, int(cat.age // 3600))
+        warn(f'the list of apps is {f"{hours // 24} days" if hours > 47 else f"{hours} hours"} old, and there is no newer one now ({cat.stale})')
 
 
 def reg_text(raw):
@@ -1881,7 +1887,7 @@ def entry_exists(app, e):
 
 def update_winget(app, state, quiet):
     import winget
-    cat = catalogue(3600)
+    cat = catalogue(3600, wait=None)
     if cat.stale:
         raise UpdateFailed(cat.stale)
     conf = app.conf
@@ -1945,6 +1951,7 @@ def pick_winget(name):
         cat = catalogue()
     except winget.CatalogueError as e:
         die(f'there is no file or recipe called {name}, and the winget catalogue cannot be read: {e}')
+    say_stale(cat)
     rows = cat.find(name)
     if len(rows) == 1:
         return cat, rows[0]
@@ -1958,9 +1965,11 @@ def cmd_search(args):
     if not args:
         die('give a word to look for')
     try:
-        rows = catalogue().search(args)
+        cat = catalogue(wait=4, enough=7 * 86400)       # a list of this week is good enough to look something up
+        rows = cat.search(args)
     except winget.CatalogueError as e:
         die(e)
+    say_stale(cat)
     for r in rows[:25]:
         print(plain(f'{r["id"]:44} {r["version"]:16} {r["name"]}'))
     if not rows:
@@ -2030,7 +2039,7 @@ def update_app(app, progress=None):
             try:
                 result = update_winget(app, state, progress is None)
                 if result[0] != 'waiting':
-                    update_parts(app, catalogue(3600))
+                    update_parts(app, catalogue(3600, wait=None))
             except (winget.CatalogueError, OSError, zipfile.BadZipFile) as e:
                 raise UpdateFailed(str(e))
             if result[0] in ('current', 'updated'):

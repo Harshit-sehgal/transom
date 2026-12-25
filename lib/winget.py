@@ -4,12 +4,15 @@ One small database lists every app with its newest version. Each step names the 
 of the version list, the version list that of the manifest, the manifest that of the installer. The database itself comes
 over HTTPS from Microsoft. It is downloaded whole, so no server learns which apps are looked for or installed.
 """
+import contextlib
 import hashlib
+import http.client
 import io
 import os
 import re
 import sqlite3
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -22,24 +25,55 @@ from pathlib import Path
 CDN = os.environ.get("TRANSOM_WINGET_URL") or "https://cdn.winget.microsoft.com/cache"
 AGENT = {"User-Agent": "transom-winget/1"}
 MAX_INDEX, MAX_TEXT, MAX_INSTALLER = 256 << 20, 16 << 20, 16 << 30
+RETRY = 600         # seconds until a download of the catalogue that failed is tried again
+FAILED = {}         # (server, file): (when, why) the last download of this process failed
 
 
 class CatalogueError(Exception):
     pass
 
 
-def _get(url, limit, headers=None, timeout=30):
+def _get(url, limit, headers=None, timeout=30, answered=None):
+    """The file at url, or None if it did not change. The timeout is for each step, not for all of it. answered: an Event for its start"""
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={**AGENT, **(headers or {})}), timeout=timeout) as r:
+            if answered:
+                answered.set()
             data = r.read(limit + 1)
+            if len(data) <= limit and r.length:
+                raise OSError("the connection ended early")
     except urllib.error.HTTPError as e:
         if e.code == 304:
             return None
         raise CatalogueError(f"the app catalogue answered with error {e.code}") from e
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         raise CatalogueError(f"network error: {e}") from e
     if len(data) > limit:
         raise CatalogueError("the app catalogue sent too much data")
+    return data
+
+
+def _get_soon(url, limit, headers, wait, whole):
+    """_get for a person who waits: no more than wait seconds until the answer starts, or, if whole, until all of it is there.
+    A thread does it, as looking up the server's name has no time limit, and each of its addresses is tried for the full timeout."""
+    got, answered, end = [], threading.Event(), time.monotonic() + wait
+
+    def work():
+        try:
+            got.append((_get(url, limit, headers, wait / 2, answered), None))
+        except CatalogueError as e:
+            got.append((None, e))
+        finally:
+            answered.set()
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    if answered.wait(wait):
+        t.join(max(0, end - time.monotonic()) if whole else None)
+    if not got:
+        raise CatalogueError(f"network error: {'the download takes' if answered.is_set() else 'no answer for'} more than {wait} seconds")
+    data, error = got[0]
+    if error:
+        raise error
     return data
 
 
@@ -218,17 +252,45 @@ def version_key(v):
 
 # ---------- the catalogue ----------
 
+def _mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def _touch(path):
+    with contextlib.suppress(OSError):      # without it the server is only asked again sooner
+        path.touch()
+
+
 class Catalogue:
-    def __init__(self, folder, max_age=4 * 3600):
-        """Open the local copy of the database, after getting a newer one if it is older than max_age seconds"""
+    def __init__(self, folder, max_age=4 * 3600, wait=None, enough=0):
+        """Open the local copy of the database, after getting a newer one if it is older than max_age seconds. wait: use the old
+        copy if the server does not answer for so many seconds; if the copy is younger than enough seconds, also if the
+        download is not over by then"""
         folder = Path(folder).absolute()
-        path = folder / "winget.db"
+        path, slow = folder / "winget.db", folder / "winget.slow"
         folder.mkdir(parents=True, exist_ok=True)
-        age = time.time() - path.stat().st_mtime if path.is_file() else None
+        self.age = age = self._age(path)        # seconds since it was the newest
         self.stale = None       # why the local copy could not be made new
         if age is None or age > max_age or age < 0:
+            hurry = bool(wait) and age is not None and 0 <= age < enough
+            when, why = FAILED.get((CDN, path), (0, None))
             try:
-                self._refresh(path, age)
+                if why and time.monotonic() - when < RETRY:     # the next app of "update --all" does not wait for it again
+                    raise CatalogueError(why)
+                if hurry and 0 <= time.time() - _mtime(slow) < RETRY:
+                    raise CatalogueError("network error: the download was too slow a few minutes ago")
+                start = time.monotonic()
+                try:
+                    self._refresh(path, wait if age is not None else None, hurry)
+                    self.age = 0
+                except CatalogueError as e:
+                    FAILED[CDN, path] = time.monotonic(), str(e)
+                    if hurry and time.monotonic() - start > wait / 4:
+                        _touch(slow)
+                    raise
             except CatalogueError as e:
                 if age is None:
                     raise
@@ -241,10 +303,22 @@ class Catalogue:
             raise CatalogueError(f"the app catalogue cannot be read ({e})") from e
 
     @staticmethod
-    def _refresh(path, age):
-        since = {"If-Modified-Since": formatdate(path.stat().st_mtime, usegmt=True)} if age and age > 0 else {}
-        data = _get(f"{CDN}/source2.msix", MAX_INDEX, since, timeout=60)
+    def _age(path):
+        """winget.checked is as old as the last answer "nothing is newer". The time of the database itself stays that of its
+        download: the next question to the server is what came after that."""
+        if not path.is_file():
+            return None
+        now = time.time()
+        age, checked = now - _mtime(path), now - _mtime(path.with_name("winget.checked"))
+        return min(age, checked) if checked >= 0 else age
+
+    @staticmethod
+    def _refresh(path, wait=None, whole=False):
+        url, made = f"{CDN}/source2.msix", _mtime(path)
+        since = {"If-Modified-Since": formatdate(made, usegmt=True)} if 0 < made < time.time() else {}
+        data = _get_soon(url, MAX_INDEX, since, wait, whole) if wait else _get(url, MAX_INDEX, since, timeout=60)
         if data is None:
+            _touch(path.with_name("winget.checked"))
             return
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -254,8 +328,12 @@ class Catalogue:
         except (zipfile.BadZipFile, KeyError, ValueError, zlib.error, NotImplementedError, RuntimeError) as e:
             raise CatalogueError(f"the app catalogue is damaged ({e})") from e
         tmp = path.with_name(f".{path.name}.{os.getpid()}")
-        tmp.write_bytes(db)
-        os.replace(tmp, path)
+        try:
+            tmp.write_bytes(db)
+            os.replace(tmp, path)
+        except OSError as e:
+            tmp.unlink(missing_ok=True)
+            raise CatalogueError(f"cannot save the app catalogue ({e})") from e
 
     def _rows(self, where, args, limit=200):
         q = f"select id, name, moniker, latest_version, arp_min_version, hash from packages p where {where} limit {limit}"
