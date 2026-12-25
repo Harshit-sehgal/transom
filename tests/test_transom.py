@@ -1801,6 +1801,46 @@ class Updates(Base):
         self.assertEqual(app.conf['runtime'], T.runtime_id())
         self.assertIn('updated', (app.prefix / 'system.reg').read_text())
 
+    def test_refresh_does_not_let_wine_do_it_twice(self):
+        app, inf = self.w.app(), self.w.base / 'runtime/share/wine/wine.inf'
+        inf.write_text('a newer wine.inf')
+        os.utime(inf, (1234567890.9, 1234567890.9))
+        T.refresh_prefix(app)
+        self.assertEqual((app.prefix / '.update-timestamp').read_text(), '1234567890\n')
+        self.assertEqual((app.data / 'calls.log').read_text().count('wineboot'), 1)
+
+    def test_prepare_brings_all_apps_up_to_date(self):
+        names, inf = ('a', 'b', 'c', 'half', 'odd'), self.w.base / 'runtime/share/wine/wine.inf'
+        apps = {n: self.w.app(n) for n in names}
+        apps['half'].save({**apps['half'].conf, 'installing': True})
+        (apps['a'].data / 'fail-boot').write_text('')
+        inf.write_text('a newer wine.inf')
+        apps['odd'].conf_file.write_text('no JSON')
+        r = self.w.cli('_prepare')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for n in 'bc':
+            self.assertEqual(apps[n].conf['runtime'], T.runtime_id())
+        for n in ('a', 'half'):     # at the next start
+            self.assertNotEqual(apps[n].conf['runtime'], T.runtime_id())
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+
+    def test_prepare_stops_after_the_app_it_is_at(self):
+        apps = [self.w.app(n) for n in 'ab']
+        for a in apps:
+            (a.dir / 'last-run.log').write_text('')
+        os.utime(apps[0].dir / 'last-run.log', (1, 1))       # b was used last: it comes first
+        (self.w.base / 'runtime/share/wine/wine.inf').write_text('a newer wine.inf')
+        wine = self.w.base / 'runtime/bin/wine'
+        wine.write_text(wine.read_text().replace('\n', '\ntouch "$HOME/started"; sleep 1\n', 1))
+        p = subprocess.Popen([str(LAUNCHER), '_prepare'], env=self.w.env)
+        end = time.time() + 20
+        while not (apps[1].home / 'started').exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+        self.assertEqual(p.wait(20), 0)
+        self.assertEqual(apps[1].conf['runtime'], T.runtime_id())
+        self.assertNotEqual(apps[0].conf['runtime'], T.runtime_id())
+
     def test_security_refresh_failure_puts_the_registry_back(self):
         app = self.w.app()
         (app.prefix / 'system.reg').write_text('GOOD REGISTRY')
