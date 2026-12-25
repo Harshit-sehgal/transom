@@ -5,10 +5,12 @@ of the version list, the version list that of the manifest, the manifest that of
 over HTTPS from Microsoft. It is downloaded whole, so no server learns which apps are looked for or installed.
 """
 import hashlib
+import http.client
 import io
 import os
 import re
 import sqlite3
+import ssl
 import struct
 import time
 import urllib.error
@@ -17,6 +19,7 @@ import urllib.request
 import zipfile
 import zlib
 from email.utils import formatdate
+from errno import EDQUOT, ENOSPC
 from pathlib import Path
 
 CDN = os.environ.get("TRANSOM_WINGET_URL") or "https://cdn.winget.microsoft.com/cache"
@@ -367,6 +370,9 @@ def dependencies(x):
     return [i for i in ids if i and not re.match(r"Microsoft\.(VCRedist|DotNet\.Framework)\b", i, re.I)]
 
 
+OUTAGE = 75         # seconds without any progress until a download is given up
+
+
 def download(x, folder, progress=None):
     """Get the installer into folder and return its path. Its SHA-256 must be the one in the manifest. A download that was cut
     off goes on where it stopped."""
@@ -386,12 +392,13 @@ def download(x, folder, progress=None):
             return hashlib.file_digest(f, "sha256").hexdigest()
     if out.is_file() and digest(out) == sha:
         return out
-    for attempt in range(3):
-        have = part.stat().st_size if part.is_file() else 0
+    attempt, bad, pause, moved = 0, 0, 1, time.monotonic()
+    while True:
+        have = start = part.stat().st_size if part.is_file() else 0
         # some servers only answer a program that looks like a browser or like winget
         head = {"User-Agent": "winget-cli transom", **({"Range": f"bytes={have}-"} if have else {})}
         try:
-            with urllib.request.urlopen(urllib.request.Request(x["InstallerUrl"], headers=head), timeout=60) as r:
+            with urllib.request.urlopen(urllib.request.Request(x["InstallerUrl"], headers=head), timeout=30) as r:
                 have = have if r.status == 206 else 0
                 size = int(r.headers.get("Content-Length") or 0) + have
                 if size > MAX_INSTALLER:
@@ -414,18 +421,27 @@ def download(x, folder, progress=None):
         except urllib.error.HTTPError as e:
             if e.code == 416:       # the part is as long as the file or longer
                 part.unlink(missing_ok=True)
-            if attempt == 2 or e.code in (401, 403, 404, 410):
+            attempt += 1
+            if attempt == 3 or e.code in (401, 403, 404, 410):
                 raise CatalogueError(f"{urllib.parse.urlsplit(x['InstallerUrl']).hostname} answered with error {e.code}") from e
             continue
-        except (OSError, ValueError) as e:
-            if attempt == 2:
+        except ValueError as e:
+            raise CatalogueError(f"network error: {e}") from e
+        except (OSError, http.client.HTTPException) as e:
+            # the connection dropped: as long as each new one brings something, or comes back soon, the download goes on
+            if have > start:
+                moved, pause = time.monotonic(), 1
+            hopeless = isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError) or getattr(e, "errno", 0) in (ENOSPC, EDQUOT)
+            if hopeless or time.monotonic() - moved > OUTAGE:
                 raise CatalogueError(f"network error: {e}") from e
+            time.sleep(pause)
+            pause = min(pause * 2, 10)
             continue
         if digest(part) == sha:
             os.replace(part, out)
             return out
         part.unlink()
-        if attempt:
+        bad += 1
+        if bad == 2:
             raise CatalogueError("the downloaded installer is not the one that the catalogue describes (its SHA-256 is another one). "
                                  "The publisher may have replaced it a short time ago: try again tomorrow")
-    raise CatalogueError("the download did not finish")

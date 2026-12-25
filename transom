@@ -1598,6 +1598,27 @@ class UpdateFailed(Exception):
     pass
 
 
+def keep_part(app):
+    """An installation failed, and its folder goes away: a download that was cut off stays for a week, for the next try. Both
+    folders are out of the reach of the apps, and the whole file is checked before it is used"""
+    kept = BASE / 'cache/parts'
+    with contextlib.suppress(OSError):
+        kept.mkdir(parents=True, exist_ok=True)
+        for f in kept.iterdir():
+            if time.time() - f.stat().st_mtime > 7 * 86400:
+                f.unlink()
+        for f in app.updates.glob('*.part'):
+            if f.is_file() and f.stat().st_size >= 1 << 20:
+                os.replace(f, kept / f.name)
+                warn(f'{(kept / f.name).stat().st_size >> 20} MB of the download are kept. Install the app again, and it goes on from there')
+
+
+def take_part(app, sha256):
+    with contextlib.suppress(OSError):
+        for f in (BASE / 'cache/parts').glob(f'{sha256[:16].lower()}.*'):
+            os.replace(f, app.updates / f.name)
+
+
 def show_progress():
     """A function that shows how far a download is, or None where nobody is looking"""
     if not sys.stderr.isatty():
@@ -1740,7 +1761,11 @@ def winget_get(app, cat, row, like=None):
         raise UpdateFailed(f'{row["id"]} has no installer that can be used here (only for ARM computers, or only from the Microsoft Store)')
     app.updates.mkdir(exist_ok=True)
     rm_any(app.updates / 'unpacked')
-    return manifest, x, lambda: winget.download(x, app.updates, show_progress())
+
+    def get_file():
+        take_part(app, x['InstallerSha256'])
+        return winget.download(x, app.updates, show_progress())
+    return manifest, x, get_file
 
 
 def framework_packages(path, folder):
@@ -1979,6 +2004,7 @@ def fetch_installer(app, recipe, update, progress=None):
         if f.suffix != '.part':     # a download that was cut off goes on where it stopped
             rm_any(f)
     app.updates.mkdir(exist_ok=True)
+    take_part(app, update.sha256)
     try:
         return Path(omaha.fetch(update, recipe, app.updates, progress))
     except (omaha.UpdateError, OSError) as e:
@@ -2251,6 +2277,7 @@ def cmd_install(args):
             log = BASE / f'install-{name}.log'
             os.replace(app.dir / 'last-run.log', log)
             warn(f'the log of this failed installation is {log}')
+        keep_part(app)
         delete_app(app)
         raise
     add_webview2(app, entries)
