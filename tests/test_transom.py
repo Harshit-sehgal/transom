@@ -323,6 +323,73 @@ class Pure(unittest.TestCase):
                 ranges = [[int(x, 16) for x in r.split('-')] for r in scan.split('|')[1].split()]
                 self.assertTrue(any(r[0] <= 0x1f600 <= r[-1] for r in ranges))
 
+    def make_fonts(self, faces, list_fails=False):
+        """make_fonts() on a computer with these fonts, as (family, index, variable, slant, weight, width, file).
+        Returns what is made, name: file it is made of, and the fontconfig programs that were started."""
+        started = []
+
+        def run(command, **how):
+            started.append(command[0])
+            if command[0] == 'fc-list':
+                found = faces
+            else:
+                name = command[3].split(':')[0]
+                found = [f for f in faces if name in f[0].split(',')][:1] or [('Other', '0', 'False', '0', '80', '100', '/other.ttf')]
+            text = ''.join('\x1f'.join((*f[:6], '65536', f[6])) + '\x1e' for f in found)
+            return types.SimpleNamespace(stdout=text if how.get('text') else os.fsencode(text), returncode=int(list_fails and command[0] == 'fc-list'))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(T, 'BASE', Path(d)), mock.patch.object(T.subprocess, 'run', run), \
+                mock.patch.object(T.shutil, 'which', lambda tool: tool), mock.patch.object(T.Path, 'is_file', lambda p: False), \
+                mock.patch.object(T.Path, 'read_bytes', lambda p: b'\0\1\0\0' + os.fsencode(p)), \
+                mock.patch.object(T, 'rename_font', lambda data, family, style: data[4:]):
+            T.make_fonts()
+            made = {p.stem: os.readlink(p) if p.is_symlink() else os.fsdecode(p.open('rb').read()) for p in (Path(d) / 'fonts').iterdir()}
+            first, started[:] = started[:], []
+            T.make_fonts()
+        return made, first, started
+
+    def test_make_fonts_starts_one_process(self):
+        # stand-ins that are not installed are looked for at every start of every app
+        self.assertEqual(self.make_fonts([]), ({}, ['fc-list'], ['fc-list']))
+        made, first, again = self.make_fonts([('Carlito', '0', 'False', '0', '80', '100', '/c.ttf')])
+        self.assertEqual((made['Calibri Regular'], first, again), ('/c.ttf', ['fc-list'], ['fc-list']))
+        # the user's own Arial is not linked, so it is looked for again
+        made, first, again = self.make_fonts([('Arial', '0', 'False', '0', '80', '100', '/home/u/.fonts/arial.ttf'),
+                                              ('Liberation Sans', '0', 'False', '0', '80', '100', '/l.ttf')])
+        self.assertEqual((made, first, again), ({}, ['fc-list'], ['fc-list']))
+
+    def test_make_fonts_nothing_missing(self):
+        every = [(names[-1], '0', 'False', '0', '80', '100', '/x.ttf') for names in T.FONTS.values()]
+        made, first, again = self.make_fonts(every)
+        self.assertEqual((len(made), set(made.values()), first, again), (42, {'/x.ttf'}, ['fc-list'], []))
+
+    def test_make_fonts_without_a_list(self):
+        made, first, _ = self.make_fonts([('Carlito', '0', 'False', '0', '80', '100', '/c.ttf')], list_fails=True)
+        self.assertEqual((made['Calibri Regular'], first.count('fc-list')), ('/c.ttf', 1))
+        self.assertGreater(first.count('fc-match'), 50)
+
+    def test_best_face(self):
+        def face(file, slant='0', weight='80', width='100', index='0', variable='False', version='65536', name='A B'):
+            return [name.replace(' ', '').split(','), index, variable, slant, weight, width, version, file]
+
+        def best(*faces):
+            return [T.best_face(faces, 'A B', w, s) for w, s in ((80, 0), (200, 0), (80, 100), (200, 100))]
+        four = [face('r'), face('b', weight='200'), face('i', '110'), face('z', '110', '200')]
+        self.assertEqual(best(*four), ['r', 'b', 'i', 'z'])
+        self.assertEqual(best(*reversed(four)), ['r', 'b', 'i', 'z'])
+        self.assertEqual(best(face('n', width='75'), face('x', weight='210'), *four, face('l', weight='50')), ['r', 'b', 'i', 'z'])
+        self.assertEqual(best(face('r')), ['r'] * 4)                        # as fontconfig does it
+        self.assertEqual(best(face('i', '100')), [None, None, 'i', 'i'])
+        self.assertEqual(best(face('b', weight='200')), [None, 'b', None, 'b'])
+        self.assertEqual(best(face('s', weight='180')), [None] * 4)
+        self.assertEqual(best(face('other', name='A B C')), [None] * 4)
+        self.assertEqual(best(face('r', name='甲,A B')), ['r'] * 4)         # a name for each language
+        self.assertEqual(best(face('c', index='1')), [None] * 4)            # a collection
+        self.assertEqual(best(face('v'), face('v', weight='[0 210]', variable='True'), face('v', weight='200', index='65536'))[:2], ['v', None])
+        self.assertEqual(best(face('old'), face('new', version='131072')), ['new'] * 4)
+        self.assertEqual(best(face('/home/a'), face('/usr/b'), face('/opt/c')), ['/usr/b'] * 4)
+        self.assertEqual(best(face('q', '', '', '', version=''), face('w', weight='81,5')), [None, 'w', None, 'w'])
+        self.assertEqual(best(face('q', '', '', '', version='')), [None] * 4)
+
     def test_app_names(self):
         for bad in ('../x', 'A b', '', '-x', '.x', 'x' * 41, 'a.b', 'a/b', 'é'):
             with self.assertRaises(SystemExit, msg=bad):

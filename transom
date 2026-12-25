@@ -301,31 +301,66 @@ def rename_font(data, family, style):
     return bytes(out)
 
 
+def font_faces(tool, pattern=':'):
+    """The fonts that fc-list (all) or fc-match (the best one) prints, as lists of texts. None if the command fails."""
+    fields = ('family', 'index', 'variable', 'slant', 'weight', 'width', 'fontversion', 'file')
+    if not shutil.which(tool):
+        return None
+    r = subprocess.run([tool, '-f', '\x1f'.join(f'%{{{f}}}' for f in fields) + '\x1e', pattern, *fields],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if r.returncode:
+        return None
+    faces = [line.split('\x1f') for line in os.fsdecode(r.stdout).split('\x1e')]     # fsdecode: a file name can be any bytes
+    return [[f[0].replace(' ', '').split(','), *f[1:]] for f in faces if len(f) == len(fields)]
+
+
+def best_face(faces, name, weight, slant):
+    """The file for a style of the font called name, or None. The choice is that of fontconfig: slant, then weight, then width,
+    then the newest. Like its 90-synthetic.conf, an upright font does for a missing italic and a lighter one for a missing bold."""
+    def far(text, wanted):      # a variable font has a range: [100 900]
+        # in some languages a number has a comma; a font without the number comes last
+        low, *high = [float(x) for x in text.strip('[]').replace(',', '.').split()] or [1e9]
+        return max(low - wanted, wanted - (high or [low])[0], 0)
+    faces = [f for f in faces if name.replace(' ', '') in f[0]]
+    if not faces:
+        return None
+    _, index, variable, has_slant, has_weight, _, _, file = min(faces, key=lambda f: (
+        far(f[3], slant), far(f[4], weight), far(f[5], 100), -float(f[6] or 0), not f[7].startswith('/usr/'), f[7], int(f[1] or 0)))
+    # not a file with several fonts in it and not a variable font: they cannot stand in for one font of Windows
+    if (index, variable) != ('0', 'False') or (has_slant != '0' and not slant):
+        return None
+    return file if not far(has_weight, weight) or (weight == 200 and far(has_weight, 0) <= 100) else None
+
+
 def make_fonts():
     """Fill BASE/fonts with the fonts in FONTS that this computer has no font for yet. Every sandbox sees that folder."""
     if not shutil.which('fc-match'):
         return
     dest = BASE / 'fonts'
     dest.mkdir(parents=True, exist_ok=True)
+    faces, asked = None, False
     for family, stand_ins in FONTS.items():
         for style in ('Regular',) if family.endswith(('Emoji', 'Symbol')) else ('Regular', 'Bold', 'Italic', 'Bold Italic'):
             out = dest / f'{family} {style}.ttf'
             if out.exists() and out.stat().st_size:     # a power cut can leave an empty file
                 continue
+            if not asked:       # once for all of them: a stand-in that is not installed is looked for at every start
+                faces, asked = font_faces('fc-list'), True
             for name in (family, *stand_ins):
                 weight, slant = 200 if 'Bold' in style else 80, 100 if 'Italic' in style else 0
-                r = ([name, '0', 'False', str(weight), '0', name] if name[0] == '/' and Path(name).is_file() else
-                     subprocess.run(['fc-match', '-f', '%{family}|%{index}|%{variable}|%{weight}|%{slant}|%{file}',
-                                     f'{name}:weight={weight}:slant={slant}'], capture_output=True, text=True).stdout.split('|', 5))
-                if (len(r) < 6 or name.replace(' ', '') not in r[0].replace(' ', '').split(',')
-                        or r[1:4] != ['0', 'False', str(weight)] or (r[4] != '0') != bool(slant)):
+                if name[0] == '/':
+                    file = name if Path(name).is_file() else None
+                else:       # without the list: ask for each one
+                    found = font_faces('fc-match', f'{name}:weight={weight}:slant={slant}') if faces is None else faces
+                    file = best_face(found or [], name, weight, slant)
+                if not file:
                     continue
                 if name == family:      # the real font is installed; a link, for FONT_FILES
-                    if r[5].startswith('/usr/') and r[5].lower().endswith('.ttf'):
+                    if file.startswith('/usr/') and file.lower().endswith('.ttf'):
                         out.unlink(missing_ok=True)
-                        out.symlink_to(r[5])
+                        out.symlink_to(file)
                     break
-                data = Path(r[5]).read_bytes()
+                data = Path(file).read_bytes()
                 if data[:4] != b'\0\1\0\0':
                     continue
                 tmp = out.with_suffix(f'.{os.getpid()}.tmp')
