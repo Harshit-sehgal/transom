@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests of lib/winget.py and of installing and updating apps from the winget catalogue. A small web server on this
 computer stands in for Microsoft's, with a catalogue made here; the installers are shell scripts for the fake Wine."""
-import contextlib, hashlib, http.server, io, json, os, sqlite3, struct, sys, threading, time, unittest, zipfile, zlib
+import contextlib, errno, hashlib, http.server, io, json, os, re, sqlite3, struct, sys, threading, time, unittest, zipfile, zlib
 from pathlib import Path
 from unittest import mock
 
@@ -203,6 +203,77 @@ class Catalogue(base.Base):
 
     def log(self, app):
         return (app.data / 'installer.log').read_text()
+
+    def lossy(self, size, cuts, ranges=True):
+        """An installer of size bytes whose server ends the connection at each of cuts. Returns (x, folder, bytes sent)"""
+        data, sent, cuts = os.urandom(1 << 16) * (size >> 16), [], list(cuts)
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                at = int(re.search(r'\d+', self.headers.get('Range') or '0')[0]) if ranges else 0
+                end = cuts.pop(0) if cuts else size
+                self.send_response(206 if at else 200)
+                self.send_header('Content-Length', str(size - at))
+                self.end_headers()
+                self.wfile.write(data[at:end])
+                sent.append(max(0, end - at))
+
+            def log_message(self, *a):
+                pass
+        s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (s.shutdown(), s.server_close()))
+        folder = self.w.root / 'dl'
+        folder.mkdir(exist_ok=True)
+        return {'InstallerSha256': hashlib.sha256(data).hexdigest(), 'InstallerUrl': f'http://127.0.0.1:{s.server_port}/x.exe', 'kind': 'exe'}, folder, sent
+
+    def test_download_goes_on_after_each_cut(self):
+        size = 8 << 20
+        x, folder, sent = self.lossy(size, [size * i // 8 for i in range(1, 8)])
+        with mock.patch.object(W.time, 'sleep'):
+            self.assertEqual(W.download(x, folder).stat().st_size, size)
+        self.assertEqual((len(sent), sum(sent)), (8, size))         # nothing twice
+
+    def test_download_gives_up_and_the_next_install_goes_on(self):
+        size = 8 << 20
+        x, _, sent = self.lossy(size, [size * 3 // 4, *[0] * 5])
+        app = self.w.app()
+        app.updates.mkdir()
+        with mock.patch.object(W, 'OUTAGE', 0.2), mock.patch.object(W.time, 'sleep', lambda s: threading.Event().wait(0.1)):
+            with self.assertRaises(W.CatalogueError):
+                W.download(x, app.updates)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            T.keep_part(app)
+        self.assertIn('6 MB of the download are kept', err.getvalue())
+        T.delete_app(app)
+        app = self.w.app()
+        app.updates.mkdir()
+        T.take_part(app, x['InstallerSha256'].upper())
+        sent.clear()
+        with mock.patch.object(W.time, 'sleep'):
+            W.download(x, app.updates)
+        self.assertEqual(sum(sent), size // 4)
+        self.assertEqual(list((self.w.base / 'cache/parts').iterdir()), [])
+
+    def test_download_that_can_not_go_on(self):
+        size = 4 << 20
+        x, folder, _ = self.lossy(size, [size // 2] * 99, ranges=False)     # it always starts again, and never gets further
+        with mock.patch.object(W, 'OUTAGE', 0.2), mock.patch.object(W.time, 'sleep', lambda s: threading.Event().wait(0.1)):
+            with self.assertRaises(W.CatalogueError):
+                W.download(x, folder)
+        with mock.patch.object(W.urllib.request, 'urlopen', side_effect=OSError(errno.ENOSPC, 'full')) as u:
+            with self.assertRaises(W.CatalogueError):
+                W.download(x, folder)
+        self.assertEqual(u.call_count, 1)
+
+    def test_old_parts_go_away(self):
+        kept, app = self.w.base / 'cache/parts', self.w.app()
+        kept.mkdir(parents=True)
+        (kept / 'old.part').write_text('')
+        os.utime(kept / 'old.part', (1, 1))
+        (kept / 'new.part').write_text('')
+        T.keep_part(app)
+        self.assertEqual([f.name for f in kept.iterdir()], ['new.part'])
 
     def test_find_and_search(self):
         self.s.add('Acme.Tool.de', '1.0', b'x', name='Tool (de)', moniker='tool')
