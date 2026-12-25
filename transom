@@ -1076,16 +1076,164 @@ def wants_d3dcompiler(root):
 CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 
 
+# Nearly all of a new prefix (600 MB) is copies of files of the runtime. The template of the last prefix that Wine made says which
+# file is where, and holds the few that are not in the runtime (5 MB). It is made before any program of an app has run, and
+# no sandbox sees it: an app cannot leave anything in it for the next one.
+
+def template_key():
+    """All that shapes a new prefix: a template made with something else is not used"""
+    zone = Path('/etc/localtime')
+    # every file of the runtime: a runtime that was repaired has the same wine.inf as the damaged one
+    files = sorted((str(f.relative_to(RUNTIME)), f.stat().st_size, f.stat().st_mtime_ns) for f in walk_files(RUNTIME))
+    return hashlib.sha256(repr((1, VERSION, str(RUNTIME), files, REG, os.path.realpath(zone), zone.read_bytes() if zone.is_file() else '',
+                                *(os.environ.get(k) for k in ('LANG', 'LC_ALL', 'TZ')))).encode()).hexdigest()
+
+
+def path_forms(app):
+    """The folder of the app as links and menu files have it, and as the registry has it, each with its mark in the template"""
+    return (str(app.dir), '@transom-app@'), (str(app.dir).replace('/', '\\\\'), '@transom-app-reg@')
+
+
+def fail(error):
+    raise error
+
+
+def save_template(app):
+    """Remember the prefix that Wine has just made for app. The caller holds the lock of the app: nothing runs in the prefix"""
+    # the registry would write other characters as numbers, and the path could not be found in it. On a full disk Wine leaves out
+    # files without a word: that must not become the pattern for all later apps
+    if not runtime_id() or not re.fullmatch(r'[A-Za-z0-9/._ +-]+', str(app.dir)) or free_space(app.dir) < 100 << 20:
+        return
+    twins, index, own = {}, {'key': template_key(), 'folders': [], 'links': {}, 'copies': {}, 'programs': []}, []
+    for f in walk_files(RUNTIME):
+        twins.setdefault((f.name.lower(), f.stat().st_size), []).append(f)
+    for top in (app.prefix, app.home):
+        for d, dirs, files in os.walk(top, onerror=fail):
+            index['folders'].append(str(Path(d).relative_to(app.dir)))
+            for f in (Path(d, n) for n in dirs + files):
+                name = str(f.relative_to(app.dir))
+                if f.is_symlink():
+                    index['links'][name] = os.readlink(f).replace(*path_forms(app)[0])
+                elif f.is_file():
+                    data = f.read_bytes()
+                    if f.stat().st_mode & 0o100:
+                        index['programs'].append(name)
+                    twin = next((t for t in twins.get((f.name.lower(), len(data)), ()) if t.read_bytes() == data), None)
+                    if twin:
+                        index['copies'][name] = str(twin.relative_to(RUNTIME))
+                    else:
+                        own.append((name, data))
+    cache = BASE / 'cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    with open(cache / 'prefix.lock', 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return      # another install is writing the same
+        tmp = cache / 'prefix.tmp'
+        try:
+            # no fsync, which could wait for the whole prefix on a slow disk: a zip shows by its checksums that a power cut hit it
+            with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+                for name, data in own:
+                    if b'\0' not in data:
+                        for path, mark in path_forms(app):
+                            data = data.replace(path.encode(), mark.encode())
+                    elif str(app.dir).encode() in data:
+                        continue        # fontconfig's list of the fonts in the app's own folder: it makes a new one
+                    z.writestr(name, data)
+                z.writestr('index.json', json.dumps(index))
+            tmp.replace(cache / 'prefix.zip')
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def renew_registry(text, msi):
+    """What Wine makes up for each new prefix, made up again: apps must not know each other by the same numbers or times.
+    msi: the old and the new name of the installer file that Wine keeps"""
+    import uuid
+    now, text = time.time(), text.replace(*('\\\\' + name for name in msi))
+    filetime = int((now + 11644473600) * 1e7)       # Windows counts from 1601
+    for old in set(re.findall(r'(?m)^"(?:MachineGuid|MachineId|ContainerId|VideoID)"="\{?([0-9a-f-]{36})\}?"$', text)):
+        text = text.replace(old, str(uuid.uuid4()))
+    text = re.sub(r'(?m)^"InstallDate"="\d{8}"$', time.strftime('"InstallDate"="%Y%m%d"'), text)
+    text = re.sub(r'(?m)^(\[.*\]) \d+$', rf'\g<1> {int(now)}', text)        # when each key was written
+    text = re.sub(r'(?m)^#time=[0-9a-f]+$', f'#time={filetime:x}', text)
+    return re.sub(r'(?m)(\\\\0065\] .*\n#time=.*\n@=hex\(ffff0010\):).*$',        # when each device was installed
+                  lambda m: m[1] + filetime.to_bytes(8, 'little').hex(','), text)
+
+
+def copy_file(src, dest):
+    """Copy a file to the open file dest. Where the file system can, they share the disk space until one of them changes"""
+    with open(src, 'rb') as s, dest as d:
+        left = os.fstat(s.fileno()).st_size
+        with contextlib.suppress(OSError):      # not between any two file systems
+            while left and (n := os.copy_file_range(s.fileno(), d.fileno(), left)):
+                left -= n
+        if left:
+            s.seek(d.seek(0, os.SEEK_END))
+            shutil.copyfileobj(s, d, 1 << 20)
+
+
+def use_template(app):
+    """Make the prefix from the template. False, with nothing left of it, if there is none that fits"""
+    import zlib
+    try:
+        with zipfile.ZipFile(BASE / 'cache/prefix.zip') as z:
+            index = json.loads(z.read('index.json'))
+            if index['key'] != template_key() or not re.fullmatch(r'[A-Za-z0-9/._ +-]+', str(app.dir)):
+                return False
+            for name in index['folders']:
+                (app.dir / name).mkdir(parents=True, exist_ok=True)
+            programs = set(index['programs'])
+            new = lambda name: open(app.dir / name, 'xb', opener=lambda p, flags: os.open(p, flags, 0o700 if name in programs else 0o600))
+            for name, twin in index['copies'].items():
+                copy_file(RUNTIME / twin, new(name))
+            msi = next((n.rsplit('/', 1)[1] for n in z.namelist() if re.search(r'/windows/Installer/[0-9a-f]+\.msi$', n)), '\0')
+            msi = msi, f'{int.from_bytes(os.urandom(2), "big"):x}.msi'
+            for name in z.namelist():
+                if name == 'index.json':
+                    continue
+                data = z.read(name)
+                if b'\0' not in data:
+                    for path, mark in path_forms(app):
+                        data = data.replace(mark.encode(), path.encode())
+                if name.endswith('.reg'):
+                    data = renew_registry(data.decode('latin-1'), msi).encode('latin-1')
+                with new(name.replace(*('/' + n for n in msi))) as f:
+                    f.write(data)
+            for name, target in index['links'].items():
+                (app.dir / name).symlink_to(target.replace(*path_forms(app)[0][::-1]))
+        return True
+    except (OSError, EOFError, ValueError, KeyError, zipfile.BadZipFile, zlib.error) as e:
+        for d in (app.prefix, app.home):
+            rm_any(d)
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        return False
+
+
 def new_prefix(app):
     print('Preparing a Windows environment...', flush=True)
-    for d in (app.home / 'Downloads', app.data, app.prefix):
-        d.mkdir(parents=True, exist_ok=True)
-    (app.dir / 'setup.reg').write_text(REG)
-    r = sandbox(app, f'wineboot -i; wine regedit /S {shlex.quote(str(app.dir / "setup.reg"))}; wineserver -w',
-                extra_ro=[app.dir / 'setup.reg'], net=False, gui=False)
-    (app.dir / 'setup.reg').unlink()
-    if r or not (app.prefix / 'system.reg').exists():
-        die(f'the Windows environment could not be made, see {app.dir}/last-run.log')
+    for d in (app.data, app.updates):
+        d.mkdir(exist_ok=True)
+    if not use_template(app):
+        for d in (app.home / 'Downloads', app.prefix):
+            d.mkdir(parents=True, exist_ok=True)
+        (app.dir / 'setup.reg').write_text(REG)
+        rm_any(app.inside / 'stopped')
+        r = sandbox(app, f'wineboot -i || touch ~/failed; wine regedit /S {shlex.quote(str(app.dir / "setup.reg"))}; wineserver -w',
+                    extra_ro=[app.dir / 'setup.reg'], net=False, gui=False)
+        (app.dir / 'setup.reg').unlink()
+        if r or not (app.prefix / 'system.reg').exists():
+            die(f'the Windows environment could not be made, see {app.dir}/last-run.log')
+        # a prefix that was not finished may do for this app, but not for all later ones
+        failed = (app.home / 'failed').exists() or (app.inside / 'stopped').exists()
+        rm_any(app.home / 'failed')
+        # it only makes the next install faster. The lock: "transom remove" may not take files away meanwhile
+        with contextlib.suppress(OSError, ValueError), open(app.inside / 'lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not failed and app.conf_file.exists():
+                save_template(app)
     conf = app.conf
     conf['runtime'] = runtime_id()
     app.save(conf)
@@ -2381,6 +2529,8 @@ def cmd_run(args):
 
 def cmd_exec(args):
     app, rest = get(args)
+    if app.conf.get('installing') and 'runtime' not in app.conf:    # new_prefix may still copy it for the template: no program may run yet
+        die(f'the Windows environment of {app.name} is not ready. Wait for the installation, or remove it ("transom remove {app.name} --yes")')
     r = sandbox(app, 'wine ' + shlex.join(rest), work=False)
     if app.joined:      # the app is open: the command runs in it, and what it prints goes to the log of that run
         print(f'{app.name} is open: the command was sent to it. Its output is in the log: transom logs {app.name}')
@@ -2404,6 +2554,8 @@ def cmd_list(_):
 
 def close_app(app):
     """Close the app as Windows does when it shuts down, so that it can save its settings. False if it is still open after that"""
+    with contextlib.suppress(OSError):      # for new_prefix: Wine ends without an error
+        (app.inside / 'stopped').touch()
     if send_line(app, 'wineboot -e -f; wineserver -k'):
         for _ in range(60):
             time.sleep(0.25)
