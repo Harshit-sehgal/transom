@@ -7,7 +7,7 @@ They use their own X display :96 (Xvfb) and a folder in ~/code/transom-test; the
 ~/.local/share/transom, ~/.wine or the real menu. Tests marked "security" fail when the fix they cover is taken out.
 """
 import atexit, configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
-import random, types, unittest, zipfile, zlib
+import random, re, shlex, types, unittest, zipfile, zlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import find_spec, module_from_spec, spec_from_loader
 from pathlib import Path
@@ -1611,6 +1611,136 @@ class Install(Base):
 
 @needs_bwrap
 @needs_x
+class Template(Base):
+    """The second prefix is made from what the first one left in cache/prefix.zip, not by Wine"""
+
+    def setUp(self):
+        super().setUp()
+        dll = self.w.base / 'runtime/lib/wine/x86_64-windows/fake.dll'
+        dll.parent.mkdir(parents=True)
+        dll.write_bytes(b'MZ\0' + b'dll' * 100000)
+        wine = self.w.base / 'runtime/bin/wine'
+        wine.write_text(FAKE_WINE.replace('-i) ', r"""-i) c="$WINEPREFIX/drive_c/windows"; mkdir -p "$c/system32" "$c/Installer"
+          cp "${0%/bin/wine}/lib/wine/x86_64-windows/fake.dll" "$c/system32/FAKE.dll"; echo msi > "$c/Installer/1a2b.msi"
+          mkdir -p "$WINEPREFIX/dosdevices"; ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"; ln -s "$HOME" "$WINEPREFIX/home"
+          printf '%s\n' '[Software\\Microsoft\\Cryptography] 1700000000' '#time=1da1500000000000' \
+              "\"MachineGuid\"=\"$(cat /proc/sys/kernel/random/uuid)\"" '"LocalPackage"="C:\\windows\\Installer\\1a2b.msi"' \
+              "\"Home\"=\"Z:$(echo "$HOME" | sed 's|/|\\\\|g')\"" > "$WINEPREFIX/system.reg"; exit 0
+          """))
+        self.zip = self.w.base / 'cache/prefix.zip'
+
+    def install(self, name):
+        """Install a program as app `name`, and return the app and whether Wine made its prefix"""
+        p = self.w.root / 'tool.exe'
+        p.write_bytes(PE_GUI)
+        r = self.w.cli('install', '--portable', str(p), '--name', name)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        app = T.App(name)
+        self.assertEqual((app.prefix / 'drive_c/windows/system32/FAKE.dll').stat().st_size, 300003)
+        calls = app.data / 'calls.log'
+        return app, calls.exists() and 'wineboot -i' in calls.read_text()
+
+    def test_second_prefix_is_the_same_but_for_its_identity(self):
+        (one, by_wine), (two, by_wine2) = self.install('one'), self.install('second')
+        self.assertEqual((by_wine, by_wine2), (True, False))
+        tree = lambda app: {re.sub('[0-9a-f]+[.]msi', 'X.msi', str(f.relative_to(app.dir))): f.is_symlink() or oct(f.stat().st_mode)
+                            for top in (app.prefix, app.home) for f in top.rglob('*') if not f.is_dir() and 'fontconfig' not in str(f)}
+        self.assertEqual(tree(one), tree(two))
+        dll = 'drive_c/windows/system32/FAKE.dll'
+        self.assertEqual((one.prefix / dll).read_bytes(), (two.prefix / dll).read_bytes())
+        self.assertFalse((two.prefix / dll).samefile(self.w.base / 'runtime/lib/wine/x86_64-windows/fake.dll'))    # an app may write in its own
+        self.assertEqual((os.readlink(two.prefix / 'home'), os.readlink(two.prefix / 'dosdevices/c:')), (str(two.home), '../drive_c'))
+        a, b = ((app.prefix / 'system.reg').read_text() for app in (one, two))
+        guid = lambda text: re.search('MachineGuid"="([0-9a-f-]{36})"', text)[1]
+        self.assertNotEqual(guid(a), guid(b))
+        self.assertNotIn(guid(a).encode(), b''.join(f.read_bytes() for f in T.walk_files(two.dir)))
+        self.assertIn('Z:' + str(two.home).replace('/', '\\\\'), b)
+        self.assertNotIn('one', b)
+        self.assertNotIn('1700000000', b)       # when its keys were written
+        self.assertIn(next((two.prefix / 'drive_c/windows/Installer').iterdir()).name, b)
+        self.assertEqual(two.conf['runtime'], T.runtime_id())
+
+    def test_a_template_that_does_not_fit_is_not_used(self):
+        self.assertTrue(self.install('a')[1])
+        good = self.zip.read_bytes()
+        dll = self.w.base / 'runtime/lib/wine/x86_64-windows/fake.dll'
+        for i, data in enumerate((b'', good[:len(good) // 2], good[:60] + bytes(200) + good[260:])):
+            self.zip.write_bytes(data)
+            self.assertTrue(self.install(f'damaged{i}')[1])
+            self.assertFalse(self.install(f'good{i}')[1])       # and there is a good one again
+        os.utime(dll, (1, 1))       # wine.inf is the same: a runtime that was repaired
+        self.assertTrue(self.install('b')[1])
+        with mock.patch.dict(self.w.env, TZ='Asia/Tokyo'):
+            self.assertTrue(self.install('c')[1])
+        self.assertEqual([f.name for f in self.zip.parent.iterdir() if f.name.startswith('prefix')].count('prefix.tmp'), 0)
+
+    def test_unfinished_prefix_is_no_template(self):
+        wine = self.w.base / 'runtime/bin/wine'
+        good = wine.read_text()
+        wine.write_text(good.replace('system.reg"; exit 0\n', 'system.reg"; exit 1\n'))
+        self.assertTrue(self.install('a')[1])
+        self.assertFalse(self.zip.exists())
+        self.assertFalse((T.App('a').home / 'failed').exists())
+        wine.write_text(good.replace('system.reg"; exit 0\n', 'system.reg"; touch "$d/running"; sleep 3; exit 0\n'))
+        p = subprocess.Popen([str(LAUNCHER), 'install', '--portable', str(self.w.root / 'tool.exe'), '--name', 'b'], env=self.w.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if (T.App('b').data / 'running').exists():
+                break
+            time.sleep(0.1)
+        r = self.w.cli('exec', 'b', 'x.exe')        # no program may run in a prefix that becomes the template
+        self.assertIn('not ready', r.stderr)
+        self.w.cli('stop', 'b')
+        p.wait()
+        self.assertFalse(self.zip.exists())
+
+    def test_full_disk_in_the_middle_leaves_nothing(self):
+        self.install('a')
+        with mock.patch.object(T, 'copy_file', side_effect=OSError(T.errno.ENOSPC, 'full')), mock.patch.object(T, 'sandbox') as wine, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            T.cmd_install(['--portable', str(self.w.root / 'tool.exe'), '--name', 'b'])
+        wine.assert_not_called()
+        self.assertFalse(T.App('b').dir.exists())
+
+    def test_the_sandbox_does_not_see_the_template(self):
+        app, _ = self.install('a')
+        self.assertTrue(self.zip.exists())
+        rc, out = self.w.sh(app, f'ls {shlex.quote(str(self.zip.parent))}; echo x > {shlex.quote(str(self.zip))}; true')
+        self.assertIn('No such file', out)
+        self.assertTrue(zipfile.is_zipfile(self.zip))
+
+    def test_prepare_makes_the_template_before_the_first_install(self):
+        for _ in range(2):      # the second time there is nothing to do
+            r = self.w.cli('_prepare')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            made = (self.w.base / 'cache/prefix.zip').stat().st_mtime_ns
+        self.assertEqual(made, (self.w.base / 'cache/prefix.zip').stat().st_mtime_ns)
+        self.assertEqual(list((self.w.base / 'apps').iterdir()), [])
+        app = T.App('first')
+        app.dir.mkdir()
+        app.save({'installing': True, 'entries': {}})
+        self.assertTrue(T.use_template(app))
+
+    def test_prepare_clears_away_what_was_cut_off(self):
+        d = self.w.base / 'apps/.template'
+        (d / 'prefix').mkdir(parents=True)
+        self.assertEqual(self.w.cli('list').stdout, '')
+        self.assertEqual(self.w.cli('_prepare').returncode, 0)
+        self.assertFalse(d.exists())
+        self.assertTrue((self.w.base / 'cache/prefix.zip').is_file())
+
+    def test_install_waits_for_a_template_that_is_coming(self):
+        (self.w.base / 'cache').mkdir(exist_ok=True)
+        lock = open(self.w.base / 'cache/template.lock', 'w')
+        T.fcntl.flock(lock, T.fcntl.LOCK_EX)
+        threading.Timer(0.5, lock.close).start()
+        start = time.monotonic()
+        T.template_coming()
+        self.assertGreater(time.monotonic() - start, 0.4)
+
+
+@needs_bwrap
+@needs_x
 class Updates(Base):
     def setUp(self):
         super().setUp()
@@ -1800,6 +1930,46 @@ class Updates(Base):
         self.assertIn('wineboot -u', (app.data / 'calls.log').read_text())
         self.assertEqual(app.conf['runtime'], T.runtime_id())
         self.assertIn('updated', (app.prefix / 'system.reg').read_text())
+
+    def test_refresh_does_not_let_wine_do_it_twice(self):
+        app, inf = self.w.app(), self.w.base / 'runtime/share/wine/wine.inf'
+        inf.write_text('a newer wine.inf')
+        os.utime(inf, (1234567890.9, 1234567890.9))
+        T.refresh_prefix(app)
+        self.assertEqual((app.prefix / '.update-timestamp').read_text(), '1234567890\n')
+        self.assertEqual((app.data / 'calls.log').read_text().count('wineboot'), 1)
+
+    def test_prepare_brings_all_apps_up_to_date(self):
+        names, inf = ('a', 'b', 'c', 'half', 'odd'), self.w.base / 'runtime/share/wine/wine.inf'
+        apps = {n: self.w.app(n) for n in names}
+        apps['half'].save({**apps['half'].conf, 'installing': True})
+        (apps['a'].data / 'fail-boot').write_text('')
+        inf.write_text('a newer wine.inf')
+        apps['odd'].conf_file.write_text('no JSON')
+        r = self.w.cli('_prepare')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for n in 'bc':
+            self.assertEqual(apps[n].conf['runtime'], T.runtime_id())
+        for n in ('a', 'half'):     # at the next start
+            self.assertNotEqual(apps[n].conf['runtime'], T.runtime_id())
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+
+    def test_prepare_stops_after_the_app_it_is_at(self):
+        apps = [self.w.app(n) for n in 'ab']
+        for a in apps:
+            (a.dir / 'last-run.log').write_text('')
+        os.utime(apps[0].dir / 'last-run.log', (1, 1))       # b was used last: it comes first
+        (self.w.base / 'runtime/share/wine/wine.inf').write_text('a newer wine.inf')
+        wine = self.w.base / 'runtime/bin/wine'
+        wine.write_text(wine.read_text().replace('\n', '\ntouch "$HOME/started"; sleep 1\n', 1))
+        p = subprocess.Popen([str(LAUNCHER), '_prepare'], env=self.w.env)
+        end = time.time() + 20
+        while not (apps[1].home / 'started').exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+        self.assertEqual(p.wait(20), 0)
+        self.assertEqual(apps[1].conf['runtime'], T.runtime_id())
+        self.assertNotEqual(apps[0].conf['runtime'], T.runtime_id())
 
     def test_security_refresh_failure_puts_the_registry_back(self):
         app = self.w.app()

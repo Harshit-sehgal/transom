@@ -28,6 +28,8 @@ and writes there only through `read_under`, `write_under`, `list_under` and `ext
 time, `O_NOFOLLOW`, regular files only, size limits), never through a plain `open`, `copy` or `rglob`.
 Its own files (`app.json`, `last-run.log`, icons, menu files, the updates folder) are in the app's folder but
 not mounted into the sandbox, so the app cannot replace them with links.
+The template for new Windows environments (`cache/prefix.zip`) is not mounted either. It is made before any program
+of an app has run, and each environment made from it gets its own `MachineGuid`, so that apps cannot recognise each other.
 
 ## Findings
 
