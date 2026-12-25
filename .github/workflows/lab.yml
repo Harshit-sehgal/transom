@@ -1,0 +1,32 @@
+name: end of an app lab (measurement only, never merge)
+on:
+  push:
+    branches: [claude/project-thread-bjuijt-winddown-lab]
+permissions: {}
+jobs:
+  race:
+    strategy: {fail-fast: false, matrix: {tree: [main, pr13], part: [1, 2]}}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: Prepare
+        run: |
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -q >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract zstd $(sed -n '/## Debian/,/## Fedora/p' docs/PACKAGES.md | grep -oE '(lib|gstreamer|unixodbc)[a-z0-9.+-]*') >/dev/null
+          mkdir -p ~/code/transom-build/runtime ~/h ~/m ~/r; chmod 700 ~/r; ln -s ~/code/transom-build/runtime ~/h/runtime
+          curl -fsSL https://github.com/Harshit-sehgal/transom/releases/download/v0.2.2/transom-runtime-0.2.2-x86_64.tar.zst | zstd -dc --long=27 | tar -x -C ~/code/transom-build/runtime
+          if [ ${{ matrix.tree }} = main ]; then cp -r lab /tmp/lab; git checkout -q origin/main; mkdir -p lab; cp /tmp/lab/* lab/; fi
+          (setsid Xvfb :96 -noreset -screen 0 1280x800x24 >/dev/null 2>&1 &); git log -1 --oneline
+      - run: tests/e2e.sh
+        if: matrix.part == 1
+      - name: Race
+        env: {DISPLAY: ':96'}
+        run: |
+          export TRANSOM_HOME=$HOME/h TRANSOM_MENU=$HOME/m XDG_RUNTIME_DIR=$HOME/r; unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY
+          curl -fsSL -o /tmp/putty.exe https://the.earth.li/~sgtatham/putty/latest/w64/putty.exe
+          ./transom install --portable /tmp/putty.exe --name putty
+          python3 lab/race.py ./transom $HOME/h 60
