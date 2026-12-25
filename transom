@@ -21,7 +21,8 @@ your home folder. Settings are in app.json in the app's folder: "share" (more fo
 "camera" and "microphone" (true lets the app use them; they are off unless you say so), "downloads" ("rw", "ro" or false),
 "network" (false: no network at all), "updates" (false: never update this app), "x11" ("isolated": the app gets its own X server, so it cannot watch the
 other windows or the keyboard), "notifications" (false), "hangwatch" (true writes C:\\hang-DATE.txt in the app's prefix
-when a window stops answering: what each thread was doing, for finding the bug). See docs/SECURITY-notes.md.
+when a window stops answering: what each thread was doing, for finding the bug), "ntsync" (false: without the fast locks
+of the kernel). See docs/SECURITY-notes.md.
 """
 import configparser, contextlib, errno, fcntl, glob, hashlib, json, mmap, os, re, select, shlex, shutil, signal, socket, stat, struct
 import subprocess, sys, tempfile, threading, time, types
@@ -520,7 +521,7 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
             cmd += ['--tmpfs', f'/etc/{d}']
     cmd += ['--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
             '--symlink', 'usr/sbin', '/sbin', '--ro-bind-try', '/usr/lib32', '/lib32', '--proc', '/proc', '--dev', '/dev']
-    for d in ['/dev/dri', '/dev/ntsync', *glob.glob('/dev/nvidia*'), *(glob.glob('/dev/video*') if conf.get('camera') is True else [])]:
+    for d in ['/dev/dri', *([] if conf.get('ntsync') is False else ['/dev/ntsync']), *glob.glob('/dev/nvidia*'), *(glob.glob('/dev/video*') if conf.get('camera') is True else [])]:
         cmd += ['--dev-bind-try', d, d]
     cmd += ['--tmpfs', '/tmp', '--tmpfs', '/run', '--tmpfs', '/home', '--perms', '0700', '--tmpfs', RUN]
     resolv = os.path.realpath('/etc/resolv.conf')
@@ -2508,6 +2509,19 @@ def find_library(name):
                           stderr=subprocess.DEVNULL).returncode == 0
 
 
+def ntsync_check(dev='/dev/ntsync', modules='/lib/modules'):
+    """(level, text) about ntsync, the part of Linux (6.14 and later) that makes locks and events of Windows apps fast, or
+    None: this kernel does not have it"""
+    if os.path.exists(dev):
+        if not os.access(dev, os.R_OK):
+            return 'warn', f'{dev} cannot be read by you: apps run without the fast locks of the kernel'
+        return 'ok', f'fast locks of the kernel ({dev})'
+    if glob.glob(f'{modules}/{os.uname().release}/kernel/drivers/misc/ntsync.ko*'):
+        return 'warn', ('the kernel has fast locks for Windows apps (ntsync), but they are not switched on. To switch them on, now and at '
+                        'each start: echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf && sudo modprobe ntsync')
+    return None
+
+
 def doctor_checks():
     """[(level, text)]: level is ok, warn or fail"""
     out = []
@@ -2526,6 +2540,8 @@ def doctor_checks():
         add('ok', f'Wine runtime in {RUNTIME}')
     else:
         add('fail', f'the Wine runtime is missing: {RUNTIME}/bin/wine and wineserver. Put the runtime folder there.')
+    if check := ntsync_check():
+        add(*check)
     display, wayland = os.environ.get('DISPLAY', ''), os.environ.get('WAYLAND_DISPLAY')
     problem = display_problem({})
     if not problem:
