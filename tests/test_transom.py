@@ -38,7 +38,8 @@ case "$1" in
       -u) if [ -e "$d/fail-boot" ]; then echo corrupt > "$WINEPREFIX/system.reg"; exit 1; fi
           echo updated >> "$WINEPREFIX/system.reg"; exit 0;;
     esac;;
-  regedit|msiexec|reg) exit 0;;
+  regedit) cp "$3" "$d/imported.reg"; exit 0;;
+  msiexec|reg) exit 0;;
   *hold.exe) job; rm -f "$d/quit"; touch "$d/running"; while [ ! -e "$d/quit" ]; do sleep 0.1; done; exit 0;;
   *.exe) if [ -f "$1" ] && [ "$(head -c4 "$1")" = 'MZ=1' ]; then job; sh "$@"; exit $?; fi;;
 esac
@@ -1800,6 +1801,36 @@ class Updates(Base):
         self.assertIn('wineboot -u', (app.data / 'calls.log').read_text())
         self.assertEqual(app.conf['runtime'], T.runtime_id())
         self.assertIn('updated', (app.prefix / 'system.reg').read_text())
+
+    def refresh_calls(self, app, inf):
+        (app.data / 'calls.log').unlink(missing_ok=True)
+        (self.w.base / 'runtime/share/wine/wine.inf').write_text(inf)
+        T.refresh_prefix(app)
+        self.assertEqual(app.conf['runtime'], T.runtime_id())
+        return (app.data / 'calls.log').read_text()
+
+    def test_the_search_for_controllers_is_off(self):
+        app = self.w.app()
+        add = r"reg add HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus /v Enable SDL /t REG_DWORD /d 0 /f"
+        calls = self.refresh_calls(app, 'a newer wine.inf').splitlines()        # an old prefix gets it with the new Wine
+        self.assertLess(calls.index('wineboot -u'), calls.index(add))
+        for value in ('"Enable SDL"=dword:00000001', '"enable sdl"=dword:00000001', '"Enable SDL"=dword:00000000'):
+            (app.prefix / 'system.reg').write_text('[System\\\\ControlSet001\\\\Services\\\\winebus] 1\n' + value + '\n')
+            self.assertNotIn('reg add', self.refresh_calls(app, 'newer still: ' + value + str(time.time())), value)
+
+        T.new_prefix(app)
+        self.assertIn('\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\winebus]\n"Enable SDL"=dword:00000000\n',
+                      (app.data / 'imported.reg').read_text())
+
+    def test_no_controller_reaches_the_sandbox(self):
+        """The reason why the search is off. If this has to change, see PADS"""
+        app = self.w.app()
+        for d in ('/dev/input', '/dev/hidraw0', '/dev/bus/usb'):
+            self.assertTrue(T.unsafe_share(d), d)
+        T.sandbox(app, f'ls /dev > {app.data}/dev')
+        seen = (app.data / 'dev').read_text().split()
+        self.assertIn('null', seen)
+        self.assertFalse([n for n in seen if n in ('input', 'bus', 'uinput', 'uhid') or n.startswith('hidraw')])
 
     def test_security_refresh_failure_puts_the_registry_back(self):
         app = self.w.app()
