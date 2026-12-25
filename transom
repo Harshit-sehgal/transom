@@ -584,6 +584,10 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
 # Runs in the sandbox: start the first program, then every program other "transom run" calls send, until the last
 # Windows program has ended. One sandbox for each prefix: two wineservers on one prefix would damage it.
 # The app can write to the fifo too: it gets a shell in its own sandbox, which it has anyway.
+# Left alone, the wineserver stays 3 seconds after the last program: -p0 ends it at once. Wine's explorer still stays a second, so
+# the server is there for the next program of a line. Not in a new prefix: a server that is there before Wine made drive_c leaves it
+# without C:\windows.
+# "transom-end" in the fifo: the server has ended. A program that came while it ended is starting a new one: then all goes on.
 INIT = r'''
 fifo=$XDG_RUNTIME_DIR/transom-fifo
 exec 9<>"$fifo"
@@ -592,13 +596,27 @@ if cd "$WINEPREFIX/drive_c/windows/Fonts" 2>/dev/null; then
     for f in tahoma tahomabd symbol webdings wingding; do link "$2/share/wine/fonts/$f.ttf" "$f.ttf"; done
     FONT_LINKS
     cd "$HOME"
+    wineserver -p0 9>&-
 fi
-( while IFS= read -r line <&9; do eval "$line" 9>&- & done ) &
+end() { wineserver -w; echo transom-end 1<>"$fifo"; }
+(
+    while IFS= read -r line <&9; do
+        if [ "$line" = transom-end ]; then
+            [ -n "$(jobs -pr)" ] || read -t 0 <&9 || break
+            ( { sleep 0.5; end; } 9>&- & )
+        elif [ -n "$line" ]; then
+            eval "$line" 9>&- &
+        fi
+    done
+) &
 loop=$!
-eval "$1" 9>&-
+exec 9>&-       # only the loop has the fifo now: when it ends, send_line fails, and a new start waits for its own sandbox
+eval "$1"
 status=$?
-wineserver -w 9>&-
-kill $loop
+# no program at all came to the server: it would wait for one for ever
+grep -qsvxE 'bash|bwrap|grep|wineserver' /proc/[0-9]*/comm || wineserver -k15
+end
+wait $loop
 exit $status
 '''.replace('FONT_LINKS', '; '.join(f'link "$HOME/.local/share/fonts/transom/{b}" {a}' for a, b in FONT_FILES.items()))
 
@@ -936,6 +954,8 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
             if fd is not None:
                 fd.close()
             stop_links.set()
+            with contextlib.suppress(OSError), open(os.open(inside / 'open', os.O_WRONLY | os.O_NONBLOCK), 'wb') as wake:
+                wake.write(b'\n')       # serve_links looks at stop_links every 0.3 seconds, or when something comes
             for p in (proxy, media, audio, xserver):
                 if p:
                     p.terminate()
