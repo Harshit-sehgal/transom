@@ -338,12 +338,13 @@ def make_fonts():
 
 
 NESTED_X = f'Install it: {get_package("xserver-xephyr", "xorg-x11-server-Xephyr", "xorg-server-xephyr", "xorg-x11-server-extra")}.'
+TEMPLATE = '.template'       # an app that lives only while it is made
 NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,39}')       # no dot: menu files are called transom-NAME.ENTRY.desktop
 
 
 class App:
     def __init__(self, name):
-        if not NAME.fullmatch(name):
+        if not NAME.fullmatch(name) and name != TEMPLATE:
             die(f'bad app name {name!r}: use 1 to 40 of a-z 0-9 _ - and start with a letter or digit')
         self.name, self.dir = name, APPS / name
         self.prefix, self.home, self.data = self.dir / 'prefix', self.dir / 'home', self.dir / 'data'
@@ -1217,7 +1218,45 @@ def use_template(app):
         return False
 
 
+def template_coming():
+    """Wait while make_template is at work: it has what this installation needs before Wine could make it once more"""
+    end = time.monotonic() + 90
+    with contextlib.suppress(OSError), open(BASE / 'cache/template.lock') as lock:
+        while time.monotonic() < end:
+            try:
+                return fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.1)
+
+
+def make_template():
+    """Before the first installation with this runtime: the prefix of an app that nobody sees, for save_template"""
+    app = App(TEMPLATE)
+    with open(BASE / 'cache/template.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with zipfile.ZipFile(BASE / 'cache/prefix.zip') as z:
+                if json.loads(z.read('index.json'))['key'] == template_key():
+                    return
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            pass
+        if app.dir.exists():        # one that was cut off
+            delete_app(app)
+        APPS.mkdir(parents=True, exist_ok=True)
+        APPS.chmod(0o700)
+        if free_space(APPS) < 2 * GIB:
+            return
+        app.dir.mkdir()
+        try:
+            app.save({'user': 'user', 'entries': {}, 'share': [], 'env': {}, 'block_hosts': [], 'installing': True})
+            new_prefix(app)
+        finally:
+            delete_app(app)
+
+
 def new_prefix(app):
+    if app.name != TEMPLATE:
+        template_coming()
     print('Preparing a Windows environment...', flush=True)
     for d in (app.data, app.updates):
         d.mkdir(exist_ok=True)
@@ -1226,7 +1265,7 @@ def new_prefix(app):
             d.mkdir(parents=True, exist_ok=True)
         (app.dir / 'setup.reg').write_text(REG)
         rm_any(app.inside / 'stopped')
-        r = sandbox(app, f'wineboot -i || touch ~/failed; wine regedit /S {shlex.quote(str(app.dir / "setup.reg"))}; wineserver -w',
+        r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if app.name == TEMPLATE else '') + f'wineboot -i || touch ~/failed; wine regedit /S {shlex.quote(str(app.dir / "setup.reg"))}; wineserver -w',
                     extra_ro=[app.dir / 'setup.reg'], net=False, gui=False)
         (app.dir / 'setup.reg').unlink()
         if r or not (app.prefix / 'system.reg').exists():
@@ -2586,8 +2625,8 @@ def cmd_menu(args):
 
 
 def cmd_prepare(args):
-    """For install.sh: do now what every app would else do at its first start with the new runtime, one app after the other, the
-    last used first. "_prepare stop" ends that after the app it is at. What is left is done at the start of the app, as ever"""
+    """For install.sh: do now what the first installation and every app at its first start with the new runtime would else do, one
+    app after the other, the last used first. "_prepare stop" ends that after the app it is at. What is left is done at the start of the app, as ever"""
     (BASE / 'cache').mkdir(parents=True, exist_ok=True)
     with open(BASE / 'cache/prepare.lock', 'a+') as lock:
         for _ in range(480 if args == ['stop'] else 1):
@@ -2611,6 +2650,9 @@ def cmd_prepare(args):
         lock.write(str(os.getpid()))
         lock.flush()
         os.nice(10)
+
+        with contextlib.suppress(SystemExit, OSError):
+            make_template()
 
         def used(app):
             try:

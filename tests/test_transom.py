@@ -1709,6 +1709,35 @@ class Template(Base):
         self.assertIn('No such file', out)
         self.assertTrue(zipfile.is_zipfile(self.zip))
 
+    def test_prepare_makes_the_template_before_the_first_install(self):
+        for _ in range(2):      # the second time there is nothing to do
+            r = self.w.cli('_prepare')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            made = (self.w.base / 'cache/prefix.zip').stat().st_mtime_ns
+        self.assertEqual(made, (self.w.base / 'cache/prefix.zip').stat().st_mtime_ns)
+        self.assertEqual(list((self.w.base / 'apps').iterdir()), [])
+        app = T.App('first')
+        app.dir.mkdir()
+        app.save({'installing': True, 'entries': {}})
+        self.assertTrue(T.use_template(app))
+
+    def test_prepare_clears_away_what_was_cut_off(self):
+        d = self.w.base / 'apps/.template'
+        (d / 'prefix').mkdir(parents=True)
+        self.assertEqual(self.w.cli('list').stdout, '')
+        self.assertEqual(self.w.cli('_prepare').returncode, 0)
+        self.assertFalse(d.exists())
+        self.assertTrue((self.w.base / 'cache/prefix.zip').is_file())
+
+    def test_install_waits_for_a_template_that_is_coming(self):
+        (self.w.base / 'cache').mkdir(exist_ok=True)
+        lock = open(self.w.base / 'cache/template.lock', 'w')
+        T.fcntl.flock(lock, T.fcntl.LOCK_EX)
+        threading.Timer(0.5, lock.close).start()
+        start = time.monotonic()
+        T.template_coming()
+        self.assertGreater(time.monotonic() - start, 0.4)
+
 
 @needs_bwrap
 @needs_x
