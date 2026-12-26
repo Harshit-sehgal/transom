@@ -868,6 +868,74 @@ class Sandbox(Base):
             time.sleep(0.05)
         self.assertTrue(Path(path).exists(), path)
 
+    def lingering_server(self, app, connect=''):
+        """A wineserver that is like the real one: it stays 3 seconds after the last program, or as long as -p says. The first program
+        starts it. connect: what a program does before that"""
+        (app.prefix / 'drive_c/windows/Fonts').mkdir(parents=True, exist_ok=True)
+        d = app.data
+        for name, text in (('wine', f'''{connect}
+                                touch {d}/used; [ -e {d}/server ] || echo 3 > {d}/server
+                                case "$1" in fail) exit 5;; esac
+                                sleep 0.3; echo "$1" >> {d}/ran'''),
+                           ('wineserver', f'''echo "$1" >> {d}/server-calls
+                                case "$1" in
+                                  -p*) echo "${{1#-p}}" > {d}/server;;
+                                  -k*) [ -e {d}/used ] || rm -f {d}/server;;
+                                  -w) [ -e {d}/server ] || exit 0
+                                      while [ ! -e {d}/used ]; do [ -e {d}/server ] || exit 0; sleep 0.1; done
+                                      sleep "$(cat {d}/server)"; touch {d}/ending; sleep 0.5; rm -f {d}/server {d}/used;;
+                                esac''')):
+            (self.w.base / 'runtime/bin' / name).write_text('#!/bin/sh\n' + textwrap.dedent(text) + '\n')
+
+    def test_sandbox_ends_soon_after_the_last_program(self):
+        app = self.w.app()
+        self.lingering_server(app)
+        start = time.monotonic()
+        self.assertEqual(T.sandbox(app, 'wine one; wine two; wine fail'), 5)      # the status of the line
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual((app.data / 'ran').read_text(), 'one\ntwo\n')
+
+    def test_new_prefix_gets_no_early_wineserver(self):
+        app = self.w.app()
+        self.lingering_server(app)
+        shutil.rmtree(app.prefix / 'drive_c/windows')
+        T.sandbox(app, 'wine one')
+        self.assertNotIn('-p', (app.data / 'server-calls').read_text())
+
+    def test_line_without_a_program_does_not_wait_for_ever(self):
+        app = self.w.app()
+        self.lingering_server(app)
+        t = threading.Thread(target=lambda: T.sandbox(app, 'cd /nowhere && wine one'), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+
+    def test_line_that_comes_while_the_wineserver_ends_is_not_lost(self):
+        """The real Wine waits up to a second for the old server to go, and then starts a new one"""
+        app = self.w.app()
+        self.lingering_server(app, f'[ ! -e {app.data}/ending ] || sleep 1')
+        t = threading.Thread(target=lambda: T.sandbox(app, 'wine one'))
+        t.start()
+        self.wait_for(app.data / 'ending')
+        self.assertTrue(T.send_line(app, 'wine two'))
+        t.join(20)
+        self.assertFalse(t.is_alive())
+        self.assertEqual((app.data / 'ran').read_text(), 'one\ntwo\n')
+
+    def test_security_end_line_from_the_app(self):
+        """The app can write the line that ends the loop of its sandbox. Then its sandbox takes no more lines, and that is all"""
+        app = self.w.app(entries={'a': {'title': 'A', 'line': 'echo transom-end > $XDG_RUNTIME_DIR/transom-fifo; wine C:\\\\hold.exe',
+                                        'icon': None, 'schemes': []}})
+        p = subprocess.Popen([str(LAUNCHER), 'run', 'demo', 'a'], env=self.w.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait_for(app.data / 'running')
+        end = time.time() + 5
+        while T.send_line(app, '') and time.time() < end:
+            time.sleep(0.05)
+        self.assertFalse(T.send_line(app, ''))
+        self.assertIsNone(p.poll())
+        T.lock_app(app).close()         # it can still be closed
+        p.wait(10)
+
     def test_security_fifo_lines(self):
         for bad in ('a\nb', 'a\x00b', 'a\rb'.replace('\r', '\x0d'), 'x' * 5000, 'a\x1bb'):
             with self.assertRaises(SystemExit, msg=repr(bad)):
