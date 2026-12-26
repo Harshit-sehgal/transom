@@ -20,7 +20,7 @@ jobs:
       - name: What the sandbox needs
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb fontconfig cabextract
+          sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb xserver-xephyr x11-utils fontconfig cabextract python3-gi dbus-daemon
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - run: python3 -I -m unittest discover -s tests -v
 
@@ -35,4 +35,19 @@ jobs:
           persist-credentials: false
       # shellcheck is part of the runner image
       # wine/checks holds throwaway probes of the developer's machine and is left out
-      - run: shellcheck -x --severity=warning install.sh scripts/* shim/xdg-open
+      - run: shellcheck -x --severity=warning install.sh scripts/* shim/xdg-open tests/e2e.sh
+
+  patches:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Reconstruct the pinned Wine tree
+        run: |
+          # Contributors add patches. The maintainer updates TREE when merging.
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then args+=(--check); fi
+          scripts/fetch-wine "${args[@]}" "$RUNNER_TEMP/wine-source"

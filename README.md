@@ -78,6 +78,10 @@ programs without an AppArmor profile; the installer and `doctor` tell you how to
 
 `transom --help` lists all of them.
 
+**Testing a different Wine build.** `transom runtime list` shows installed builds and the apps that depend on them.
+You can pin one app to a local build and keep a rollback copy. See [Runtime management and real-app tests](docs/RUNTIMES.md)
+for switching, recovery and importing local results with `transom compatibility`.
+
 **Your files.** An app sees your Downloads folder. A file that you open with `transom run NAME FILE` is visible too, but only that
 one file: some programs cannot save to it, because they write a new file beside it. To work on files elsewhere, add their
 folder to `"share"` (below).
