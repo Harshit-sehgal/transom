@@ -10,7 +10,7 @@ PROFILES = json.loads(Path(__file__).with_name('profiles.json').read_text())
 
 
 def rows(report):
-    if (not isinstance(report, dict) or report.get('schema') != 1 or
+    if (not isinstance(report, dict) or report.get('schema') not in (1, 2) or
             not re.fullmatch('[0-9a-f]{64}', str(report.get('build'))) or
             type(report.get('timestamp')) is not int or not 0 < report['timestamp'] < 10**10 or
             not isinstance(report.get('apps'), dict) or not report['apps']):

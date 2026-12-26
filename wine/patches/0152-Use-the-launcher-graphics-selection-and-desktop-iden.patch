@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Transom contributors <transom@example.invalid>
+Date: Sat, 26 Dec 2026 15:13:40 +0000
+Subject: [PATCH] Use the launcher graphics selection and desktop identity for
+ X11 and Wayland
+
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 9b6bcb5dbd672fc3469dac5324442a811f20b006..ef3086ac0adcd76668bd8cfa5b5182d238762729 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -436,7 +436,7 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
+ 
+     if (process_name)
+-        xdg_toplevel_set_app_id(surface->xdg_toplevel, process_name);
++        xdg_toplevel_set_app_id(surface->xdg_toplevel, getenv("TRANSOM_APP_ID") ?: process_name);
+ 
+     if (!NtUserInternalGetWindowText(surface->hwnd, text, ARRAY_SIZE(text)))
+         text[0] = 0;
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index dd9edc335eddf23b8701de68e1c5e51a437898cf..32cb747452a00bdae641c5621a262e4db140f2f9 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1178,7 +1178,7 @@ static void set_initial_wm_hints( Display *display, Window window )
+     if ((class_hints = XAllocClassHint()))
+     {
+         class_hints->res_name = process_name;
+-        class_hints->res_class = process_name;
++        class_hints->res_class = getenv("TRANSOM_APP_ID") ?: process_name;
+         XSetClassHint( display, window, class_hints );
+         XFree( class_hints );
+     }
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index a0aca7e94ac752297f6cb718818bbcdcce690a74..d2f2e6953387dbe1d3548a36c5ad573ee13e652d 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -1003,6 +1003,11 @@ static void load_graphics_driver( const WCHAR *driver, GUID *guid )
+     HMODULE module = 0;
+     HKEY hkey;
+     char error[80];
++    WCHAR graphics[16];
++    DWORD length = GetEnvironmentVariableW( L"TRANSOM_GRAPHICS", graphics, ARRAY_SIZE(graphics) );
++
++    if (!driver && length && length < ARRAY_SIZE(graphics) &&
++        (!wcscmp(graphics, L"x11") || !wcscmp(graphics, L"wayland"))) driver = graphics;
+ 
+     if (!driver)
+     {

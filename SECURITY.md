@@ -5,9 +5,9 @@ Transom runs Windows programs as your user, inside a sandbox made with bubblewra
 
 ## What an app cannot do
 
-- See your home folder: documents, SSH keys, passwords, other browsers' profiles, other Transom apps.
+- Browse your full home directory by default. Explicit file selections and folder grants are exceptions.
 - Write anywhere but its own folder, your Downloads folder and what you share with it.
-- Talk to the desktop's services. A filter lets through only desktop notices. Links to other programs and the media keys go
+- Access the full session bus. A filter lets through desktop notices when permitted. Links and media keys go
   through Transom, which accepts only `http`, `https` and `mailto` links.
 - Use the microphone or the camera, unless its setting allows it. Recipes can allow it: Aside's allows the microphone. An app
   with the microphone can also record what the computer plays.
@@ -27,6 +27,21 @@ These follow from how desktop Linux works. Each one has a setting in the app's `
   other Transom apps. `"network": false`.
 - **Use your printers**, only with `"printers": true`. The print system gives an app the same rights as you.
 - **Use the graphics driver directly**, which is a large piece of code.
+
+## Desktop permissions
+
+A Windows app can ask the host to show a file chooser. Treat the title, suggested filename and filters
+as untrusted. Existing folder selections use the permissions of their mounts.
+Outside those mounts, a selection requires the Documents portal and gives the app read and write access.
+Selecting a folder includes its contents. A file passed through Open With can join an existing session using the
+Documents portal. Permanent folder grants remain in effect until revoked. Avoid granting a parent
+folder of anything you want to keep read-only.
+
+Native Wayland connects the app directly to your compositor. Clipboard access and other protocols
+depend on that compositor. The launcher leaves out the filesystem X socket and Xauthority cookie
+in this mode. The network namespace still matters for abstract sockets.
+
+See [Desktop integration](docs/DESKTOP.md) for settings, defaults and fallback behavior.
 
 ## Browsers: read this
 
@@ -63,5 +78,3 @@ protect you if the release page itself is taken over: the release files are not 
 ## Report a problem
 
 Please report it privately through "Report a vulnerability" on the Security page of the GitHub repository, not in a public issue.
-
-Folder grants allow replacing or deleting files throughout the shared folder. Close the app before revoking access. See [Linux desktop integration](docs/DESKTOP.md).

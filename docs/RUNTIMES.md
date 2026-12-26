@@ -93,3 +93,8 @@ The local SQLite database records results by application, version, installer dig
 and test time. It accepts the shipped profiles. Import only reports you trust. An import never
 changes runtime selection, installs software or grants permissions. A pass describes only
 the steps listed. Keep the original JSON for measurements and detailed failure messages.
+
+Report schema 2 adds the display test list, warm launch samples and optional Weston timing.
+The local importer continues to read schema 1. Use `--wayland` for the compositor check and
+`--repeat 5` for five reopen samples. Comparisons warn when both reports have at least five
+samples and the median grew by more than 15%. Timing warnings alone do not fail a release.

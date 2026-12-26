@@ -24,3 +24,27 @@ def display():
         finally:
             proc.terminate()
             proc.wait()
+
+
+@contextlib.contextmanager
+def weston(run):
+    """Start a private compositor. Tests never talk to an existing Wayland desktop."""
+    import time
+    run.chmod(0o700)
+    name = 'transom-test'
+    proc = subprocess.Popen(['weston', '--backend=headless-backend.so', '--shell=kiosk-shell.so',
+                             '--socket=' + name, '--no-config', '--idle-time=0'],
+                            env={**os.environ, 'XDG_RUNTIME_DIR': str(run)})
+    try:
+        for _ in range(100):
+            if (run / name).is_socket():
+                yield name
+                return
+            if proc.poll() is not None:
+                break
+            time.sleep(.1)
+        raise RuntimeError('headless Weston did not start')
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=10)
