@@ -1168,6 +1168,27 @@ class Run(Base):
                 T.cmd_run([app.name, '--', bad])
             sb.assert_not_called()
 
+    def test_file_batch_resolves_downloads_once(self):
+        folder = self.w.home / 'Downloads'
+        other = self.w.home / 'Other'
+        other.mkdir()
+        app = self.w.app(share=[str(other)], desktop={'theme': 'off'})
+        files = [d / f'copy {i}.txt' for i, d in enumerate([folder, other] * 10)]
+        for path in files:
+            path.touch()
+        with mock.patch.object(T, 'downloads', wraps=T.downloads) as lookup, mock.patch.object(T, 'desktop_scheme') as scheme:
+            line, options = self.run_app(app, '--', *(p.as_uri() for p in files))
+            lookup.assert_called_once()
+            scheme.assert_not_called()
+        self.assertEqual(options['extra_rw'], [])
+        self.assertEqual(line.count('copy '), len(files))
+        files[-1].unlink()
+        outside = self.w.home / 'private.txt'
+        outside.touch()
+        files[-1].symlink_to(outside)
+        with self.assertRaisesRegex(SystemExit, 'outside the folder'):
+            T.cmd_run([app.name, '--', *(p.as_uri() for p in files)])
+
     def test_file_in_downloads_and_elsewhere(self):
         app = self.w.app()
         f = self.w.home / 'Downloads/doc.txt'

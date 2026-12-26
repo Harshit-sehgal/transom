@@ -117,6 +117,13 @@ glibc=$(run bash -c 'for f in /w/stage/opt/transom/bin/* /w/stage/opt/transom/li
   echo "mono_version=$MONO_VERSION"
   echo "glibc_min=$glibc"
   echo "arch=x86_64"
+  echo "desktop_api=2"
+  echo "native_picker=1"
+  echo "window_identity=1"
+  echo "graphics=1"
+  echo "wayland=1"
+  echo "clipboard=1"
+  echo "desktop_tray=1"
 } > "$rt/BUILD-INFO"
 python3 -I -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1]); import runtimes; print("build_id=" + runtimes.digest(pathlib.Path(sys.argv[2])))' "$here/lib" "$rt" >> "$rt/BUILD-INFO"
 
