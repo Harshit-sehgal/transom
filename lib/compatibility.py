@@ -9,12 +9,43 @@ import time
 PROFILES = json.loads(Path(__file__).with_name('profiles.json').read_text())
 
 
+def workflow_steps(profile):
+    return ['setup', 'doctor', 'install', 'first', 'reopen', 'stop', 'wayland', *profile['steps'], 'remove']
+
+
+def evidence(row, profile, desktop):
+    checks = row.get('checks')
+    if (not isinstance(checks, dict) or set(checks) != set(workflow_steps(profile)) or
+            any(s not in ('passed', 'failed', 'blocked', 'untested') for s in checks.values()) or
+            sorted(row['passed']) != sorted(k for k, v in checks.items() if v == 'passed')):
+        raise ValueError('invalid workflow checks')
+    required = checks.copy()
+    if 'weston' not in desktop and required.pop('wayland') != 'untested':
+        raise ValueError('unexpected Wayland result')
+    if (row['ok'] != all(v == 'passed' for v in required.values()) or
+            not row['ok'] and not any(v in ('failed', 'blocked') for v in required.values())):
+        raise ValueError('inconsistent test outcome')
+    metrics = {}
+    for key in ('first_ms', 'reopen_ms', 'join_ms', 'page_ready_ms', 'wayland_ms'):
+        if key in row:
+            value = row[key]
+            if type(value) not in (int, float) or not 0 <= value < 10**10:
+                raise ValueError('invalid timing')
+            metrics[key] = value
+    return checks, metrics
+
+
 def rows(report):
-    if (not isinstance(report, dict) or report.get('schema') not in (1, 2) or
-            not re.fullmatch('[0-9a-f]{64}', str(report.get('build'))) or
+    if (not isinstance(report, dict) or type(report.get('schema')) is not int or report['schema'] not in (1, 2, 3) or
+            not isinstance(report.get('build'), str) or not re.fullmatch('[0-9a-f]{64}', report['build']) or
             type(report.get('timestamp')) is not int or not 0 < report['timestamp'] < 10**10 or
             not isinstance(report.get('apps'), dict) or not report['apps']):
         raise ValueError('invalid compatibility report')
+    desktop = ['unknown']
+    if report['schema'] == 3 or report['schema'] == 2 and 'desktop' in report:
+        desktop = report.get('desktop')
+        if desktop not in (['xvfb'], ['xvfb', 'weston']):
+            raise ValueError('invalid lab desktop')
     for name, row in report['apps'].items():
         profile = PROFILES.get(name)
         if (not profile or not isinstance(row, dict) or
@@ -22,8 +53,19 @@ def rows(report):
                 type(row.get('ok')) is not bool or not isinstance(row.get('passed'), list) or
                 not all(isinstance(s, str) and re.fullmatch('[a-z_]+', s) for s in row['passed'])):
             raise ValueError('unknown profile or malformed test result')
+        checks, metrics = evidence(row, profile, desktop) if report['schema'] == 3 else ({}, {})
         yield (profile['id'], profile['version'], profile['sha256'], report['build'], report['timestamp'],
-               row['ok'], ', '.join(row['passed']))
+               row['ok'], ', '.join(row['passed']), '+'.join(desktop), json.dumps(checks), json.dumps(metrics))
+
+
+def describe(result):
+    app, version, build, ts, ok, steps, desktop, checks, metrics = result
+    checks = json.loads(checks)
+    detail = [f'{k}={v}' for k, v in checks.items() if v != 'passed']
+    detail.extend(f'{k}={v}' for k, v in json.loads(metrics).items())
+    status = 'passed' if ok else 'blocked' if 'blocked' in checks.values() else 'failed'
+    return (f'{app} {version}  {time.strftime("%Y-%m-%d", time.gmtime(ts))}  {build}  '
+            f'{desktop}  {status}  [{steps}] ' + ' '.join(detail)).rstrip()
 
 
 def command(base, args):
@@ -35,16 +77,19 @@ def command(base, args):
         raise ValueError('compatibility APP | compatibility import REPORT.json')
     base.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(base / 'compatibility.db') as db:
-        db.execute('''CREATE TABLE IF NOT EXISTS results (
+        db.execute('''CREATE TABLE IF NOT EXISTS results_v3 (
             id TEXT, version TEXT, installer TEXT, build TEXT, tested INTEGER, ok INTEGER, steps TEXT,
-            PRIMARY KEY (id, version, installer, build, tested))''')
+            desktop TEXT, checks TEXT, metrics TEXT,
+            PRIMARY KEY (id, version, installer, build, tested, desktop))''')
+        # Keep legacy data readable by earlier launchers as well.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='results'").fetchone():
+            db.execute("""INSERT OR IGNORE INTO results_v3
+                          SELECT id,version,installer,build,tested,ok,steps,'unknown','{}','{}' FROM results""")
         if values:
-            db.executemany('INSERT OR REPLACE INTO results VALUES (?,?,?,?,?,?,?)', values)
+            db.executemany('INSERT OR REPLACE INTO results_v3 VALUES (?,?,?,?,?,?,?,?,?,?)', values)
             return [f'Imported {len(values)} result(s)']
         query = args[0].lower()
         ident = PROFILES.get(query, {}).get('id', query)
-        found = db.execute('SELECT id,version,build,tested,ok,steps FROM results WHERE id=? COLLATE NOCASE '
-                           'ORDER BY tested DESC', (ident,))
-        return [f'{app} {version}  {time.strftime("%Y-%m-%d", time.gmtime(ts))}  {build}  '
-                f'{"passed" if ok else "failed"}  [{steps}]'
-                for app, version, build, ts, ok, steps in found] or ['No local test results']
+        found = db.execute('SELECT id,version,build,tested,ok,steps,desktop,checks,metrics FROM results_v3 '
+                           'WHERE id=? COLLATE NOCASE ORDER BY tested DESC', (ident,))
+        return [describe(row) for row in found] or ['No local test results']

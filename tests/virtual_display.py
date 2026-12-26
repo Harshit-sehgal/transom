@@ -11,7 +11,7 @@ def display():
     with os.fdopen(read, 'rb') as ready:
         try:
             # xwininfo may be the last X client between launches. A reset then
-            # replaces the socket while the sandbox is mounting it.
+            # can interrupt Wine connecting to the display.
             proc = subprocess.Popen(['Xvfb', '-displayfd', str(write), '-screen', '0', '1280x800x24',
                                      '-noreset', '-nolisten', 'tcp'], pass_fds=(write,))
         finally:
