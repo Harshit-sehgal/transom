@@ -544,6 +544,7 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
         if view.mount:
             cmd += ['--bind', view.mount, '/run/transom-documents']
     if '_backend' in conf:
+        env.update(conf.get('_status_files', {}))
         features = conf.get('_features', {})
         if features.get('graphics'):
             env['TRANSOM_GRAPHICS'] = conf['_backend']
@@ -602,6 +603,8 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
                 env['TRANSOM_PICKER'] = '1'
             elif conf.get('desktop', {}).get('file_picker') == 'native':
                 die('native file picker needs a shared folder or a working Documents portal')
+    if native and conf.get('_features', {}).get('clipboard'):
+        env['TRANSOM_SHARED'] = '\n'.join(str(p) for pair in pairs if not any(CONTROL.search(str(v)) for v in pair) for p in pair)
     for folder, path in desktop.known_folders(conf, unsafe_share):
         cmd += ['--bind', path, app.home / folder]
     for f in extra_ro:
@@ -748,6 +751,13 @@ def cmd_media(args):
     state, owner, parent = [None, '', '', ''], 0, os.getppid()
     V = GLib.Variant
 
+    status_item = None
+    if args[1:] == ['--desktop']:
+        from status import Status
+        icon = app.dir / f'icon-{slug(entry[0])}.png'
+        status_item = Status(app, bus, f'transom-{app.name}.{slug(entry[0])}',
+                             str(icon) if icon.is_file() else 'application-x-executable', read_under, send_line)
+
     def prop(name):
         if name == 'Metadata':
             m = {'mpris:trackid': V('o', '/transom/track'), 'xesam:title': V('s', state[1] or entry[1]['title'])}
@@ -770,6 +780,8 @@ def cmd_media(args):
         nonlocal state, owner
         if os.getppid() != parent:
             os._exit(0)
+        if status_item:
+            status_item.poll()
         try:    # the app can write anything here: no links, no pipes, not much of it
             fd = os.open(app.data / 'media', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with open(fd, 'rb') as f:
@@ -984,7 +996,15 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
         links.start()
         if conf.get('entries') and Path(f'{RUN}/bus').exists():
             rm_any(app.data / 'media')
-            media = subprocess.Popen([sys.executable, '-I', str(LAUNCHER), '_media', app.name], stdin=subprocess.DEVNULL,
+            if conf.get('_features', {}).get('desktop_tray') and conf.get('desktop', {}).get('tray') == 'on' and not work:
+                if desktop.gio_available():
+                    for key in ('tray', 'notice'):
+                        if key == 'notice' and conf.get('notifications') is False:
+                            continue
+                        rm_any(app.data / key)
+                        conf.setdefault('_status_files', {})['TRANSOM_' + key.upper()] = 'Z:' + str(app.data / key).replace('/', '\\')
+            shell_args = ['--desktop'] if conf.get('_status_files') else []
+            media = subprocess.Popen([sys.executable, '-I', str(LAUNCHER), '_media', app.name, *shell_args], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=child_dies_with_us)
         prog, pass_fds = seccomp_program(), []
         if prog:
@@ -2831,7 +2851,8 @@ def cmd_settings(args, permissions=False):
                     reasons.append('native picker requires runtime support, FileChooser and PyGObject')
             settings['effective'] = dict(display=display, file_picker=picker, features=features,
                                          documents=caps['documents'], permissions=desktop.permissions(conf),
-                                         reasons=reasons)
+                                         tray=settings['tray'] == 'on' and features['desktop_tray'] and
+                                         (RUN / 'bus').exists() and desktop.gio_available(), reasons=reasons)
         print(json.dumps(settings, indent=2))
         return
     with runtime_lock(app.dir, exclusive=True):

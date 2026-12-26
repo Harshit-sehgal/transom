@@ -159,6 +159,24 @@ class Desktop(base.Base):
         self.assertEqual(T.shlex.split(line), ['wine', 'x', '--flag', "Z:\\run\\transom-documents\\abc\\d'Artagnan & x"])
 
     @unittest.skipUnless(base.find_spec('gi'), 'no PyGObject')
+    def test_notification_filter(self):
+        from status import Status
+        from unittest.mock import Mock
+        bus = Mock()
+        notice = self.app.data / 'notice'
+        notice.write_bytes('Header'.ljust(64, '\0').encode('utf-16le') +
+                           '<b>example</b>'.ljust(256, '\0').encode('utf-16le'))
+        item = Status(self.app, bus, 'transom-demo.demo', 'demo', T.read_under, None)
+        item.poll()
+        item.poll()
+        bus.call.assert_called_once()
+        self.assertEqual(bus.call.call_args.args[4].unpack()[4], '&lt;b&gt;example&lt;/b&gt;')
+        self.app.save(dict(self.app.conf, notifications=False))
+        item = Status(self.app, bus, 'transom-demo.demo', 'demo', T.read_under, None)
+        item.poll()
+        bus.call.assert_called_once()
+
+    @unittest.skipUnless(base.shutil.which('dbus-run-session') and base.find_spec('gi'), 'needs a session bus and PyGObject')
     def test_chooser_protocol(self):
         code = base.textwrap.dedent('''
             from gi.repository import Gio, GLib

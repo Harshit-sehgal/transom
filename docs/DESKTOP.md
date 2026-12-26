@@ -2,8 +2,8 @@
 
 Use an installed app name in place of putty. Close the app before changing permissions or its display.
 The launcher and the Wine build can be upgraded separately. A runtime built from this tree advertises
-`desktop_api=2` in BUILD-INFO. Native picker, Wayland, graphics selection, and window identity
-capabilities are checked individually. Missing flags disable the corresponding feature.
+`desktop_api=2` in BUILD-INFO. Native picker, Wayland, graphics selection, window identity,
+clipboard and tray capabilities are checked individually. Missing flags disable the corresponding feature.
 Use `transom desktop show APP` to inspect configured settings and the capabilities of its selected runtime.
 
 ## Choose a display
@@ -101,12 +101,23 @@ Printer permission exposes the CUPS socket and its user-level controls. Camera p
 video devices. Recording uses Transom's existing sound filter. This version has no live screen-sharing
 bridge. The full session bus and PipeWire socket are never required for file dialogs.
 
-## Login
+## Login, tray and clipboard
 
     transom autostart enable putty
     transom autostart list
     transom autostart disable putty
-Only a user command creates the managed XDG autostart file. Removal cleans it up.
+    transom desktop set putty tray on
+
+Only a user command creates the managed XDG autostart file. Removal cleans it up. With tray enabled, a session bus
+and PyGObject, the media helper also publishes one StatusNotifierItem for an app's first visible tray
+icon. Host activation and context clicks go back to Wine. Wine's own tray remains available.
+Desktop shells vary in tray support. Notification balloons are plain text, deduplicated and limited
+to one every two seconds. The existing D-Bus notification permission still applies.
+
+The native Wayland driver supports plain text, HTML fragments, PNG and shared file lists. File
+translation uses Downloads and explicit shares. Dragging an unshared file grants no access. Use Open
+With for that file. Receiving a copy drop uses the core Wayland data device. Outgoing native drags,
+drag previews and compositor-specific clipboard protocols still need work.
 
 ## Verification
 
