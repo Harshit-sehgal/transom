@@ -130,7 +130,8 @@ def exercise(root, mount):
             view.close()
 
 
-def session(root, libexec):
+def session(root, libexec, runtime=None, gtk=False):
+    search = os.environ["PATH"]
     # No service directories, activation, systemd or inherited session addresses.
     address = 'unix:path=' + str(root / 'bus')
     config = root / 'bus.conf'
@@ -164,17 +165,33 @@ def session(root, libexec):
         if not mount.is_mount():
             raise RuntimeError('private Documents FUSE mount unavailable')
         exercise(root, mount)
+        if runtime:
+            if gtk:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import gtk_chooser
+                os.environ['PATH'] = search
+                env['TRANSOM_TEST_GTK_DISPLAY'] = gtk_chooser.start(stack, root, libexec, bus, running, wait_service)
+            # The inherited bus points only to our private daemon. Drop namespace
+            # capabilities before the launcher starts its normal sandbox.
+            subprocess.run(['setpriv', '--ambient-caps=-all', '--inh-caps=-all',
+                            sys.executable, '-IB', Path(__file__).with_name('picker.py'),
+                            runtime, 'x86_64'], check=True, timeout=150,
+                           env=dict(env, PATH=search, TRANSOM_TEST_ROOT=str(root), TRANSOM_TEST_PORTAL_ROOT=str(root)))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--libexec', type=Path, default=Path('/usr/libexec'))
+    parser.add_argument('--runtime', type=Path, help='also run Win32 file dialogs against the live Documents mount')
+    parser.add_argument('--gtk', action='store_true', help='drive a real GTK FileChooser on a private Xvfb')
     args = parser.parse_args()
+    if args.gtk and not args.runtime:
+        parser.error('--gtk requires --runtime')
     if not __debug__ or not os.getuid():
         sys.exit('Run as an unprivileged user with Python assertions enabled.')
     root = Path(tempfile.mkdtemp(prefix='tr-portal-', dir='/tmp'))
     try:
-        session(root, args.libexec.resolve())
+        session(root, args.libexec.resolve(), args.runtime.resolve() if args.runtime else None, args.gtk)
     finally:
         mount = root / 'doc'
         if mount.is_mount():

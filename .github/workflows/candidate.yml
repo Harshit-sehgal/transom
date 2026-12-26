@@ -10,7 +10,6 @@ on:
       - 'scripts/build-wine'
       - 'scripts/make-release'
       - 'scripts/unpack-candidate'
-      - 'tests/picker.*'
       - 'tests/clipboard.*'
   workflow_dispatch:
     inputs:

@@ -1,4 +1,5 @@
 """Run with python3 -I tests/picker.py RUNTIME. Needs MinGW and PyGObject."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ from test_transom import T, World
 
 class DialogTest(unittest.TestCase):
     def test_client(self):
+        address = os.environ.get('DBUS_SESSION_BUS_ADDRESS')
         w = World(self)
         app = w.app()
         (app.prefix / 'system.reg').unlink()
@@ -24,25 +26,50 @@ class DialogTest(unittest.TestCase):
         saved = shared / 'new é.txt'
         another.write_bytes(b'unchanged')
 
+        real_choose = T.documents.choose
+        screen = os.getenv('TRANSOM_TEST_GTK_DISPLAY') if os.getenv('TRANSOM_TEST_PORTAL_ROOT') else None
+        if screen:
+            import gtk_chooser
+            folder = w.home / 'Batch'
+            folder.mkdir()
+            multiple = [folder / 'one.txt', folder / 'two.txt']
+            for f in multiple:
+                f.touch()
+        else:
+            multiple = [original, another]
+
         def choose(bus, name, flags, suggestion, patterns, stopped):
             if len(calls) == 3:
                 self.assertEqual(suggestion, 'draft.txt')
             calls.append((flags, patterns))
-            return next(results)
+            targets = next(results)
+            if screen:
+                return gtk_chooser.select(real_choose, screen, targets, bus, name, flags, suggestion, patterns, stopped)
+            return targets
 
-        # Exercise the real sandbox bindings, request socket and path translation
-        # on a desktop with a chooser but no Documents FUSE mount.
+        # Keep FileChooser deterministic in both modes. In the live test no
+        # selected directory is mounted into the guest and all files need FUSE.
         from gi.repository import Gio
-        with (patch.object(T, 'RUNTIME', runtime),
-              patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent'),
-              patch.object(Gio, 'bus_get_sync', return_value=None),
-              patch.object(T.documents.Documents, 'call', side_effect=OSError('no Documents mount')),
-              patch.object(T.desktop, 'introspect', return_value='org.freedesktop.portal.FileChooser'),
-              patch.object(T.documents, 'choose', choose)):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(T, 'RUNTIME', runtime))
+            if not screen:
+                stack.enter_context(patch.object(T.desktop, 'introspect', return_value='org.freedesktop.portal.FileChooser'))
+            else:
+                stack.enter_context(patch.object(T.documents, 'PICKER_TIMEOUT', 12))
+            stack.enter_context(patch.object(T.documents, 'choose', choose))
+            if private := os.environ.get('TRANSOM_TEST_PORTAL_ROOT'):
+                self.assertEqual(address, 'unix:path=' + private + '/bus')
+                stack.enter_context(patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS=address))
+                self.assertTrue((Path(private) / 'doc').is_mount())
+                app.save(dict(app.conf, downloads=False, share=[]))
+            else:
+                stack.enter_context(patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent'))
+                stack.enter_context(patch.object(Gio, 'bus_get_sync', return_value=None))
+                stack.enter_context(patch.object(T.documents.Documents, 'call', side_effect=OSError('no Documents mount')))
             for arch in arches:
                 original.write_bytes(b'original')
                 saved.unlink(missing_ok=True)
-                results = iter([[original], [], [original, another], [saved]])
+                results = iter([[original], [], multiple, [saved]])
                 calls = []
                 exe = app.home / (arch + '.exe')
                 subprocess.run([arch + '-w64-mingw32-gcc', Path(__file__).with_suffix('.c'), '-o', exe,

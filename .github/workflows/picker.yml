@@ -1,0 +1,40 @@
+name: picker
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/picker.yml'
+      - 'lib/documents.py'
+      - 'tests/picker*'
+      - 'tests/portal_live.py'
+      - 'tests/gtk_chooser.py'
+      - 'wine/patches/0153-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dialogs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install compilers, sandbox and portal services
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential flex bison autoconf automake gettext \
+            gcc-mingw-w64 g++-mingw-w64 bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract \
+            python3-gi dbus-daemon libglib2.0-bin desktop-file-utils xdg-desktop-portal xdg-desktop-portal-gtk \
+            xdotool fuse3 zstd
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build only the picker against the matching stable runtime
+        run: tests/picker-runtime.sh "$RUNNER_TEMP/dialogs"
+      - name: Exercise 64-bit Windows dialogs on the real GTK and Documents portals
+        run: |
+          unshare --user --map-current-user --mount --propagation private --keep-caps \
+            /usr/bin/python3 -IB tests/portal_live.py --gtk --runtime "$RUNNER_TEMP/dialogs/runtime"
+      - name: Exercise x64 and x86 Windows dialogs with shared folders only
+        run: /usr/bin/python3 -IB tests/picker.py "$RUNNER_TEMP/dialogs/runtime" x86_64 i686

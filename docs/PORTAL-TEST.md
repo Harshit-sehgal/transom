@@ -26,5 +26,36 @@ edit, creation, replacement of the original with a temporary file, denial of
 an unshared neighbor, and failure to reopen either file after revocation. A
 successful run prints `PASS` and exits zero. Missing prerequisites fail the test.
 
-This exercises the broker and FUSE directly. The graphical chooser, Windows
-dialogs and desktop-specific behavior still need [desktop testing](DESKTOP.md).
+## Exercise Windows dialogs through GTK
+
+Install Xvfb, xdotool, the x86-64 MinGW compiler and xdg-desktop-portal-gtk.
+Choose a runtime with native picker support. A Windows application runs in its own
+sandbox with Downloads disabled and no shared folders. A second virtual X display
+hosts the GTK picker. The test opens and replaces a file, cancels Save As, selects
+two files, saves a new Unicode filename and checks the resulting bytes on Linux.
+
+```sh
+unshare --user --map-current-user --mount --propagation private --keep-caps \
+    /usr/bin/python3 -IB tests/portal_live.py --runtime /path/to/runtime --gtk
+```
+
+Omit `--gtk` to script the selection while still exercising Win32 dialogs and
+the Documents mount. For a system without FUSE, use
+`python3 -IB tests/picker.py /path/to/runtime x86_64` to check the shared-folder path.
+
+## Check a picker patch before building all of Wine
+
+The picker workflow builds the Unix bridge and both Windows DLLs from the
+pinned source tree. It combines them with a freshly unpacked copy of the matching
+stable Wine release in a new directory. It runs both the GTK test above and the
+shared-folder tests with 32-bit and 64-bit Windows clients. The 32-bit check
+requires a kernel with i386 compatibility and the i686 MinGW compiler.
+
+```sh
+tests/picker-runtime.sh /tmp/transom-picker-build
+python3 -IB tests/picker.py /tmp/transom-picker-build/runtime x86_64 i686
+```
+
+This test directory is disposable. Its mixed runtime is unsuitable for distribution.
+The candidate workflow still builds all of Wine before release. See
+[desktop testing](DESKTOP.md) for the remaining interactive checks.
