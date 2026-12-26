@@ -127,6 +127,7 @@ drag previews and compositor-specific clipboard protocols still need work.
     python3 -I tests/open_with.py /path/to/runtime
     python3 -I tests/picker.py /path/to/runtime x86_64
     python3 -I tests/clipboard.py /path/to/runtime
+    python3 -I tests/tray.py /path/to/runtime
     tests/e2e.sh --runtime /path/to/runtime --wayland --repeat 5 --output /tmp/transom.json
 
 The Windows probes require MinGW, PyGObject, Xvfb, xwininfo and bubblewrap. Omit the
@@ -138,6 +139,8 @@ architecture to also test the picker with i686 on a WoW64-capable machine.
   Save on the second window and checks both files on Linux.
 * The desktop tests use private D-Bus services to verify file chooser requests, file descriptor
   transfer and grant cleanup. The [FUSE test](PORTAL-TEST.md) checks the real portal in a disposable mount namespace.
+* The tray probe registers a watcher on a private session bus. It checks the Windows tooltip,
+  clicks the icon and requests its context menu. Both clicks must reach the Windows callback.
 * The clipboard probe needs KWin with its virtual backend, dbus-daemon, wl-copy and wl-paste.
   It sends text, HTML, PNG and file URIs to a Windows program and checks the echoed data on Linux.
   The clipboard belongs to the private compositor. The unshared neighbor must stay out of the result.

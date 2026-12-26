@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/picker.yml'
       - 'lib/documents.py'
+      - 'lib/status.py'
+      - 'tests/tray.*'
+      - 'wine/patches/0155-*'
       - 'tests/picker*'
       - 'tests/portal_live.py'
       - 'tests/gtk_chooser.py'
@@ -30,7 +33,7 @@ jobs:
             python3-gi dbus-daemon libglib2.0-bin desktop-file-utils xdg-desktop-portal xdg-desktop-portal-gtk \
             xdotool xclip fuse3 zstd
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Build only the picker against the matching stable runtime
+      - name: Build the picker and tray bridge against the matching stable runtime
         run: tests/picker-runtime.sh "$RUNNER_TEMP/dialogs"
       - name: Exercise 64-bit Windows dialogs on the real GTK and Documents portals
         run: |
@@ -38,3 +41,5 @@ jobs:
             /usr/bin/python3 -IB tests/portal_live.py --gtk --runtime "$RUNNER_TEMP/dialogs/runtime"
       - name: Exercise x64 and x86 Windows dialogs with shared folders only
         run: /usr/bin/python3 -IB tests/picker.py "$RUNNER_TEMP/dialogs/runtime" x86_64 i686
+      - name: Click a Windows tray icon through a private StatusNotifierWatcher
+        run: /usr/bin/python3 -IB tests/tray.py "$RUNNER_TEMP/dialogs/runtime"

@@ -45,7 +45,7 @@ the Documents mount. For a system without FUSE, use
 
 ## Check a picker patch before building all of Wine
 
-The picker workflow builds the Unix bridge and both Windows DLLs from the
+The picker workflow builds the Unix bridge, Windows dialog DLLs and Explorer from the
 pinned source tree. It combines them with a freshly unpacked copy of the matching
 stable Wine release in a new directory. It runs both the GTK test above and the
 shared-folder tests with 32-bit and 64-bit Windows clients. The 32-bit check
@@ -54,6 +54,7 @@ requires a kernel with i386 compatibility and the i686 MinGW compiler.
 ```sh
 tests/picker-runtime.sh /tmp/transom-picker-build
 python3 -IB tests/picker.py /tmp/transom-picker-build/runtime x86_64 i686
+python3 -IB tests/tray.py /tmp/transom-picker-build/runtime
 ```
 
 This test directory is disposable. Its mixed runtime is unsuitable for distribution.
