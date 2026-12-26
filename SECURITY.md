@@ -39,7 +39,8 @@ folder of anything you want to keep read-only.
 
 Native Wayland connects the app directly to your compositor. Clipboard access and other protocols
 depend on that compositor. The launcher leaves out the filesystem X socket and Xauthority cookie
-in this mode. The network namespace still matters for abstract sockets.
+in this mode. The network namespace still matters for abstract sockets. Tray icons, tooltips and
+desktop notifications can contain misleading text supplied by the app.
 
 See [Desktop integration](docs/DESKTOP.md) for settings, defaults and fallback behavior.
 

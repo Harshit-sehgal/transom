@@ -6,6 +6,7 @@ import shutil
 import subprocess
 
 OPTIONS = {
+    'tray': ('off', 'on'),
     'window_identity': ('off', 'on'),
     'display': ('auto', 'wayland', 'x11'),
     'file_picker': ('auto', 'native', 'wine'),
@@ -23,7 +24,7 @@ MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'app
 
 def features(metadata):
     return {key: metadata.get('desktop_api') == '2' and metadata.get(key) == '1'
-            for key in ('graphics', 'wayland', 'window_identity', 'native_picker')}
+            for key in ('graphics', 'wayland', 'window_identity', 'native_picker', 'clipboard', 'desktop_tray')}
 
 
 def wayland_socket(run):
