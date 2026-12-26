@@ -20,9 +20,14 @@ jobs:
       - name: What the sandbox needs
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb xserver-xephyr x11-utils fontconfig cabextract python3-gi dbus-daemon
+          sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb xserver-xephyr x11-utils fontconfig cabextract python3-gi dbus-daemon libglib2.0-bin desktop-file-utils gcc-mingw-w64-x86-64
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - run: python3 -I -m unittest discover -s tests -v
+
+      - name: Open, edit and save on the pinned stable runtime
+        run: |
+          scripts/fetch-stable "$RUNNER_TEMP/stable"
+          python3 -I tests/open_with.py "$RUNNER_TEMP/stable"
 
   shellcheck:
     runs-on: ubuntu-24.04

@@ -193,3 +193,5 @@ To add an app that updates itself through the same system as Chromium (Omaha 4),
 The launcher is LGPL-2.1-or-later. The runtime as a whole is LGPL-3.0-or-later. [NOTICE.md](NOTICE.md) lists every part and
 where it comes from. Transom is not affiliated with Aside, WineHQ, CodeWeavers or Microsoft. Please do not report problems
 with it to them.
+
+See [Linux desktop integration](docs/DESKTOP.md) for Open With, folder access and startup settings.

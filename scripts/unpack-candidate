@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# unpack-candidate DIST STABLE DEST. Exercise the shipped installer in a new
+# private home. Validate the extracted content, not only the build workspace.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+dist=$(realpath "${1:?usage: unpack-candidate DIST STABLE DEST}")
+stable=$(realpath "${2:?missing stable runtime}")
+dest=$(realpath "${3:?missing destination}")
+(cd "$dist" && sha256sum --strict -c SHA256SUMS)
+mkdir -m 700 "$dest"
+mkdir -m 700 "$dest/home" "$dest/run"
+export HOME="$dest/home" TRANSOM_HOME="$dest/base" TRANSOM_BIN="$dest/bin" TRANSOM_MENU="$dest/menu"
+export XDG_RUNTIME_DIR="$dest/run" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY
+bash "$dist/install.sh" --local "$dist"
+cmp "$dist/BUILD-INFO" "$TRANSOM_HOME/runtime/BUILD-INFO"
+"$TRANSOM_BIN/transom" --version
+python3 -IB - "$TRANSOM_HOME" "$stable" "$here/wine/patches/TREE" <<'PY'
+import sys
+from pathlib import Path
+
+base, stable, tree = map(Path, sys.argv[1:])
+sys.path.insert(0, str(base / 'lib/lib'))
+import runtimes
+
+candidate = base / 'runtime'
+metadata = runtimes.metadata(candidate)
+build = runtimes.validate(candidate)
+reference = runtimes.validate(stable)
+if metadata.get('build_id') != build or metadata.get('source_tree') != tree.read_text().strip():
+    sys.exit('candidate build ID or Wine source tree does not match the package')
+if build == reference:
+    sys.exit('migration requires distinct stable and candidate runtime builds')
+print(f'Verified migration pair {reference} -> {build}')
+PY
