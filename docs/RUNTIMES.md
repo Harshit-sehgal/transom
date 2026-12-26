@@ -83,7 +83,10 @@ appearance times and process-tree resident memory samples in KiB. Shared pages c
 more than once. Stop time includes launcher cleanup. Deltas are candidate minus baseline.
 Performance numbers are informational. A failed required case, a lost workflow step, a mismatched
 fixture or a setup failure returns a nonzero exit status. Check the console for setup failures.
-The release workflow runs the cases before packaging and attaches the report to the draft.
+The candidate workflow installs the release archives in a disposable home, verifies the Wine
+source tree and build identity and runs the extracted launcher. The migration test uses a pinned
+stable release and rejects a candidate with the same build ID. Only the tag workflow can create
+a draft release from verified artifacts.
 
     transom compatibility import dist/candidate.json
     transom compatibility putty
@@ -94,7 +97,23 @@ and test time. It accepts the shipped profiles. Import only reports you trust. A
 changes runtime selection, installs software or grants permissions. A pass describes only
 the steps listed. Keep the original JSON for measurements and detailed failure messages.
 
-Report schema 2 adds the display test list, warm launch samples and optional Weston timing.
-The local importer continues to read schema 1. Use `--wayland` for the compositor check and
-`--repeat 5` for five reopen samples. Comparisons warn when both reports have at least five
-samples and the median grew by more than 15%. Timing warnings alone do not fail a release.
+## Desktop evidence
+
+    tests/e2e.sh --runtime /path/to/candidate --wayland --output dist/weston.json
+    tests/e2e.sh --runtime /path/to/stable --extended --repeat 5 --output dist/reference.json
+    tests/e2e.sh --runtime /path/to/candidate --extended --repeat 5 --baseline dist/reference.json --output dist/extended.json
+
+The core profiles run on Xvfb. The additional Weston check looks for the app ID, configured
+window and attached display buffer with DISPLAY unset. It requires Weston with the kiosk shell
+and a runtime advertising native Wayland. Check GNOME and KDE separately before changing defaults.
+
+The optional extended run adds two x64 portable applications. It requires xdotool and Pillow
+with XCB support. Notepad++ opens a second document with a Unicode name, edits and saves it,
+closes and reopens it, and checks both files on disk. SumatraPDF renders two distinct coloured
+pages. The probe checks their pixels in sequence and verifies the PDF is unchanged.
+
+Schema 3 records passed, failed, blocked and untested checks separately. The importer also
+reads schema 1 and 2. A failed required check prevents the run passing. Five or more warm
+samples in both runs enable warnings for median regressions over 15% in reopening, opening
+a second document and rendering the first page. Compare on the same boot, architecture,
+kernel, lab revision and display setup. Timing warnings alone do not fail a release.
