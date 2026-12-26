@@ -19,7 +19,8 @@
   transom permissions show APP | allow/deny APP RESOURCE | read-only APP downloads | grant/revoke APP DIR | reset APP
   transom autostart list | enable APP | disable APP
   transom compatibility APP | import REPORT.json          show or import local test results
-  transom runtime list | add ID DIRECTORY | remove ID
+  transom backup APP PATH | restore APP PATH            closed apps only, restore only trusted backups
+  transom runtime list [--json] | add ID DIRECTORY | remove ID
   transom runtime use APP ID|default | rollback APP | recover APP | forget APP --yes
   transom import-winapp NAME                             copies an app of the older tool "winapp"
 
@@ -1173,14 +1174,26 @@ def cmd_runtime(args):
 
 
 def manage_runtime(args):
-    if args == ['list']:
+    if args in (['list'], ['list', '--json']):
+        rows = []
         used = runtimes.users(all_apps())
         paths = {'default': RUNTIME}
         paths.update({p.name: p for p in sorted((BASE / 'runtimes').glob('*')) if p.is_dir() and not p.name.startswith('.')})
         for name in sorted(set(paths) | set(used)):
             path = paths.get(name)
+            if '--json' in args:
+                # Inventory uses the declared identity. Switching still validates all bytes.
+                try:
+                    build = runtimes.identity(path) if path and all(
+                        os.access(path / 'bin' / exe, os.X_OK) for exe in ('wine', 'wineserver', 'wineboot')) else None
+                except (OSError, ValueError):
+                    build = None
+                rows.append(dict(id=name, build=build or None, users=used.get(name, [])))
+                continue
             build = runtimes.validate(path) if path and path.is_dir() else ''
             print(name, build or 'missing', ', '.join(used.get(name, [])) or '-')
+        if rows:
+            print(json.dumps(rows))
     elif len(args) == 3 and args[0] == 'add':
         print(args[1], runtimes.add(BASE, args[1], Path(args[2])))
     elif len(args) == 2 and args[0] == 'remove':
@@ -2920,7 +2933,10 @@ def cmd_inspect(args):
         settings = desktop_report(app, conf)
     except (OSError, ValueError) as e:
         settings = {'unavailable': str(e)}
-    print(json.dumps(dict(desktop=settings, permissions=desktop.permissions(conf),
+    runtime = dict(selection=conf.get('runtime_selection', 'default'),
+                   rollback='runtime_previous' in conf and (app.dir / 'prefix.previous').is_dir(),
+                   pending='runtime_pending' in conf)
+    print(json.dumps(dict(desktop=settings, permissions=desktop.permissions(conf), runtime=runtime,
                           profile=health.pop('profile'), diagnostics=health), indent=2))
 
 
@@ -3069,6 +3085,9 @@ def main(argv):
             'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
             'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu}
+    if argv[:1] in (['backup'], ['restore']):
+        import backups
+        cmds[argv[0]] = lambda args: backups.command(sys.modules[__name__], argv[0], args)
     for action in ('profile', 'diagnose', 'repair'):
         cmds[action] = lambda args, key=action: app_profiles.command(sys.modules[__name__], key, args)
     if argv[:1] in (['--version'], ['version']):
