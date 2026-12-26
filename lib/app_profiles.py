@@ -140,7 +140,7 @@ def _menu_paths(T, app, conf):
     return paths if len(paths) == len(entries) else None
 
 
-def _inspect(T, app, conf, locked):
+def inspect_app(T, app, conf, locked):
     issues = []
     if (not locked and _busy(app.dir, directory=True)) or session_busy(app):
         issues.append('app busy, close it and wait for updates')
@@ -183,11 +183,11 @@ def command(T, action, args):
         if action == 'show':
             result = _report(app.conf)
         elif action == 'diagnose':
-            result = _inspect(T, app, app.conf, locked=False)
+            result = inspect_app(T, app, app.conf, locked=False)
         else:
             with T.runtime_lock(app.dir, exclusive=True):
                 conf = app.conf
-                report = _inspect(T, app, conf, locked=True)
+                report = inspect_app(T, app, conf, locked=True)
                 if report['issues']:
                     T.die(', '.join(report['issues']))
                 if action == 'repair':

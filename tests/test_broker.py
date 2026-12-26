@@ -63,6 +63,33 @@ class Broker(unittest.TestCase):
     def send(self, *paths):
         self.view.deliver_picker(self.server, 2, paths, self.request)
 
+    def test_open_with_commits_all_files_together(self):
+        self.view.listen('documents', False)
+        with documents.forward_batch(self.root, [self.one, self.two, self.one]) as targets:
+            self.assertEqual(list(targets), [self.one, self.two])
+            self.assertEqual(targets[self.two], Path('/run/transom-documents/id2/two.txt'))
+        with self.view.lock:
+            self.assertEqual(self.added, [self.one, self.two])
+            self.assertEqual(self.deleted, [])
+
+    def test_open_with_failed_fifo_revokes_only_new_grants(self):
+        self.view.grant(self.one)
+        self.view.listen('documents', False)
+        with self.assertRaisesRegex(ValueError, 'queue failed'):
+            with documents.forward_batch(self.root, [self.one, self.two]):
+                raise ValueError('queue failed')
+        with self.view.lock:
+            self.assertEqual(self.view.ids, {self.one: 'id1'})
+            self.assertEqual(self.deleted, ['id2'])
+
+    def test_open_with_preflights_the_entire_batch(self):
+        self.unavailable.add(self.two)
+        self.view.listen('documents', False)
+        with self.assertRaises(ValueError):
+            with documents.forward_batch(self.root, [self.one, self.two]):
+                self.fail('should not queue an invalid selection')
+        self.assertEqual(self.added, [])
+
     def test_preflight_before_any_grant(self):
         self.unavailable.add(self.two)
         with self.assertRaisesRegex(ValueError, 'protected'):

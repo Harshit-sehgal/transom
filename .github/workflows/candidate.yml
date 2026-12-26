@@ -9,13 +9,27 @@ on:
       - 'shim/**'
       - 'scripts/build-wine'
       - 'scripts/make-release'
+      - 'scripts/unpack-candidate'
+      - 'tests/picker.*'
+      - 'tests/clipboard.*'
   workflow_dispatch:
     inputs:
+      expanded:
+        description: Include all experimental application workflows
+        type: boolean
+        default: false
+      compositors:
+        description: Run additional Mutter and KWin checks
+        type: boolean
+        default: false
       extended:
         description: Also run experimental desktop profiles
         type: boolean
         default: false
   workflow_call:
+    outputs:
+      archive_id:
+        value: ${{ jobs.verify.outputs.archive_id }}
     inputs:
       version:
         type: string
@@ -26,6 +40,8 @@ permissions:
 
 jobs:
   verify:
+    outputs:
+      archive_id: ${{ steps.archives.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -38,7 +54,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract \
-            weston libxkbregistry0 libwayland-egl1 python3-gi gcc-mingw-w64-x86-64 \
+            weston libxkbregistry0 libwayland-egl1 python3-gi gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
             libglib2.0-bin desktop-file-utils xdotool python3-pil
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Fetch and verify pinned stable runtime
@@ -60,7 +76,7 @@ jobs:
           cd "$RUNNER_TEMP/installed/base/lib"
           python3 -I tests/open_with.py ../runtime 2>&1 | tee "$RUNNER_TEMP/evidence/open-with.log"
           if grep -qx 'native_picker=1' ../runtime/BUILD-INFO; then
-            python3 -I tests/picker.py ../runtime x86_64 2>&1 | tee "$RUNNER_TEMP/evidence/picker.log"
+            python3 -I tests/picker.py ../runtime x86_64 i686 2>&1 | tee "$RUNNER_TEMP/evidence/picker.log"
           elif [ -f tests/picker.py ]; then
             echo 'Native picker probe present but candidate lacks native_picker=1' >&2
             exit 1
@@ -82,19 +98,28 @@ jobs:
           if grep -qx 'wayland=1' ../runtime/BUILD-INFO; then
             tests/e2e.sh --runtime ../runtime --wayland --output "$RUNNER_TEMP/evidence/weston.json"
           fi
+      - name: Verify desktop compositors and clipboard
+        if: github.event_name == 'workflow_dispatch' && inputs.compositors
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends kwin-wayland mutter wl-clipboard dbus-daemon
+          cd "$RUNNER_TEMP/installed/base/lib"
+          out="$RUNNER_TEMP/evidence"
+          for backend in kwin mutter; do
+            tests/e2e.sh --runtime ../runtime --compositor "$backend" --output "$out/$backend.json"
+          done
+          python3 -IB tests/clipboard.py ../runtime 2>&1 | tee "$out/clipboard.log"
       - name: Optional experimental profiles
-        if: github.event_name == 'workflow_dispatch' && inputs.extended
+        if: github.event_name == 'workflow_dispatch' && (inputs.extended || inputs.expanded)
         run: |
           cd "$RUNNER_TEMP/installed/base/lib"
           out="$RUNNER_TEMP/evidence"
-          if ! tests/e2e.sh --help | grep -q -- '--extended'; then
-            echo '::warning::This revision has no extended profiles. Only core profiles were tested.'
-            exit 0
-          fi
+          suite=extended
+          if [ "${{ inputs.expanded }}" = true ]; then suite=expanded; fi
           python3 -I -c 'from PIL import features; assert features.check("xcb"), "Pillow needs XCB for Xvfb"'
-          tests/e2e.sh --runtime "$RUNNER_TEMP/stable" --extended --repeat 5 --output "$out/extended-stable.json"
-          tests/e2e.sh --runtime ../runtime --extended --repeat 5 --baseline "$out/extended-stable.json" \
-            --output "$out/extended.json"
+          tests/e2e.sh --runtime "$RUNNER_TEMP/stable" --"$suite" --repeat 5 --output "$out/$suite-stable.json"
+          tests/e2e.sh --runtime ../runtime --"$suite" --repeat 5 --baseline "$out/$suite-stable.json" \
+            --output "$out/$suite.json"
       - name: Include compatibility evidence and check final package
         run: |
           cd "$RUNNER_TEMP/dist"
@@ -114,6 +139,7 @@ jobs:
           retention-days: 14
           overwrite: true
       - name: Retain verified release archives
+        id: archives
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: candidate-${{ github.run_id }}

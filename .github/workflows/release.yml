@@ -15,15 +15,36 @@ jobs:
     with:
       version: ${{ github.ref_name }}
 
-  release:
+  attest:
     needs: candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.archive_id }}
+          merge-multiple: true
+          path: dist
+      - name: Verify exact tested assets
+        run: cd dist && sha256sum --strict -c SHA256SUMS
+      - name: Sign provenance for the installer, manifest, archives and reports
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: 'dist/*'
+
+  release:
+    needs: [candidate, attest]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
-          name: candidate-${{ github.run_id }}
+          artifact-ids: ${{ needs.candidate.outputs.archive_id }}
+          merge-multiple: true
           path: dist
       - name: Verify exact tested assets
         run: cd dist && sha256sum --strict -c SHA256SUMS

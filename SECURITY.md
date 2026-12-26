@@ -73,8 +73,10 @@ robots and moderators check them, so the catalogue vouches for an app, not Trans
 looking for an app tells nobody what you look for; downloading its entry and its installer does. The installer runs in the
 app's own sandbox.
 
-Transom's own release files are checked against `SHA256SUMS` from the same release page. That catches a damaged download. It does not
-protect you if the release page itself is taken over: the release files are not signed yet.
+Transom checks downloads against `SHA256SUMS` from the same release page. This detects corruption.
+A compromised release page can supply a matching checksum. For releases with signed provenance,
+[verify the installer](docs/RELEASE.md) independently, then use `--verify --version X.Y.Z` to
+check the manifest against the expected repository, tagged workflow and GitHub-hosted runner.
 
 ## Report a problem
 

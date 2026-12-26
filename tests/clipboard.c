@@ -1,0 +1,68 @@
+/* Echo a selection through the Win32 clipboard on an isolated test compositor. */
+#include <windows.h>
+#include <shellapi.h>
+#include <stdio.h>
+
+static void pump(void)
+{
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    Sleep(20);
+}
+
+static BOOL echo(HWND window, UINT format)
+{
+    HANDLE data, copy;
+    void *src, *dest;
+    SIZE_T len;
+    BOOL result = FALSE;
+
+    if (!OpenClipboard(window)) return FALSE;
+    if (GetClipboardOwner() == window || !(data = GetClipboardData(format))) goto done;
+    if (format == CF_HDROP && DragQueryFileW(data, 0xffffffff, NULL, 0) != 1) goto done;
+    if (!(len = GlobalSize(data)) || len > 1024 * 1024) goto done;
+    if (!(copy = GlobalAlloc(GMEM_MOVEABLE, len))) goto done;
+    src = GlobalLock(data);
+    dest = GlobalLock(copy);
+    if (src && dest) memcpy(dest, src, len);
+    if (dest) GlobalUnlock(copy);
+    if (src) GlobalUnlock(data);
+    if (src && dest && EmptyClipboard() && SetClipboardData(format, copy)) result = TRUE;
+    else GlobalFree(copy);
+done:
+    CloseClipboard();
+    return result;
+}
+
+int main(void)
+{
+    UINT formats[] = {CF_UNICODETEXT, RegisterClipboardFormatW(L"HTML Format"),
+                      RegisterClipboardFormatW(L"PNG"), CF_HDROP};
+    HWND window = CreateWindowW(L"STATIC", L"Transom clipboard", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                40, 40, 400, 300, NULL, NULL, NULL, NULL);
+    if (!window) return 1;
+    for (unsigned int i = 0; i <= ARRAYSIZE(formats); i++)
+    {
+        char path[32];
+        DWORD start = GetTickCount();
+        sprintf(path, "Downloads/ready-%u", i);
+        FILE *file = fopen(path, "w");
+        if (!file) return 2;
+        fclose(file);
+        for (;;)
+        {
+            pump();
+            if (GetTickCount() - start > 20000) return 3 + i;
+            if (i == ARRAYSIZE(formats))
+            {
+                if (GetFileAttributesA("Downloads/done") != INVALID_FILE_ATTRIBUTES) return 0;
+            }
+            else if (echo(window, formats[i])) break;
+        }
+    }
+    return 1;
+}

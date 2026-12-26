@@ -50,3 +50,63 @@ def weston(run):
         if proc.poll() is None:
             proc.terminate()
         proc.wait(timeout=10)
+
+
+@contextlib.contextmanager
+def compositor(run, name='weston'):
+    """A disposable compositor with a private session bus and settings."""
+    import tempfile
+    import time
+    if name == 'weston':
+        with weston(run) as socket:
+            yield socket
+        return
+    socket = 'transom-' + name
+    if name == 'kwin':
+        command = ['kwin_wayland', '--virtual', '--no-lockscreen', '--socket', socket]
+    elif name == 'mutter':
+        command = ['mutter', '--headless', '--wayland', '--no-x11', '--virtual-monitor',
+                   '1280x800', '--wayland-display', socket]
+        if plugin := os.getenv('TRANSOM_TEST_MUTTER_PLUGIN'):
+            command += ['--mutter-plugin', plugin]
+    else:
+        raise ValueError('unknown compositor')
+    run.chmod(0o700)
+    if (run / socket).exists():
+        raise RuntimeError('test compositor socket is already in use')
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(os.environ, HOME=home, XDG_RUNTIME_DIR=str(run), LIBGL_ALWAYS_SOFTWARE='1')
+        for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'DBUS_SESSION_BUS_ADDRESS',
+                    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'):
+            env.pop(key, None)
+        # Own both child processes so the test can reap them even without
+        # a system init in the container. The bus lives outside the app mounts.
+        bus = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--print-address=1'],
+                               env=env, stdout=subprocess.PIPE)
+        proc = None
+        try:
+            with bus.stdout:
+                if not select.select([bus.stdout], [], [], 5)[0]:
+                    raise RuntimeError('private bus startup timed out')
+                env['DBUS_SESSION_BUS_ADDRESS'] = bus.stdout.readline().decode().strip()
+            if not env['DBUS_SESSION_BUS_ADDRESS']:
+                raise RuntimeError('private session bus failed')
+            os.mkdir(os.path.join(home, '.config'))
+            proc = subprocess.Popen(command, env=env)
+            for _ in range(150):
+                if proc.poll() is not None:
+                    break
+                if (run / socket).is_socket():
+                    yield socket
+                    return
+                time.sleep(.1)
+            raise RuntimeError(f'{name} did not create a Wayland socket')
+        finally:
+            for child in (proc, bus):
+                if child is not None and child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()

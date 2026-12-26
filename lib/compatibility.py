@@ -1,4 +1,5 @@
 """Local evidence for an exact application, installer and runtime. Reports never change launch settings."""
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -20,13 +21,14 @@ def evidence(row, profile, desktop):
             sorted(row['passed']) != sorted(k for k, v in checks.items() if v == 'passed')):
         raise ValueError('invalid workflow checks')
     required = checks.copy()
-    if 'weston' not in desktop and required.pop('wayland') != 'untested':
+    if desktop == ['xvfb'] and required.pop('wayland') != 'untested':
         raise ValueError('unexpected Wayland result')
     if (row['ok'] != all(v == 'passed' for v in required.values()) or
             not row['ok'] and not any(v in ('failed', 'blocked') for v in required.values())):
         raise ValueError('inconsistent test outcome')
     metrics = {}
-    for key in ('first_ms', 'reopen_ms', 'join_ms', 'page_ready_ms', 'wayland_ms'):
+    for key in ('first_ms', 'reopen_ms', 'join_ms', 'page_ready_ms', 'compare_ms', 'frame_ms',
+                'database_ms', 'writer_ms', 'wayland_ms'):
         if key in row:
             value = row[key]
             if type(value) not in (int, float) or not 0 <= value < 10**10:
@@ -44,7 +46,7 @@ def rows(report):
     desktop = ['unknown']
     if report['schema'] == 3 or report['schema'] == 2 and 'desktop' in report:
         desktop = report.get('desktop')
-        if desktop not in (['xvfb'], ['xvfb', 'weston']):
+        if desktop not in (['xvfb'], ['xvfb', 'weston'], ['xvfb', 'mutter'], ['xvfb', 'kwin']):
             raise ValueError('invalid lab desktop')
     for name, row in report['apps'].items():
         profile = PROFILES.get(name)
@@ -76,7 +78,7 @@ def command(base, args):
     else:
         raise ValueError('compatibility APP | compatibility import REPORT.json')
     base.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(base / 'compatibility.db') as db:
+    with closing(sqlite3.connect(base / 'compatibility.db')) as db, db:
         db.execute('''CREATE TABLE IF NOT EXISTS results_v3 (
             id TEXT, version TEXT, installer TEXT, build TEXT, tested INTEGER, ok INTEGER, steps TEXT,
             desktop TEXT, checks TEXT, metrics TEXT,
