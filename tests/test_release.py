@@ -98,3 +98,48 @@ touch "$HOME/verified"
                      manifest.replace('BUILD-INFO', '../BUILD-INFO')):
             self.fixture(text)
             self.install('--verify', '--version', '1.2.3', error='invalid release manifest')
+
+    def test_preserve_unrelated_command(self):
+        command = self.base.parent / 'bin/transom'
+        command.parent.mkdir()
+        command.write_text('other program')
+        self.install(error='belongs to another installation')
+        self.assertEqual(command.read_text(), 'other program')
+        command.unlink()
+        command.symlink_to('missing')
+        self.install(error='belongs to another installation')
+        self.assertEqual(os.readlink(command), 'missing')
+
+    def test_rollback_keeps_pair_when_launcher_is_blocked(self):
+        for name in ('runtime', 'runtime.prev', 'lib', 'lib.prev', 'lib.tmp'):
+            folder = self.base / name
+            folder.mkdir(parents=True)
+            (folder / 'marker').write_text(name)
+
+        def rollback():
+            return subprocess.run(['bash', INSTALL, '--rollback'], env=self.env, capture_output=True, text=True)
+
+        self.assertIn('blocked by existing lib.tmp', rollback().stderr)
+        for folder in self.base.iterdir():
+            self.assertEqual((folder / 'marker').read_text(), folder.name)
+        shutil.rmtree(self.base / 'lib.tmp')
+        self.assertEqual(rollback().returncode, 0)
+        for name in ('runtime', 'lib'):
+            self.assertEqual((self.base / name / 'marker').read_text(), name + '.prev')
+            self.assertEqual((self.base / (name + '.prev') / 'marker').read_text(), name)
+
+    def test_active_runtime_and_launcher_block_removal(self):
+        base = self.base.parent / 'path with spaces'
+        self.env['TRANSOM_HOME'] = str(base)
+        exe = base / 'runtimes/test/bin/wine'
+        exe.parent.mkdir(parents=True)
+        shutil.copy('/bin/sleep', exe)
+        for args in ([exe, '60'], ['python3', '-c', 'import time; time.sleep(60)', base / 'lib/transom']):
+            with subprocess.Popen(args) as process:
+                try:
+                    result = subprocess.run(['bash', INSTALL, '--uninstall'], env=self.env,
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f'still running (process {process.pid})', result.stderr)
+                finally:
+                    process.terminate()
