@@ -4,6 +4,7 @@
 #   ./install.sh                     download the latest release from GitHub and install it
 #   ./install.sh --version 0.1.3     install that release
 #   ./install.sh --local DIR         install from files that scripts/make-release wrote into DIR (no network)
+#   ./install.sh --manager          also install the optional transom-manager command (requires GTK 4 to run)
 #   ./install.sh --rollback          go back to the runtime and launcher that the last install replaced
 #   ./install.sh --uninstall         remove runtime, launcher and the command; keeps your apps and their data
 #   ./install.sh --uninstall --purge also delete the apps and everything in the Transom folder (asks you to type "purge")
@@ -20,7 +21,7 @@ TRANSOM_REPO=${TRANSOM_REPO:-Harshit-sehgal/transom}
 
 base=${TRANSOM_HOME:-$HOME/.local/share/transom}
 bindir=${TRANSOM_BIN:-$HOME/.local/bin}
-mode=install version='' local_dir='' purge=0 yes=0
+mode=install version='' local_dir='' purge=0 yes=0 manager=0
 
 https=(--proto '=https' --proto-redir '=https')
 [ -n "${TRANSOM_DOWNLOAD_URL:-}${TRANSOM_API_URL:-}" ] && https=() # a mirror or a test server that you named yourself
@@ -32,15 +33,32 @@ while [ $# -gt 0 ]; do
   case $1 in
     --version) version=${2:?--version needs a number}; shift 2 ;;
     --local) local_dir=${2:?--local needs a folder}; shift 2 ;;
+    --manager) manager=1; shift ;;
     --rollback) mode=rollback; shift ;;
     --uninstall) mode=uninstall; shift ;;
     --purge) purge=1; shift ;;
     --yes) yes=1; shift ;;
     -h|--help) [ -f "${BASH_SOURCE[0]:-}" ] || die "see https://github.com/$TRANSOM_REPO"
-      sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (try --help)" ;;
   esac
 done
+
+manager_link=$bindir/transom-manager
+manager_tool=$base/lib/tools/transom-manager
+owns_manager_link() {
+  [ "$(readlink "$manager_link" 2>/dev/null || true)" = "$manager_tool" ]
+}
+# Record the choice inside each installed launcher so rollback restores it too.
+sync_manager() {
+  if [ -f "$base/lib/.manager-enabled" ] && [ -x "$manager_tool" ]; then
+    if ! owns_manager_link; then
+      ln -sT "$manager_tool" "$manager_link" || say "could not link $manager_link; launch $manager_tool directly"
+    fi
+  elif owns_manager_link; then
+    rm -f "$manager_link"
+  fi
+}
 
 # ---- an app running from the runtime must not be pulled away -------------------------------------------------------
 running() {
@@ -82,6 +100,7 @@ PYTHON
   fi
   swap runtime
   swap lib
+  sync_manager
   say "rolled back; the replaced versions are kept as runtime.prev and lib.prev (run --rollback again to undo)"
   exit 0
 fi
@@ -110,6 +129,7 @@ if [ "$mode" = uninstall ]; then
     [ -d "$base/apps" ] && say "kept your apps in $base/apps (add --purge to delete them)"
   fi
   [ "$(readlink "$bindir/transom" 2>/dev/null || true)" = "$base/lib/transom" ] && rm -f "$bindir/transom"
+  sync_manager
   say "uninstalled"
   exit 0
 fi
@@ -247,6 +267,13 @@ tar -xzf "$src/$lib_name" -C "$stage/lib" --strip-components=1 --no-same-owner
 echo "$version" > "$stage/lib/VERSION"
 [ -x "$stage/runtime/bin/wine" ] && [ -x "$stage/lib/transom" ] || die "the archives do not hold what was expected"
 
+if [ "$manager" = 1 ] && [ ! -x "$stage/lib/tools/transom-manager" ]; then
+  die "this release does not include transom-manager"
+fi
+if [ -x "$stage/lib/tools/transom-manager" ] && { [ "$manager" = 1 ] || owns_manager_link; }; then
+  touch "$stage/lib/.manager-enabled"
+fi
+
 put() { # put NAME: the staged NAME becomes $base/NAME, the old one becomes NAME.prev
   if [ -n "$again" ]; then rm -rf "${base:?}/$1" # the same version once more: .prev stays the version before it
   else
@@ -260,6 +287,7 @@ again=''
 put runtime
 put lib
 ln -sfn "$base/lib/transom" "$bindir/transom"
+sync_manager
 TRANSOM_HOME=$base "$base/lib/transom" _menu on || say "the menu entries of your apps could not be written again"
 say "installed Transom $version in $base"
 case ":$PATH:" in *":$bindir:"*) ;; *) say "add $bindir to your PATH to run 'transom'" ;; esac

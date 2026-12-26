@@ -12,7 +12,10 @@ mkdir -m 700 "$dest/home" "$dest/run"
 export HOME="$dest/home" TRANSOM_HOME="$dest/base" TRANSOM_BIN="$dest/bin" TRANSOM_MENU="$dest/menu"
 export XDG_RUNTIME_DIR="$dest/run" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
 unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY
-bash "$dist/install.sh" --local "$dist"
+bash "$dist/install.sh" --local "$dist" --manager
+test -x "$TRANSOM_BIN/transom-manager"
+cmp "$here/tools/transom-manager" "$TRANSOM_BIN/transom-manager"
+"$TRANSOM_BIN/transom" list --json | grep -Fx '[]'
 cmp "$dist/BUILD-INFO" "$TRANSOM_HOME/runtime/BUILD-INFO"
 "$TRANSOM_BIN/transom" --version
 python3 -IB - "$TRANSOM_HOME" "$stable" "$here/wine/patches/TREE" <<'PY'

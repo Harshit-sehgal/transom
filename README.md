@@ -78,6 +78,13 @@ programs without an AppArmor profile; the installer and `doctor` tell you how to
 
 `transom --help` lists all of them.
 
+**Optional GTK manager.** With a release that includes the manager, use
+`./install.sh --manager` and run `transom-manager`. It requires GTK 4 and PyGObject
+(`gir1.2-gtk-4.0` and `python3-gi` on Ubuntu). From a source checkout, run
+`tools/transom-manager` against your installed apps. Select an app to see its desktop
+settings, permissions, compatibility profile and diagnostics. Run starts the app.
+Use the CLI to change settings. The launcher works independently of GTK.
+
 **Testing a different Wine build.** `transom runtime list` shows installed builds and the apps that depend on them.
 You can pin one app to a local build and keep a rollback copy. See [Runtime management and real-app tests](docs/RUNTIMES.md)
 for switching, recovery and importing local results with `transom compatibility`.

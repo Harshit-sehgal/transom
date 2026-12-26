@@ -1,0 +1,184 @@
+#!/usr/bin/python3 -I
+"""Optional GTK4 browser of Transom's public CLI. Only Run starts an app."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+
+
+LAUNCHER = Path(__file__).resolve().parents[1] / 'transom'
+SECTIONS = (('Desktop', ('desktop', 'show')), ('Permissions', ('permissions', 'show')),
+            ('Compatibility profile', ('profile', 'show')), ('Diagnostics', ('diagnose',)))
+
+
+def query(*args):
+    try:
+        p = subprocess.run([LAUNCHER, *args], capture_output=True, text=True, errors='replace', timeout=15)
+        if p.returncode:
+            raise RuntimeError(p.stderr.strip()[:500] or 'Transom could not complete the request.')
+        return json.loads(p.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'Could not read Transom data. {exc}') from exc
+
+
+def apps():
+    items = query('list', '--json')
+    if not isinstance(items, list) or not all(
+            isinstance(item, dict) and isinstance(item.get('title'), str) and
+            isinstance(item.get('name'), str) and re.fullmatch('[a-z0-9][a-z0-9_-]{0,39}', item['name'])
+            for item in items):
+        raise RuntimeError('Unexpected app list from Transom.')
+    return items
+
+
+def describe(name):
+    sections = []
+    for title, args in SECTIONS:
+        try:
+            info = query(*args, name)
+            if not isinstance(info, dict):
+                raise RuntimeError('Unexpected response from Transom.')
+            if title == 'Diagnostics':
+                info.pop('profile', None)
+                info.pop('app', None)
+            sections.append((title, info))
+        except RuntimeError as exc:
+            sections.append((title, {'unavailable': str(exc)}))
+    return sections
+
+
+def launch(name):
+    # The launcher can outlive this window. Reap it off the UI thread.
+    process = subprocess.Popen([LAUNCHER, 'run', name], start_new_session=True)
+    threading.Thread(target=process.wait, daemon=True).start()
+
+
+def rows(info, prefix=''):
+    for key, value in info.items():
+        label = prefix + key.replace('_', ' ').capitalize()
+        if isinstance(value, dict) and value:
+            yield from rows(value, label + ' · ')
+        elif isinstance(value, bool):
+            yield label, 'Yes' if value else 'No'
+        elif isinstance(value, list):
+            yield label, '\n'.join(map(str, value)) or 'None'
+        else:
+            yield label, str(value) if value is not None and value != {} else 'None'
+
+
+def activate(application, Gtk, GLib):
+    if application.get_active_window():
+        application.get_active_window().present()
+        return
+    window = Gtk.ApplicationWindow(application=application, title='Transom', default_width=760, default_height=560)
+    header = Gtk.HeaderBar()
+    refresh = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Refresh app list')
+    run = Gtk.Button(label='Run', sensitive=False)
+    run.add_css_class('suggested-action')
+    header.pack_start(refresh)
+    header.pack_end(run)
+    window.set_titlebar(header)
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin_start=24, margin_end=24,
+                  margin_top=18, margin_bottom=18)
+    chooser = Gtk.DropDown(enable_search=True, sensitive=False)
+    chooser.set_tooltip_text('Choose an installed Windows app')
+    status = Gtk.Label(label='Loading apps…', xalign=0, wrap=True)
+    status.add_css_class('dim-label')
+    details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    scroll = Gtk.ScrolledWindow(vexpand=True, child=details, hscrollbar_policy=Gtk.PolicyType.NEVER)
+    for widget in (chooser, status, scroll):
+        box.append(widget)
+    window.set_child(box)
+    items = []
+    generation = 0
+
+    def load(fetch, display):
+        nonlocal generation
+        generation += 1
+        token = generation
+        while details.get_first_child():
+            details.remove(details.get_first_child())
+
+        def done(data, error):
+            if token == generation:
+                if error:
+                    status.set_text(error)
+                else:
+                    display(data)
+
+        def worker():
+            try:
+                GLib.idle_add(done, fetch(), None)
+            except RuntimeError as exc:
+                GLib.idle_add(done, None, str(exc))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_sections(sections):
+        status.set_text('Settings are read-only. Use the Transom command line to change them.')
+        for title, info in sections:
+            heading = Gtk.Label(label=title, xalign=0, margin_top=8)
+            heading.add_css_class('title-3')
+            details.append(heading)
+            grid = Gtk.Grid(row_spacing=6, column_spacing=18)
+            for i, (key, value) in enumerate(rows(info)):
+                label = Gtk.Label(label=key, xalign=0, yalign=0, wrap=True, max_width_chars=25)
+                label.add_css_class('dim-label')
+                grid.attach(label, 0, i, 1, 1)
+                grid.attach(Gtk.Label(label=value, xalign=0, wrap=True, wrap_mode=2,
+                                      selectable=True, hexpand=True, max_width_chars=44), 1, i, 1, 1)
+            details.append(grid)
+        scroll.get_vadjustment().set_value(0)
+
+    def select(*_):
+        if chooser.get_selected() < len(items):
+            name = items[chooser.get_selected()]['name']
+            status.set_text('Reading app settings…')
+            run.set_sensitive(True)
+            load(lambda: describe(name), show_sections)
+
+    def populate(data):
+        chooser.set_model(Gtk.StringList.new([f'{x["title"]}  ({x["name"]})' for x in data]))
+        items.extend(data)
+        chooser.set_sensitive(bool(items))
+        if items:
+            select()
+        else:
+            status.set_text('No apps installed. Use transom install to add an app.')
+
+    def reload(*_):
+        items.clear()
+        run.set_sensitive(False)
+        chooser.set_sensitive(False)
+        status.set_text('Loading apps…')
+        load(apps, populate)
+
+    def start(*_):
+        try:
+            launch(items[chooser.get_selected()]['name'])
+        except OSError as exc:
+            status.set_text(f'Could not start Transom. {exc}')
+
+    run.connect('clicked', start)
+    refresh.connect('clicked', reload)
+    chooser.connect('notify::selected', select)
+    window.present()
+    reload()
+
+
+def main():
+    try:
+        import gi
+        gi.require_version('Gtk', '4.0')
+        from gi.repository import GLib, Gtk
+    except (ImportError, ValueError):
+        sys.exit('Transom Manager requires GTK 4 and PyGObject for Python 3.')
+    application = Gtk.Application(application_id='org.transom.Manager')
+    application.connect('activate', activate, Gtk, GLib)
+    return application.run(sys.argv)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
