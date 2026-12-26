@@ -1037,11 +1037,20 @@ def runtime_lock(folder, exclusive=False):
         os.close(fd)
 
 
+def refresh_line(conf):
+    """The shell line that brings a prefix up to date for the runtime of the app"""
+    # Wine does the same by itself when this file does not have the time of its wine.inf, and wineboot -u would do it all again
+    line = 'wineboot -u && wineserver -w'
+    with contextlib.suppress(OSError):
+        line = f'echo {int((runtime_root(conf) / "share/wine/wine.inf").stat().st_mtime)} > "$WINEPREFIX/.update-timestamp"; {line}'
+    return line
+
+
 def migrate(app, stage, target):
     # Mount the staged copy at the real Wine path. Keep the real prefix out of the sandbox.
     app.migration = (stage, target)
     try:
-        rc = sandbox(app, 'wineboot -u && wineserver -w', net=False, wait=False, gui=False)
+        rc = sandbox(app, refresh_line({'runtime_selection': target}), net=False, wait=False, gui=False)
         if rc != 0 or any(not read_under(stage, stage / f, 1 << 28) for f in
                           ('system.reg', 'user.reg', 'userdef.reg') if f == 'system.reg' or (app.prefix / f).exists()):
             die(f'{app.name}: migration failed. Original prefix unchanged. See transom logs {app.name}')
@@ -1111,12 +1120,7 @@ def refresh_prefix(app, unseen=False):
     regs = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in ('system.reg', 'user.reg', 'userdef.reg')}
     regs = {f: d for f, d in regs.items() if d}
     print('Bringing the Windows environment up to date for the new Wine...', flush=True)
-    # Wine does the same by itself when this file does not have the time of its wine.inf, and wineboot -u would do it all again
-    try:
-        line = f'echo {int((RUNTIME / "share/wine/wine.inf").stat().st_mtime)} > "$WINEPREFIX/.update-timestamp"; wineboot -u && wineserver -w'
-    except OSError:
-        line = 'wineboot -u && wineserver -w'
-    r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if unseen else '') + line, net=False, wait=False, gui=False)
+    r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if unseen else '') + refresh_line(conf), net=False, wait=False, gui=False)
     if r is None:
         return      # the app is open: at its next start
     now = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in regs}
@@ -2775,7 +2779,7 @@ def cmd_prepare(args):
         for app in sorted(all_apps(), key=used, reverse=True):
             if stop.is_set():
                 return
-            with contextlib.suppress(SystemExit, OSError):      # the app tries it again when it starts, and says what is wrong
+            with contextlib.suppress(SystemExit, OSError), runtime_lock(app.dir):      # the app tries it again when it starts, and says what is wrong
                 refresh_prefix(app, unseen=True)
 
 

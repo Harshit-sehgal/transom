@@ -97,6 +97,29 @@ class Runtime(base.Base):
         self.assertEqual(self.w.cli('runtime', 'forget', 'demo', '--yes').returncode, 0)
         self.assertEqual(self.w.cli('runtime', 'remove', 'local').returncode, 0)
 
+    @base.needs_bwrap
+    def test_a_pinned_app_is_brought_up_to_date_for_its_own_runtime(self):
+        """Wine compares the stamp with the wine.inf of the runtime the app has. The default runtime has another time"""
+        os.utime(self.default / 'share/wine/wine.inf', (1111111111, 1111111111))
+        os.utime(self.other / 'share/wine/wine.inf', (1234567890, 1234567890))
+        self.app.save({**self.app.conf, 'runtime': T.runtime_id()})
+        r = self.w.cli('runtime', 'use', 'demo', 'local')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stamp = self.app.prefix / '.update-timestamp'
+        self.assertEqual(stamp.read_text(), '1234567890\n')
+        self.assertFalse((self.app.dir / 'prefix.previous/.update-timestamp').exists())     # the old prefix stays as it was
+        stamp.unlink()
+        self.app.save({**self.app.conf, 'runtime': 'older'})
+        self.assertEqual(self.w.cli('_prepare').returncode, 0)
+        self.assertEqual(stamp.read_text(), '1234567890\n')
+        self.assertEqual(self.app.conf['runtime'], self.build)
+
+    def test_prepare_leaves_an_app_alone_while_its_runtime_changes(self):
+        self.app.save({**self.app.conf, 'runtime': 'older'})
+        with T.runtime_lock(self.app.dir, exclusive=True):
+            self.assertEqual(self.w.cli('_prepare').returncode, 0)
+        self.assertEqual(self.app.conf['runtime'], 'older')
+
     def test_import_and_lookup(self):
         spec = lab.APPS['putty']
         row = dict(spec, ok=False, passed=['install'])
