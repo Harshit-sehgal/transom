@@ -107,6 +107,9 @@ class Desktop(base.Base):
             self.assertNotIn(base.XSOCKET, cmd)
             self.assertIn(str(path), cmd)
             self.assertIn('WAYLAND_DISPLAY', cmd)
+            self.assertIn('TRANSOM_MONITOR_DPI', cmd)
+            conf['desktop'] = {'scaling': '125'}
+            self.assertNotIn('TRANSOM_MONITOR_DPI', T.bwrap(self.app, conf, self.app.inside))
             del os.environ['DISPLAY']
             self.assertEqual('x11', T.graphics({}))
             os.environ['WAYLAND_DISPLAY'] = '../test'

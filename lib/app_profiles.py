@@ -168,6 +168,7 @@ def inspect_app(T, app, conf, locked):
         issues.append('invalid launcher or missing program')
     missing = sum(p.is_symlink() or not p.is_file() for p in paths or ())
     return {'app': app.name, 'profile': _report(conf), 'issues': issues, 'missing_launchers': missing,
+            'hints': hints(T, app, conf), 'tested_runtimes': tested_runtimes(T, conf),
             'suggestion': f'transom repair {app.name}' if missing and not issues else None}
 
 
@@ -207,3 +208,63 @@ def command(T, action, args):
     except OSError as exc:
         T.die(f'{action} failed: {exc.strerror}')
     print(json.dumps(result, indent=2, sort_keys=True))
+
+
+def tested_runtimes(T, conf):
+    """Only suggest installed builds with matching local evidence. Never switch automatically."""
+    import sqlite3
+    from contextlib import closing
+
+    src = conf.get('winget')
+    db = T.BASE / 'compatibility.db'
+    if not isinstance(src, dict) or not db.is_file():
+        return []
+    identity = tuple(src.get(k) for k in ('id', 'version', 'sha256'))
+    if not all(isinstance(v, str) and v for v in identity):
+        return []
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=.2)) as conn:
+            rows = conn.execute('''SELECT build, desktop, tested, ok FROM results_v3
+                WHERE id=? AND version=? AND installer=? AND checks!='{}'
+                ORDER BY tested DESC, ok ASC''', identity).fetchall()
+    except (OSError, sqlite3.Error):
+        return []
+    if not rows:
+        return []
+    builds = {}
+    for path in [T.RUNTIME, *sorted((T.BASE / 'runtimes').glob('*'))]:
+        try:
+            key = T.runtimes.identity(path)
+        except (ValueError, OSError):
+            continue
+        if re.fullmatch('[a-f0-9]{64}', key) and not path.name.startswith('.'):
+            builds.setdefault(key, 'default' if path == T.RUNTIME else path.name)
+    seen, results = set(), []
+    for build, desktop, tested, ok in rows:
+        if (build, desktop) in seen:
+            continue
+        seen.add((build, desktop))
+        if ok and build in builds:
+            results.append(dict(id=builds[build], build=build, desktop=desktop, tested=tested))
+    return results
+
+
+def hints(T, app, conf):
+    """Classify known symptoms locally. Do not pass app-supplied log content to the manager."""
+    try:
+        fd = T.open_under(app.dir, app.dir / 'last-run.log')
+        with os.fdopen(fd, 'rb') as log:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return []
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 65536))
+            tail = log.read(65536).lower()
+    except OSError:
+        return []
+    rules = [
+        (b'nodrv_createwindow', 'No window driver loaded. Check the display session and transom doctor --desktop.'),
+        (b'err:module:import_dll', 'A Windows library could not load. Check transom logs for its name and use the publisher’s installer.'),
+        (b'no space left on device', 'Free disk space before retrying.'),
+        (b'err:virtual:virtual_setup_exception', 'Memory allocation failed. Check available memory and the app architecture.'),
+        (b'unhandled exception', 'The last run reported a crash. Review logs and compare tested runtimes before switching.'),
+    ]
+    return [message for pattern, message in rules if pattern in tail]

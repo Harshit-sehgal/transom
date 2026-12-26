@@ -24,7 +24,7 @@ MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'app
 
 def features(metadata):
     return {key: metadata.get('desktop_api') == '2' and metadata.get(key) == '1'
-            for key in ('graphics', 'wayland', 'window_identity', 'native_picker', 'clipboard', 'desktop_tray')}
+            for key in ('graphics', 'wayland', 'wayland_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'clipboard', 'desktop_tray')}
 
 
 def wayland_socket(run):
@@ -89,7 +89,7 @@ def capabilities(root, run):
     return dict(desktop=os.getenv('XDG_CURRENT_DESKTOP') or 'unknown',
                 session=os.getenv('XDG_SESSION_TYPE') or ('wayland' if wayland_socket(run) else 'x11' if x else 'headless'),
                 x11=bool(x and Path('/tmp/.X11-unix/X' + x[1]).is_socket()),
-                wayland=bool(wayland_socket(run)), drivers=drivers(root),
+                wayland=bool(wayland_socket(run)), drivers=drivers(root), wayland_missing=wayland_missing(root),
                 dbus=(run / 'bus').is_socket() or bool(portal),
                 portals=[k for k in ('FileChooser', 'OpenURI', 'Settings', 'Notification', 'Print', 'ScreenCast', 'Screenshot')
                          if 'org.freedesktop.portal.' + k in portal],
@@ -222,3 +222,30 @@ def prepare(app, conf, line):
     if not commands:
         return line
     return ' && '.join(commands) + ' || exit $?; ' + line
+
+
+def wayland_missing(root):
+    """Probe system libraries in a clean child, without loading the runtime driver."""
+    folder = root / 'lib/wine/x86_64-unix'
+    try:
+        driver = (folder / 'winewayland.so').read_bytes()
+    except OSError:
+        return []
+    names = ('libwayland-client.so.0', 'libwayland-egl.so.1', 'libxkbcommon.so.0', 'libxkbregistry.so.0')
+    needed = [name for name in names if name.encode() + b'\0' in driver and not (folder / name).is_file()]
+    if not needed:
+        return []
+    # The sandbox does not inherit the launcher's LD_LIBRARY_PATH.
+    code = """import ctypes, sys
+for name in sys.argv[1:]:
+    try:
+        ctypes.CDLL(name)
+    except OSError:
+        print(name)
+"""
+    try:
+        result = subprocess.run(['/usr/bin/python3', '-I', '-S', '-c', code, *needed], env={'PATH': '/usr/bin'},
+                                capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [name for name in needed if name in result.stdout.splitlines()]

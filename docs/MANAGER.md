@@ -1,6 +1,6 @@
 # Transom Manager
 
-Use the optional GTK 4 manager to change settings for an installed Windows app.
+Use the optional GTK 4 manager to install, configure and back up Windows apps.
 The manager calls the Transom CLI that shipped alongside it. The CLI also works without GTK.
 
 ## Start the manager
@@ -12,7 +12,19 @@ then run `transom-manager`. From a source checkout, run `tools/transom-manager`.
 Search by title or installed name. Check the installed name below the title if
 several copies look alike. **Run** starts the selected app. **Refresh** reloads
 the app list and settings and keeps the current selection when possible.
-To install an app, use `transom install FILE_OR_NAME` and refresh.
+
+## Add an app
+
+Choose **Install from file** and select a local EXE, MSI, MSIX, APPX, bundle or
+ZIP from a trusted source. Review the file and app name. The name identifies this
+copy in Transom and must be unique. For an EXE that runs directly, choose
+**Portable app**. Leave that option off for an installer. Complete any setup
+windows and close any program that setup opens. The manager waits for setup
+to finish before it refreshes. Check **Permissions** before launching the app.
+
+Use `transom install FILE_OR_NAME` for a catalogue installation or special options,
+then refresh the manager. If an app is missing, open **System checks** for runtime,
+display and dependency diagnostics. A failed check appears alongside the other results.
 
 ## Change a setting
 
@@ -27,7 +39,7 @@ same setting, review the refreshed value before retrying.
 | Desktop | Choose display, picker, theme, scale, window grouping and tray integration. Compare your preference with the effective settings and any warnings below. Use **Run at login** to manage automatic startup. |
 | Open With | Add or remove the app as a choice in your Linux file manager for each supported file type. Your default applications stay the same. |
 | Permissions | Allow or deny network, notifications, camera, microphone and printers. Set Downloads to denied, read only or read and write. Review shared folders separately. |
-| Health | Review blocking issues, rebuild launchers, and enable or disable a matching reviewed compatibility profile. Explicit desktop preferences take priority over profile defaults. |
+| Health | Review issues, inspect the last launch log, back up data, manage runtimes, rebuild launchers and enable or disable a matching reviewed compatibility profile. Explicit desktop preferences take priority over profile defaults. |
 
 **Share folder** gives the app permission to read, change and delete files throughout
 the selected directory. Use a dedicated working directory. **Revoke** removes that
@@ -45,6 +57,39 @@ Disabling it removes only that managed entry. If an existing startup file belong
 to another tool, the manager leaves it alone. A program's own startup options
 are separate.
 
+## Back up and restore
+
+1. Close the app and finish any pending updates or runtime changes. In **Health**,
+   choose **Back up**. Select a new filename outside the apps directory, ideally
+   on a private encrypted volume. Keep the suggested `NAME.transom.tar.gz` pattern
+   so the manager can suggest the original app name during restore.
+2. Keep the archive private. It can contain sign-ins, app data, Windows programs,
+   settings and permissions. Separately back up files in shared Linux folders.
+   Runtime builds and previous Windows environment snapshots are excluded.
+3. Choose **Restore backup** in the sidebar and select a trusted backup you made.
+   Confirm the original name. Restore requires the original Transom directory,
+   an available runtime and an unused app name. Restore refuses to replace an
+   existing installation. Review **Permissions** and **Health** after restoring.
+
+## Resolve runtime issues
+
+Follow the diagnostic suggestions under **Health**. When local compatibility reports
+are available, **Tested runtimes** shows the build, display environment and date
+for each matching result. Reports never change your selection.
+
+Use **View log** in **Health** for the end of the last launch log. Logs may contain
+sensitive data. Review them before sharing. **Choose runtime** shows available
+alternatives already installed on this machine. To add a trusted local build,
+see [runtime management](RUNTIMES.md). Close the app and create a backup before switching.
+
+* **Review** shows the target runtime. Switching creates a copy of the Windows
+  environment. Check available space first.
+* **Roll back** swaps current and previous environments. Files inside the current
+  Windows drive stay in the other snapshot. Another rollback swaps them back.
+  Only one snapshot is kept. Read the runtime guide before discarding it.
+* **Recover** finishes an interrupted change. Other settings stay locked until
+  recovery completes.
+
 If a command times out, refresh before retrying. A change may already have been
 saved. To investigate from a terminal, use `transom diagnose APP`,
 `transom desktop show APP`, `transom permissions show APP` or `transom logs APP`.
@@ -53,5 +98,7 @@ saved. To investigate from a terminal, use `transom diagnose APP`,
 
 Run `python3 -IB -m unittest discover -s tests -p test_manager.py -v`.
 The GTK test uses a private Xvfb display and temporary app data. It exercises
-cancellation, confirmation, saved settings, search and refresh. It skips when
-GTK 4, PyGObject or Xvfb is unavailable.
+cancellation, confirmation, saved settings, search and refresh. A second GTK
+test scripts the file chooser and runs a portable install, backup and restore
+through the CLI using a disposable test runtime. GTK tests skip when GTK 4,
+PyGObject or Xvfb is unavailable. Sandbox tests also need bubblewrap.

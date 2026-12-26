@@ -166,6 +166,43 @@ class Profiles(Base):
         self.assertTrue(cli('profile', 'apply')['enabled'])
         self.assertEqual(cli('desktop', 'show')['file_picker'], 'native')
 
+    def test_diagnose_local_evidence_and_private_log(self):
+        import compatibility
+        build = 'b' * 64
+        (T.RUNTIME / 'BUILD-INFO').write_text('build_id=' + build)
+        (self.app.dir / 'last-run.log').write_text('private path err:winediag:nodrv_CreateWindow')
+        checks = {k: 'passed' for k in compatibility.workflow_steps(self.fixtures['putty'])}
+        checks['wayland'] = 'untested'
+        row = dict(self.source, ok=True, checks=checks, passed=[k for k in checks if checks[k] == 'passed'])
+        report = self.w.root / 'local.json'
+
+        def record(t):
+            report.write_text(json.dumps(dict(schema=3, desktop=['xvfb'], timestamp=t, build=build,
+                                              apps={'putty': row})))
+            compatibility.command(T.BASE, ['import', str(report)])
+
+        record(1234)
+        result = self.command('diagnose')
+        self.assertNotIn('private path', str(result))
+        self.assertIn('window driver', result['hints'][0])
+        self.assertEqual(result['tested_runtimes'], [dict(id='default', build=build, desktop='xvfb', tested=1234)])
+        row['ok'] = False
+        checks['reopen'] = 'failed'
+        row['passed'].remove('reopen')
+        record(1235)
+        self.assertEqual(self.command('diagnose')['tested_runtimes'], [])
+
+    def test_wayland_dependencies_ignore_launcher_library_path(self):
+        import types
+        folder = T.RUNTIME / 'lib/wine/x86_64-unix'
+        folder.mkdir(parents=True)
+        (folder / 'winewayland.so').write_bytes(b'libxkbregistry.so.0\0')
+        with patch.object(T.desktop.subprocess, 'run', return_value=types.SimpleNamespace(stdout='libxkbregistry.so.0\n')) as run:
+            self.assertEqual(T.desktop.wayland_missing(T.RUNTIME), ['libxkbregistry.so.0'])
+            self.assertNotIn('LD_LIBRARY_PATH', run.call_args.kwargs['env'])
+            (folder / 'libxkbregistry.so.0').touch()
+            self.assertEqual(T.desktop.wayland_missing(T.RUNTIME), [])
+
 
 if __name__ == '__main__':
     unittest.main()
