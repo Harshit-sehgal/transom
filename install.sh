@@ -49,7 +49,7 @@ running() {
   for p in /proc/[0-9]*; do
     [ "$p" = "/proc/$$" ] || [ "$p" = "/proc/$PPID" ] && continue
     exe=$(readlink "$p/exe" 2>/dev/null || true)
-    case $exe in "$base"/runtime/*|"$real"/runtime/*) echo "${p#/proc/} ${exe}"; return 0 ;; esac
+    case $exe in "$base"/runtime/*|"$real"/runtime/*|"$base"/runtimes/*|"$real"/runtimes/*) echo "${p#/proc/} ${exe}"; return 0 ;; esac
     cmd=$(cat "$p/cmdline" 2>/dev/null | tr '\0' ' ' || true)
     case $cmd in *" $base/lib/transom "*|*" $bindir/transom "*) echo "${p#/proc/} ${cmd}"; return 0 ;; esac
   done
@@ -70,6 +70,16 @@ swap() { # swap NAME: put NAME.prev back as NAME, and the current NAME aside as 
 if [ "$mode" = rollback ]; then
   refuse_if_running
   [ -d "$base/runtime.prev" ] && [ -d "$base/lib.prev" ] || die "no previous version to go back to"
+  if [ ! -f "$base/lib.prev/lib/runtimes.py" ] && ! python3 -I - "$base/apps" <<'PYTHON'
+import json, pathlib, sys
+for path in pathlib.Path(sys.argv[1]).glob("*/app.json"):
+    conf = json.loads(path.read_text())
+    if "runtime_pending" in conf or conf.get("runtime_selection", "default") != "default":
+        sys.exit(1)
+PYTHON
+  then
+    die "the older launcher cannot handle per-app runtimes. Restore the default runtime for pinned apps before rolling back."
+  fi
   swap runtime
   swap lib
   say "rolled back; the replaced versions are kept as runtime.prev and lib.prev (run --rollback again to undo)"

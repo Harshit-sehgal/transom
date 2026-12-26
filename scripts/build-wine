@@ -118,6 +118,7 @@ glibc=$(run bash -c 'for f in /w/stage/opt/transom/bin/* /w/stage/opt/transom/li
   echo "glibc_min=$glibc"
   echo "arch=x86_64"
 } > "$rt/BUILD-INFO"
+python3 -I -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1]); import runtimes; print("build_id=" + runtimes.digest(pathlib.Path(sys.argv[2])))' "$here/lib" "$rt" >> "$rt/BUILD-INFO"
 
 mv "$rt" "$out"
 rm -rf "$work/stage"
