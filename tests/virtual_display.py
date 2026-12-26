@@ -10,8 +10,10 @@ def display():
     read, write = os.pipe()
     with os.fdopen(read, 'rb') as ready:
         try:
+            # xwininfo may be the last X client between launches. A reset then
+            # can interrupt Wine connecting to the display.
             proc = subprocess.Popen(['Xvfb', '-displayfd', str(write), '-screen', '0', '1280x800x24',
-                                     '-nolisten', 'tcp'], pass_fds=(write,))
+                                     '-noreset', '-nolisten', 'tcp'], pass_fds=(write,))
         finally:
             os.close(write)
         try:
