@@ -38,15 +38,32 @@ class Server:
 
     def __init__(self, test):
         self.files, self.hits, self.apps = {}, [], {}
+        self.unchanged, self.cut, self.pause = False, False, 0       # how it answers for the catalogue: 304; only a half of it, until goes_on
+        self.answers, self.goes_on = threading.Event(), threading.Event()
+        self.answers.set()
+        test.addCleanup(lambda: (self.answers.set(), self.goes_on.set()))
         me = self
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 me.hits.append(self.path)
                 data = me.files.get(self.path)
+                if data is not None and self.path == '/source2.msix':
+                    if not me.answers.wait(30):
+                        return
+                    if me.unchanged and 'If-Modified-Since' in self.headers:
+                        self.send_response(304)
+                        return self.end_headers()
                 self.send_response(200 if data is not None else 404)
                 self.send_header('Content-Length', str(len(data or b'')))
                 self.end_headers()
+                if data is not None and self.path == '/source2.msix' and me.cut:
+                    self.wfile.write(data[:len(data) // 2])
+                    return me.goes_on.wait(30)
+                while self.path == '/source2.msix' and me.pause and data:
+                    self.wfile.write(data[:len(me.files[self.path]) // 10 + 1])
+                    data = data[len(me.files[self.path]) // 10 + 1:]
+                    time.sleep(me.pause)
                 self.wfile.write(data or b'')
 
             def log_message(self, *a):
@@ -246,6 +263,86 @@ class Catalogue(base.Base):
             self.assertEqual(len(c.find('tool')), 1)
             with self.assertRaises(W.CatalogueError):
                 W.Catalogue(self.w.base / 'other')
+
+    def asked(self):
+        n = self.s.hits.count('/source2.msix')
+        self.s.hits.clear()
+        return n
+
+    def old_copy(self, hours):
+        W.Catalogue(self.w.base / 'cache')
+        t = time.time() - hours * 3600
+        os.utime(self.w.base / 'cache/winget.db', (t, t))
+        self.s.hits.clear()
+
+    def apps(self, n=3):
+        for i in range(n):
+            self.w.app(f'app{i}', winget={'id': 'Acme.Tool', 'version': '1.0'})
+
+    def test_a_failed_download_is_not_repeated_for_every_app(self):
+        self.apps()
+        self.old_copy(5)
+        self.s.cut = True
+        self.s.goes_on.set()
+        r = self.w.cli('update', '--all')
+        self.assertEqual(self.asked(), 1)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.count('network error: the connection ended early'), 3, r.stdout)     # and none is "up to date"
+        self.assertNotIn('up to date', r.stdout)
+        self.s.cut = False
+        r = self.w.cli('update', '--all')
+        self.assertEqual((r.returncode, r.stdout.count('up to date')), (0, 3), r.stderr)
+
+    def test_an_unchanged_catalogue_is_not_asked_for_again(self):
+        self.apps()
+        self.old_copy(5)
+        db = self.w.base / 'cache/winget.db'
+        before, self.s.unchanged = db.stat().st_mtime, True
+        for _ in range(2):
+            r = self.w.cli('update', '--all')
+            self.assertEqual((r.returncode, r.stdout.count('up to date')), (0, 3), r.stderr)
+        self.assertEqual(self.asked(), 1)
+        self.assertEqual(db.stat().st_mtime, before)      # the next question to the server is still "newer than this?"
+        t = time.time() - 2 * 3600
+        os.utime(db.with_name('winget.checked'), (t, t))
+        self.assertEqual(self.w.cli('update', '--all').returncode, 0)
+        self.assertEqual(self.asked(), 1)
+        os.utime(db.with_name('winget.checked'), (time.time() + 9999,) * 2)      # a clock that was wrong
+        self.assertEqual(self.w.cli('update', '--all').returncode, 0)
+        self.assertEqual(self.asked(), 1)
+
+    def test_search_does_not_wait_long_for_a_newer_copy(self):
+        for how in ('no answer', 'slow'):
+            with self.subTest(how):
+                self.old_copy(5)
+                self.s.answers.clear() if how == 'no answer' else None
+                self.s.cut = how == 'slow'
+                start = time.monotonic()
+                r = self.w.cli('search', 'tool')
+                self.assertLess(time.monotonic() - start, 8)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('Acme.Tool', r.stdout)
+                self.assertIn('is 5 hours old', r.stderr)
+                self.assertIn('Acme.Tool', self.w.cli('search', 'tool').stdout)      # the next one does not try at all
+                self.assertEqual(self.asked(), 1)
+                (self.w.base / 'cache/winget.slow').unlink()
+                self.s.answers.set()
+                self.s.cut = False
+                r = self.w.cli('search', 'tool')
+                self.assertEqual((r.stderr, self.asked()), ('', 1))
+
+    def test_a_slow_download_that_goes_on_is_waited_for(self):
+        self.old_copy(5)
+        self.s.pause = .25      # for each tenth of the file
+        c = W.Catalogue(self.w.base / 'cache', wait=1)
+        self.assertEqual((c.stale, c.age), (None, 0))
+        self.old_copy(5)
+        self.assertIn('takes more than 1 second', W.Catalogue(self.w.base / 'cache', wait=1, enough=86400).stale)
+        W.FAILED.clear()
+        self.s.answers.clear()
+        start = time.monotonic()
+        self.assertIn('network error', W.Catalogue(self.w.base / 'cache', wait=1).stale)
+        self.assertLess(time.monotonic() - start, 1.4)
 
     @needs_bwrap
     @needs_x
