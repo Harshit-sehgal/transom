@@ -21,6 +21,22 @@ def _check(conf, state):
             or not isinstance(state, dict) or 'pending' in state):
         raise ValueError('finish installation, updates or runtime recovery first')
 
+    def strings(items):
+        return isinstance(items, list) and all(isinstance(item, str) for item in items)
+
+    desktop = conf.get('desktop', {})
+    if not isinstance(desktop, dict) or not strings(desktop.get('mime', [])):
+        raise ValueError('invalid desktop settings')
+    for entry in conf['entries'].values():
+        if (not isinstance(entry, dict) or not isinstance(entry.get('title'), str)
+                or not strings(entry.get('schemes', []))
+                or not any(entry.get(k) for k in ('exe', 'package_exe', 'line'))
+                or any(k in entry and not isinstance(entry[k], str)
+                       for k in ('exe', 'package_exe', 'line'))
+                or any(entry.get(k) is not None and not isinstance(entry[k], str)
+                       for k in ('icon', 'window_class'))):
+            raise ValueError('invalid application launcher')
+
 
 def _json(archive, name, obj):
     data = json.dumps(obj).encode()
@@ -49,7 +65,7 @@ def _save(T, app, path):
     conf = app.conf
     state = json.loads(T.state_file(app).read_text()) if T.state_file(app).exists() else {}
     _check(conf, state)
-    if not T.app_profiles._prefix_ok(T, app):
+    if not T.app_profiles.prefix_ok(T, app.dir):
         raise ValueError('prefix incomplete')
     for key in ('runtime_previous', 'snapshot_revision', 'previous_build'):
         conf.pop(key, None)
@@ -129,9 +145,8 @@ def _restore(T, app, path):
         _check(conf, json.loads((stage / 'update.json').read_bytes()))
         if any(not (stage / name).is_dir() for name in ROOTS):
             raise ValueError('incomplete backup')
-        for name, flags in [('prefix/system.reg', os.O_RDONLY), ('prefix/drive_c', os.O_DIRECTORY)]:
-            fd = T.open_under(stage, stage / name, flags)
-            os.close(fd)
+        if not T.app_profiles.prefix_ok(T, stage):
+            raise ValueError('prefix incomplete')
         T.runtime_root(conf)
         # Even an empty directory may belong to a concurrent installation.
         libc = ctypes.CDLL(None, use_errno=True)

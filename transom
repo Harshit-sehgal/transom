@@ -36,7 +36,7 @@ when a window stops answering: what each thread was doing, for finding the bug).
 """
 import configparser, contextlib, errno, fcntl, glob, hashlib, json, mmap, os, re, select, shlex, shutil, signal, socket, stat, struct
 import subprocess, sys, tempfile, threading, time, types
-import urllib.parse, urllib.request, unicodedata, zipfile
+import urllib.parse, urllib.request, unicodedata, zipfile, zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -1459,20 +1459,41 @@ def copy_file(src, dest):
             shutil.copyfileobj(s, d, 1 << 20)
 
 
+def template_index(z):
+    index = json.loads(z.read('index.json'))
+    if index['key'] != template_key():
+        raise ValueError('outdated template')
+    if (not isinstance(index['programs'], list) or not isinstance(index['folders'], list)
+            or not isinstance(index['links'], dict) or not isinstance(index['copies'], dict)
+            or 'prefix/drive_c' not in index['folders']
+            or 'prefix/system.reg' not in z.namelist()):
+        raise ValueError('incomplete template')
+    for name in (*index['folders'], *index['copies'], *index['links'], *z.namelist()):
+        if name != 'index.json' and (name.split('/')[0] not in ('prefix', 'home') or '..' in name.split('/')):
+            raise ValueError('invalid template path')
+    for twin in index['copies'].values():
+        if Path(twin).is_absolute() or '..' in Path(twin).parts:
+            raise ValueError('invalid template source')
+    return index
+
+
+def template_ready(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            template_index(z)
+            return z.testzip() is None
+    except (OSError, EOFError, ValueError, TypeError, AttributeError, KeyError, zipfile.BadZipFile,
+            RuntimeError, zlib.error):
+        return False
+
+
 def use_template(app):
     """Make the prefix from the template. False, with nothing left of it, if there is none that fits"""
-    import zlib
     try:
         with zipfile.ZipFile(BASE / 'cache/prefix.zip') as z:
-            index = json.loads(z.read('index.json'))
-            if index['key'] != template_key() or not re.fullmatch(r'[A-Za-z0-9/._ +-]+', str(app.dir)):
+            index = template_index(z)
+            if not re.fullmatch(r'[A-Za-z0-9/._ +-]+', str(app.dir)):
                 return False
-            for name in (*index['folders'], *index['copies'], *index['links'], *z.namelist()):
-                if name != 'index.json' and (name.split('/')[0] not in ('prefix', 'home') or '..' in name.split('/')):
-                    raise ValueError('invalid template path')
-            for twin in index['copies'].values():
-                if Path(twin).is_absolute() or '..' in Path(twin).parts:
-                    raise ValueError('invalid template source')
             for name in index['folders']:
                 (app.dir / name).mkdir(parents=True, exist_ok=True)
             programs = set(index['programs'])
@@ -1496,7 +1517,7 @@ def use_template(app):
             for name, target in index['links'].items():
                 (app.dir / name).symlink_to(target.replace(*path_forms(app)[0][::-1]))
         return True
-    except (OSError, EOFError, ValueError, TypeError, AttributeError, KeyError, zipfile.BadZipFile, zlib.error) as e:
+    except (OSError, EOFError, ValueError, TypeError, AttributeError, KeyError, zipfile.BadZipFile, RuntimeError, zlib.error) as e:
         for d in (app.prefix, app.home):
             rm_any(d)
         if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -1512,21 +1533,16 @@ def cmd_prepare(args):
     cache.mkdir(parents=True, exist_ok=True)
     need_tools({}, gui=False)
     with runtime_lock(cache, exclusive=True):
-        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
-            with zipfile.ZipFile(cache / 'prefix.zip') as z:
-                if json.loads(z.read('index.json'))['key'] == template_key() and not z.testzip():
-                    return print('The Windows environment template is up to date.')
+        if template_ready(cache / 'prefix.zip'):
+            return print('The Windows environment template is up to date.')
         need_space(cache, 2 * GIB, 'a new Windows environment')
         with tempfile.TemporaryDirectory(dir=cache, prefix='prepare-') as scratch:
             app = App(Path(scratch).name, parent=cache)
             app.save(dict(user='user', entries={}, share=[], env={}, block_hosts=[], installing=True,
                           downloads=False, camera=False, microphone=False))
             new_prefix(app)
-        if not (cache / 'prefix.zip').is_file():
+        if not template_ready(cache / 'prefix.zip'):
             die('could not cache this environment. New installations can still initialize Wine directly.')
-        with zipfile.ZipFile(cache / 'prefix.zip') as z:
-            if json.loads(z.read('index.json'))['key'] != template_key():
-                die('the environment template is out of date')
         print('Prepared the Windows environment template.')
 
 

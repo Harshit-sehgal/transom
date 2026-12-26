@@ -12,7 +12,8 @@ from unittest.mock import patch
 def receiver(folder):
     import gi
     gi.require_version('Gtk', '3.0')
-    from gi.repository import Gtk, Gdk
+    from gi.repository import Gtk, Gdk, GLib
+    import signal
 
     def receive(widget, context, x, y, selection, info, timestamp):
         (folder / str(info)).write_bytes(selection.get_data())
@@ -29,6 +30,14 @@ def receiver(folder):
     window.drag_dest_set(Gtk.DestDefaults.MOTION | Gtk.DestDefaults.DROP, formats, Gdk.DragAction.COPY)
     window.connect('drag-data-received', receive)
     window.show_all()
+
+    def close():
+        window.destroy()
+        Gdk.Display.get_default().flush()
+        Gtk.main_quit()
+        return False
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, close)
     Gtk.main()
 
 
@@ -94,6 +103,8 @@ class Drop(unittest.TestCase):
     def test_roundtrip(self):
         from PIL import ImageGrab
         world, app, downloads, socket, shared, start = self.prepare()
+        # Let Weston finish the closing animation before terminating its shell.
+        self.addCleanup(time.sleep, .6)
         gtk = start([sys.executable, '-I', __file__, '--receiver', world.root],
                     WAYLAND_DISPLAY=socket, GDK_BACKEND='wayland', NO_AT_BRIDGE='1', XDG_DATA_DIRS='/usr/local/share:/usr/share')
         with (patch.dict(os.environ, WAYLAND_DISPLAY=socket), patch.object(T, 'RUNTIME', runtime),

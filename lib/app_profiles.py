@@ -79,10 +79,10 @@ def session_busy(app):
     return _busy(app.inside / 'lock')
 
 
-def _prefix_ok(T, app):
+def prefix_ok(T, directory):
     for name, flags in (('system.reg', os.O_RDONLY), ('drive_c', os.O_DIRECTORY)):
         try:
-            fd = T.open_under(app.dir, app.prefix / name, flags)
+            fd = T.open_under(directory, directory / 'prefix' / name, flags)
         except OSError:
             return False
         try:
@@ -161,7 +161,7 @@ def inspect_app(T, app, conf, locked):
             issues.append('runtime incomplete')
     except (OSError, ValueError):
         issues.append('runtime unavailable')
-    if not _prefix_ok(T, app):
+    if not prefix_ok(T, app.dir):
         issues.append('prefix incomplete')
     paths = _menu_paths(T, app, conf)
     if not paths:

@@ -61,6 +61,24 @@ class Backups(unittest.TestCase):
         self.run_cmd('restore', error=True)
         self.assertFalse(list(T.APPS.iterdir()))
 
+    def test_damaged_metadata_or_registry_is_never_published(self):
+        self.run_cmd('backup')
+        self.app.dir.rename(self.w.root / 'old')
+        original = self.path.rename(self.w.root / 'original')
+        for name, replacement in [('app.json', b'{"entries":{"demo":null}}'),
+                                  ('app.json', b'{"entries":{"demo":{"exe":"a","title":"a","schemes":1}}}'),
+                                  ('prefix/system.reg', b'')]:
+            with self.subTest(replacement=replacement):
+                with tarfile.open(original) as src, tarfile.open(self.path, 'w:gz') as dest:
+                    for member in src:
+                        if member.name == name:
+                            member.size = len(replacement)
+                            dest.addfile(member, io.BytesIO(replacement))
+                        else:
+                            dest.addfile(member, src.extractfile(member) if member.isfile() else None)
+                self.run_cmd('restore', error=True)
+                self.assertFalse(list(T.APPS.iterdir()))
+
     def test_unsafe_entries(self):
         self.run_cmd('backup')
         self.app.dir.rename(self.w.root / 'old')

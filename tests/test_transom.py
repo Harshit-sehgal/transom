@@ -1807,6 +1807,16 @@ class Template(Base):
             self.assertFalse(T.all_apps())
         self.assertFalse(self.install('prepared')[1])
 
+    def test_prepare_rebuilds_incomplete_template_with_current_key(self):
+        self.assertEqual(self.w.cli('prepare').returncode, 0)
+        with zipfile.ZipFile(self.zip) as z:
+            index = z.read('index.json')
+        with zipfile.ZipFile(self.zip, 'w') as z:
+            z.writestr('index.json', index)
+        result = self.w.cli('prepare')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.install('prepared')[1])
+
     def test_second_prefix_is_the_same_but_for_its_identity(self):
         (one, by_wine), (two, by_wine2) = self.install('one'), self.install('second')
         self.assertEqual((by_wine, by_wine2), (True, False))
