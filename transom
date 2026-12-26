@@ -12,6 +12,9 @@
   transom auto-update on|off|status                      check every few hours (a systemd user timer)
   transom list | stop NAME | logs NAME | doctor | --version
   transom remove NAME [--yes]                            deletes the app and its data (asks first)
+  transom desktop show APP | reset APP | associate APP TYPE... | dissociate APP TYPE...
+  transom permissions show APP | allow/deny APP RESOURCE | read-only APP downloads | grant/revoke APP DIR | reset APP
+  transom autostart list | enable APP | disable APP
   transom compatibility APP | import REPORT.json          show or import local test results
   transom runtime list | add ID DIRECTORY | remove ID
   transom runtime use APP ID|default | rollback APP | recover APP | forget APP --yes
@@ -36,7 +39,7 @@ HOME = Path.home()
 LAUNCHER = Path(os.path.realpath(__file__))     # menu entries and timers must name the real file, not a link to it
 HERE = LAUNCHER.parent
 sys.path.insert(0, str(HERE / 'lib'))           # python3 -I leaves the folder of the script out
-import runtimes
+import runtimes, desktop, documents
 # install.sh puts the launcher in BASE/lib, beside BASE/runtime: that BASE is meant when nothing else is said
 BASE = Path(os.environ.get('TRANSOM_HOME') or (HERE.parent if HERE.name == 'lib' and (HERE.parent / 'runtime').is_dir() else
                                                HOME / '.local/share/transom'))
@@ -386,7 +389,7 @@ def unsafe_share(p):
     """Why an app must not get this folder or file with write access, or None. It could plant a program that the user starts
     later (menu entry, autostart, shell start-up file, this tool itself), or it holds the keys and sockets of the session."""
     p = Path(os.path.realpath(p))
-    guarded = [BASE, MENU, HERE, RUN, HOME / '.local/bin', HOME / '.local/share/applications', HOME / '.ssh', HOME / '.gnupg',
+    guarded = [BASE, MENU, HERE, RUN, desktop.startup_dir(), HOME / '.local/bin', HOME / '.local/share/applications', HOME / '.ssh', HOME / '.gnupg',
                HOME / '.config/autostart', HOME / '.config/systemd', HOME / '.config/environment.d', HOME / '.bashrc',
                HOME / '.profile', HOME / '.bash_profile', HOME / '.bash_login', HOME / '.zshrc', HOME / '.zshenv', HOME / '.xprofile',
                HOME / '.pam_environment', HOME / '.bash_logout', HOME / '.xinitrc', HOME / '.xsession', HOME / '.xsessionrc',
@@ -569,6 +572,8 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
             warn(f'not sharing {d} with {app.name}: {why}')
         else:
             cmd += ['--bind', real, d]
+    for folder, path in desktop.known_folders(conf, unsafe_share):
+        cmd += ['--bind', path, app.home / folder]
     for f in extra_ro:
         cmd += ['--ro-bind', f, f]
     for f in extra_rw:
@@ -1598,6 +1603,8 @@ def write_menu(app, conf):
     for i, (ident, e) in enumerate(conf['entries'].items()):
         browser = conf.get('browser') is True and i == 0        # the app's main program, not its other entries
         categories, mime = menu_kind(list(e.get('schemes', [])) + (['http', 'https'] if browser else []), browser, taken)
+        if i == 0:
+            mime += ''.join(t + ';' for t in sorted(set(conf.get('desktop', {}).get('mime', [])) & desktop.MIME))
         icon = 'application-x-executable'
         data = read_under(app.dir, Path(e['icon']), 4 << 20) if e.get('icon') else None
         if data and data[:8] == b'\x89PNG\r\n\x1a\n':       # a PNG, not a copy of some file that the app pointed to
@@ -2433,11 +2440,14 @@ def _cmd_run(app, rest):
     for a in rest:
         if not a.startswith(('-', '/', 'file://')) and os.path.exists(a):      # from a terminal: report.txt, ./folder/x
             a = os.path.abspath(a)
-        p = Path(urllib.parse.unquote(a[7:]) if a.startswith('file://') else a)
+        try:
+            p = documents.local_path(a) if a.startswith('file://') else Path(a)
+        except ValueError:
+            die('invalid file URI: not a file on this computer')
         if CONTROL.search(a) or CONTROL.search(str(p)):      # also after %0A is decoded: one line of the fifo is one command
             die('an argument has a line break or control character')
-        if a.startswith('file://') and not p.is_absolute():
-            die(f'{a} is not a file on this computer')
+        if a.startswith('file://') and not p.exists():
+            die(f'file does not exist: {p}')
         if a.startswith('file://') or (p.is_absolute() and p.exists()):
             given, p = Path(os.path.abspath(p)), Path(os.path.realpath(p))
             shares = {os.path.realpath(Path(d).expanduser()): Path(d).expanduser() for d in conf.get('share', [])}
@@ -2538,6 +2548,7 @@ def cmd_menu(args):
         if args == ['on'] and not app.conf.get('installing'):
             write_menu(app, app.conf)
         elif args == ['off']:
+            desktop.startup(app, '', '', False)
             remove_menu(app)
 
 
@@ -2557,6 +2568,7 @@ def _cmd_remove(app, yes):
         if not ok:
             die('nothing was deleted')
     lock = lock_app(app)        # held until the folder is gone: no new start in between
+    desktop.startup(app, '', '', False)
     remove_menu(app)
     delete_app(app)
     if shutil.which('update-desktop-database'):
@@ -2687,6 +2699,51 @@ def doctor_checks():
     return out
 
 
+def cmd_settings(args, permissions=False):
+    if len(args) < 2:
+        die('give an action and an app name. See transom --help')
+    app, _ = get(args[1:2])
+    if args[0] == 'show':
+        conf = app.conf
+        settings = desktop.permissions(conf) if permissions else {
+            **{k: v[0] for k, v in desktop.OPTIONS.items()}, **conf.get('desktop', {})}
+        print(json.dumps(settings, indent=2))
+        return
+    with runtime_lock(app.dir, exclusive=True):
+        conf = app.conf
+        if conf.get('installing') or 'runtime_pending' in conf:
+            die('finish installation or runtime recovery first')
+        options = args[:1] + args[2:]
+        try:
+            if permissions:
+                desktop.permit(conf, options, unsafe_share)
+            else:
+                desktop.configure(conf, options)
+        except ValueError as e:
+            die(str(e))
+        app.save(conf)
+        if not permissions:
+            write_menu(app, conf)
+
+
+def cmd_autostart(args):
+    if args == ['list']:
+        for app in all_apps():
+            path = desktop.startup_dir() / f'transom-{app.name}.desktop'
+            if desktop.managed(path):
+                print(app.name)
+        return
+    if len(args) != 2 or args[0] not in ('enable', 'disable'):
+        die('autostart list | enable APP | disable APP')
+    app, _ = get(args[1:])
+    if not app.conf.get('entries') or app.conf.get('installing'):
+        die('finish installation first')
+    try:
+        desktop.startup(app, app.name, quote_exec([LAUNCHER, 'run', app.name]), args[0] == 'enable')
+    except (OSError, ValueError) as e:
+        die(str(e))
+
+
 def cmd_doctor(_):
     bad = False
     for level, text in doctor_checks():
@@ -2758,7 +2815,8 @@ def cmd_import_winapp(args):
 
 
 def main(argv):
-    cmds = {'compatibility': cmd_compatibility, 'runtime': cmd_runtime,
+    cmds = {'desktop': cmd_settings, 'permissions': lambda args: cmd_settings(args, True), 'autostart': cmd_autostart,
+            'compatibility': cmd_compatibility, 'runtime': cmd_runtime,
             'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
             'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu}

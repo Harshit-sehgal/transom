@@ -63,3 +63,5 @@ protect you if the release page itself is taken over: the release files are not 
 ## Report a problem
 
 Please report it privately through "Report a vulnerability" on the Security page of the GitHub repository, not in a public issue.
+
+Folder grants allow replacing or deleting files throughout the shared folder. Close the app before revoking access. See [Linux desktop integration](docs/DESKTOP.md).

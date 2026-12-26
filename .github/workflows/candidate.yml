@@ -1,0 +1,124 @@
+name: candidate
+
+# A manual run produces a preview artifact. Only the separate tag workflow
+# can turn a verified package into a draft release.
+on:
+  pull_request:
+    paths:
+      - 'wine/**'
+      - 'shim/**'
+      - 'scripts/build-wine'
+      - 'scripts/make-release'
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Also run experimental desktop profiles
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      VERSION: ${{ inputs.version || format('0.0.0-preview.{0}', github.run_id) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract \
+            weston libxkbregistry0 libwayland-egl1 python3-gi gcc-mingw-w64-x86-64 \
+            libglib2.0-bin desktop-file-utils xdotool python3-pil
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Fetch and verify pinned stable runtime
+        run: scripts/fetch-stable "$RUNNER_TEMP/stable"
+      - name: Build the complete Wine tree and pack a clean release
+        run: |
+          scripts/build-wine --work "$RUNNER_TEMP/build" --cpus "$(nproc)" --mem 14g
+          scripts/make-release "${VERSION#v}" --runtime "$RUNNER_TEMP/build/runtime" --out "$RUNNER_TEMP/dist"
+      - name: Install archives and check build and tree IDs
+        run: |
+          scripts/unpack-candidate "$RUNNER_TEMP/dist" "$RUNNER_TEMP/stable" "$RUNNER_TEMP/installed"
+          mkdir "$RUNNER_TEMP/evidence"
+          cp "$RUNNER_TEMP/dist/BUILD-INFO" "$RUNNER_TEMP/evidence/"
+          # Each probe resolves its launcher relative to tests/. Run against
+          # the extracted launcher and libraries, never the source checkout.
+          cp -R tests "$RUNNER_TEMP/installed/base/lib/"
+      - name: Check desktop file activation and native dialogs
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          python3 -I tests/open_with.py ../runtime 2>&1 | tee "$RUNNER_TEMP/evidence/open-with.log"
+          if grep -qx 'native_picker=1' ../runtime/BUILD-INFO; then
+            python3 -I tests/picker.py ../runtime x86_64 2>&1 | tee "$RUNNER_TEMP/evidence/picker.log"
+          elif [ -f tests/picker.py ]; then
+            echo 'Native picker probe present but candidate lacks native_picker=1' >&2
+            exit 1
+          fi
+        shell: bash
+      - name: Compare matched X11 profiles and test stable to candidate migration and rollback
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          out="$RUNNER_TEMP/evidence"
+          samples=()
+          if tests/e2e.sh --help | grep -q -- '--repeat'; then samples=(--repeat 5); fi
+          tests/e2e.sh --runtime "$RUNNER_TEMP/stable" --switch-runtime ../runtime \
+            "${samples[@]}" --output "$out/stable.json"
+          tests/e2e.sh --runtime ../runtime --baseline "$out/stable.json" \
+            "${samples[@]}" --output "$out/compatibility.json"
+      - name: Verify native Wayland separately on capable candidates
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          if grep -qx 'wayland=1' ../runtime/BUILD-INFO; then
+            tests/e2e.sh --runtime ../runtime --wayland --output "$RUNNER_TEMP/evidence/weston.json"
+          fi
+      - name: Optional experimental profiles
+        if: github.event_name == 'workflow_dispatch' && inputs.extended
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          out="$RUNNER_TEMP/evidence"
+          if ! tests/e2e.sh --help | grep -q -- '--extended'; then
+            echo '::warning::This revision has no extended profiles. Only core profiles were tested.'
+            exit 0
+          fi
+          python3 -I -c 'from PIL import features; assert features.check("xcb"), "Pillow needs XCB for Xvfb"'
+          tests/e2e.sh --runtime "$RUNNER_TEMP/stable" --extended --repeat 5 --output "$out/extended-stable.json"
+          tests/e2e.sh --runtime ../runtime --extended --repeat 5 --baseline "$out/extended-stable.json" \
+            --output "$out/extended.json"
+      - name: Include compatibility evidence and check final package
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          for report in "$RUNNER_TEMP"/evidence/*.json; do
+            cp "$report" .
+            sha256sum "$(basename "$report")" >> SHA256SUMS
+          done
+          sha256sum --strict -c SHA256SUMS
+      - name: Retain test reports and build logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: evidence-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/evidence
+            ${{ runner.temp }}/build/logs/build.log
+          retention-days: 14
+          overwrite: true
+      - name: Retain verified release archives
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: candidate-${{ github.run_id }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+          compression-level: 0
