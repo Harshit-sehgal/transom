@@ -147,12 +147,16 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
 def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, wayland, backend, cli, window):
     steps = result['passed']
     samples, memory, timings = [], [], {}
+
+    def launch_inputs(attempt):
+        return (lab_matrix.inputs(name, home, attempt) or lab_expanded.inputs(name, home, app, attempt)
+                or lab_documents.inputs(name, home, attempt))
+
     for i in range(1 + repeat):
         attempt = 'first' if not i else 'reopen'
         result['current'] = attempt
         require(not window(), 'stale window')
-        inputs = (lab_matrix.inputs(name, home, i) or lab_expanded.inputs(name, home, app, i)
-                  or lab_documents.inputs(name, home, i))
+        inputs = launch_inputs(i)
         start = time.monotonic()
         proc = subprocess.Popen([launcher, 'run', name, *inputs], env=env)
         try:
@@ -233,7 +237,7 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
             log.unlink(missing_ok=True)
             native = dict(env, WAYLAND_DISPLAY=socket)
             del native['DISPLAY']
-            native_inputs = lab_matrix.inputs(name, home, repeat + 1)
+            native_inputs = launch_inputs(repeat + 1)
             proc = subprocess.Popen([launcher, 'run', name, '--display', 'wayland', *native_inputs], env=native)
             try:
                 start = time.monotonic()
