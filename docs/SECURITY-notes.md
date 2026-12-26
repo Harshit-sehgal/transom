@@ -180,7 +180,7 @@ also one that looks like a notice of the system, and close the notices of others
 **S19 Sound and GPU.** The app never gets the real PulseAudio socket (it would give the microphone, other programs' sound
 streams and modules that create files and ports outside the sandbox). It gets the socket of a filter (`lib/sound.py`) that passes on playback commands and, with `"microphone": true`, recording.
 The launcher binds only that socket at `$XDG_RUNTIME_DIR/pulse/native`, read only. `/dev/dri` and `/dev/nvidia*` are the drivers' own attack surface; they are what makes graphics fast. Tests: `tests/test_sound.py`, `Cmdline.test_security_sound_only_through_the_filter`.
-`/dev/video*` only with `"camera": true`.
+`/dev/video*` only with `"camera": true`. `/dev/ntsync` (locks and events, Linux 6.14 and later) is open to every user of the computer; `"ntsync": false` keeps it out.
 
 **S20 `/sys`, `/proc`, `machine-id`.** `/sys` is read only and shows hardware (MAC addresses, DMI) that Wine and the GPU
 stack look at; `/etc/machine-id` identifies the computer. `/proc` is the sandbox's own (pid namespace), except `/proc/net`

@@ -797,6 +797,11 @@ class Cmdline(Base):
             c = self.cmd(app, conf={**app.conf, **conf})
             self.assertEqual(any(v in c for v in video), expect and bool(video))
 
+    def test_ntsync_can_be_switched_off(self):
+        app = self.w.app()
+        self.assertIn('/dev/ntsync', self.cmd(app))
+        self.assertNotIn('/dev/ntsync', self.cmd(app, conf={**app.conf, 'ntsync': False}))
+
     def test_etc_secrets_hidden(self):
         c = self.cmd()
         for d in T.ETC_HIDE:
@@ -2187,6 +2192,23 @@ class Doctor(Base):
         r = self.w.cli('doctor')
         self.assertEqual(r.returncode, 1)
         self.assertIn('user namespaces', r.stdout)
+
+    def test_ntsync(self):
+        dev, module = self.w.root / 'ntsync', self.w.root / 'modules' / os.uname().release / 'kernel/drivers/misc/ntsync.ko.zst'
+        check = lambda: T.ntsync_check(str(dev), str(self.w.root / 'modules'))
+        self.assertIsNone(check())                                      # an older kernel: nothing to say
+        module.parent.mkdir(parents=True)
+        module.touch()
+        level, text = check()
+        self.assertEqual(level, 'warn')
+        self.assertIn('modprobe ntsync', text)
+        dev.touch()
+        self.assertEqual(check()[0], 'ok')
+
+    def test_wine_is_built_with_ntsync(self):
+        """configure leaves ntsync out without an error if the header is not there, and Ubuntu 24.04 does not have it"""
+        self.assertIn('COPY ntsync.h /usr/include/linux/ntsync.h', (ROOT / 'wine/Dockerfile').read_text())
+        self.assertIn('NTSYNC_IOC_EVENT_READ', (ROOT / 'wine/ntsync.h').read_text())
 
     def test_warnings_do_not_fail(self):
         checks = T.doctor_checks()

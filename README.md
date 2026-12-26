@@ -64,6 +64,9 @@ keeps your apps.
 `transom doctor` says whether everything is in place. On Ubuntu 24.04 and later, sandboxes may be switched off for
 programs without an AppArmor profile; the installer and `doctor` tell you how to allow it.
 
+Linux 6.14 and later has a part, `ntsync`, that makes locks and events of Windows programs much faster. Many systems do not load it
+by themselves. If yours has it but did not load it, `doctor` gives the command.
+
 ## Use
 
     transom search WORDS
@@ -115,6 +118,7 @@ style of the desktop, also while it is open.
 | `"theme"` | the desktop's | `"dark"` or `"light"`: keep these colours; `false`: leave the app's Windows setting alone |
 | `"browser"` | `false` | `true`: offer the app as a web browser in the desktop's settings |
 | `"args"`, `"env"` | empty | extra arguments and environment variables for every start |
+| `"ntsync"` | `true` | `false`: run without the fast locks of the kernel, if an app hangs with them |
 | `"block_hosts"` | `[]` | host names that the app cannot look up |
 
 ## What works

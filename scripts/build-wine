@@ -120,6 +120,9 @@ glibc=$(run bash -c 'for f in /w/stage/opt/transom/bin/* /w/stage/opt/transom/li
 } > "$rt/BUILD-INFO"
 python3 -I -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1]); import runtimes; print("build_id=" + runtimes.digest(pathlib.Path(sys.argv[2])))' "$here/lib" "$rt" >> "$rt/BUILD-INFO"
 
+# configure drops support for ntsync without an error if it does not find linux/ntsync.h
+grep -qa /dev/ntsync "$rt/bin/wineserver" || { echo "build-wine: Wine was built without ntsync (wine/ntsync.h)" >&2; exit 1; }
+
 mv "$rt" "$out"
 rm -rf "$work/stage"
 du -sb "$out" | awk '{print "build-wine: runtime " $1 " bytes"}'
