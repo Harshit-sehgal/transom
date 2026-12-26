@@ -10,8 +10,10 @@
   transom exec NAME WINDOWS-PROGRAM [ARGS]...            for example: transom exec dia winecfg
   transom update [NAME... | --all] [--quiet]             look for a new version and install it, as Windows does
   transom auto-update on|off|status                      check every few hours (a systemd user timer)
-  transom list | stop NAME | logs NAME | doctor | --version
+  transom list [--json] | stop NAME | logs NAME | doctor | --version
   transom remove NAME [--yes]                            deletes the app and its data (asks first)
+  transom profile show|apply|disable APP
+  transom diagnose APP | repair APP
   transom doctor --desktop [--json]
   transom desktop show APP | set APP KEY VALUE | reset APP | associate APP TYPE... | dissociate APP TYPE...
   transom permissions show APP | allow/deny APP RESOURCE | read-only APP downloads | grant/revoke APP DIR | reset APP
@@ -40,7 +42,7 @@ HOME = Path.home()
 LAUNCHER = Path(os.path.realpath(__file__))     # menu entries and timers must name the real file, not a link to it
 HERE = LAUNCHER.parent
 sys.path.insert(0, str(HERE / 'lib'))           # python3 -I leaves the folder of the script out
-import runtimes, desktop, documents
+import runtimes, desktop, documents, app_profiles
 # install.sh puts the launcher in BASE/lib, beside BASE/runtime: that BASE is meant when nothing else is said
 BASE = Path(os.environ.get('TRANSOM_HOME') or (HERE.parent if HERE.name == 'lib' and (HERE.parent / 'runtime').is_dir() else
                                                HOME / '.local/share/transom'))
@@ -901,6 +903,7 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
             return dict(app.conf, runtime_selection=app.migration[1], downloads=False, share=[], entries={}, env={})
         conf = {k: v for k, v in app.conf.items() if not k.startswith('_')}
         if gui:
+            conf['desktop'] = {**app_profiles.defaults(conf), **conf.get('desktop', {})}
             conf['_features'] = desktop.features(runtimes.metadata(runtime_root(conf)))
             conf['_backend'] = graphics(conf, getattr(app, 'display', None))
             ident = getattr(app, 'entry', None) or next(iter(conf.get('entries', {})), 'main')
@@ -2062,7 +2065,7 @@ def install_winget(app, cat, row):
     for e in list(entries.values())[:1]:        # many apps register their links only when they first run
         e['schemes'] = sorted(links | set(e['schemes']))
     return entries, {'browser': {'http', 'https'} <= links, 'winget': {
-        'id': row['id'], 'version': row['version'], 'kind': x['kind'], 'scope': x['scope'], 'arch': str(x['Architecture']).lower(),
+        'id': row['id'], 'version': row['version'], 'sha256': x['InstallerSha256'].lower(), 'kind': x['kind'], 'scope': x['scope'], 'arch': str(x['Architecture']).lower(),
         **({'key': key, 'shown': now[key][1]} if key else {})}}
 
 
@@ -2102,6 +2105,12 @@ def update_winget(app, state, quiet):
         conf['winget'] = src
         app.save(conf)
     old = src.get('version')
+    # A self-update invalidates any defaults tied to the downloaded installer.
+    if 'sha256' in src and src.get('shown') and src.get('key'):
+        shown = uninstall_entries(app).get(src['key'], ('', '', ''))[1]
+        if shown != src['shown']:
+            src.pop('sha256')
+            app.save(conf)
     if winget_current(app, src, row):
         state.pop('pending', None)
         return 'current', f'up to date ({old})'
@@ -2124,7 +2133,7 @@ def update_winget(app, state, quiet):
     now = uninstall_entries(app)
     key = src.get('key') if src.get('key') in now else own_entry(before, now, str(manifest.get('PackageName') or app.name))
     conf = app.conf
-    conf['winget'] = {**src, 'version': row['version'], 'kind': x['kind'], **({'key': key, 'shown': now[key][1]} if key else {})}
+    conf['winget'] = {**src, 'version': row['version'], 'sha256': x['InstallerSha256'].lower(), 'kind': x['kind'], **({'key': key, 'shown': now[key][1]} if key else {})}
     main = next(iter(conf['entries'].values()))
     if entries and (x['kind'] in loose or not entry_exists(app, main)):
         conf['entries'] = entries       # the program has another name or folder now
@@ -2636,7 +2645,18 @@ def _cmd_exec(app, rest):
     sys.exit(r)
 
 
-def cmd_list(_):
+def cmd_list(args):
+    if args == ['--json']:
+        rows = []
+        for app in all_apps():
+            try:
+                conf = app.conf
+                if not conf.get('installing') and conf.get('entries'):
+                    rows.append(dict(name=app.name, title=plain(next(iter(conf['entries'].values()))['title'])))
+            except (SystemExit, KeyError, TypeError, AttributeError):
+                continue
+        print(json.dumps(rows))
+        return
     for app in all_apps():
         try:
             conf = app.conf
@@ -2830,7 +2850,7 @@ def cmd_settings(args, permissions=False):
     if args[0] == 'show':
         conf = app.conf
         settings = desktop.permissions(conf) if permissions else {
-            **{k: v[0] for k, v in desktop.OPTIONS.items()}, **conf.get('desktop', {})}
+            **{k: v[0] for k, v in desktop.OPTIONS.items()}, **app_profiles.defaults(conf), **conf.get('desktop', {})}
         if not permissions:
             root = runtime_root(conf)
             features = desktop.features(runtimes.metadata(root))
@@ -2843,16 +2863,36 @@ def cmd_settings(args, permissions=False):
             except ValueError as e:
                 display = None
                 reasons.append(str(e))
+            active = None
+            if app_profiles.session_busy(app):
+                value = read_under(app.inside, app.inside / 'backend', 8)
+                if value in (b'wayland', b'x11'):
+                    active = value.decode()
             picker = 'wine'
+            scope = 'shared folders'
             if settings['file_picker'] == 'native':
                 picker = 'native'
                 if not (features['native_picker'] and 'FileChooser' in caps['portals'] and desktop.gio_available()):
                     picker = None
                     reasons.append('native picker requires runtime support, FileChooser and PyGObject')
-            settings['effective'] = dict(display=display, file_picker=picker, features=features,
+                elif caps['documents']:
+                    scope = 'shared folders and temporary grants if the Documents mount is available'
+                elif not downloads(conf) and not any(Path(d).expanduser().is_dir() and not unsafe_share(Path(d).expanduser())
+                                                     for d in conf.get('share', [])):
+                    picker = None
+                    reasons.append('no shared folder or Documents portal available')
+            tray = settings['tray'] == 'on'
+            if tray and not (features['desktop_tray'] and (RUN / 'bus').exists() and desktop.gio_available()):
+                tray = False
+                reasons.append('tray requires runtime support, the session bus and PyGObject')
+            identity = display == 'wayland' or settings['window_identity'] == 'on'
+            if identity and not features['window_identity']:
+                identity = False
+                reasons.append('runtime lacks window identity support')
+            settings['effective'] = dict(display=display, active_display=active, file_picker=picker,
+                                         file_scope=scope if picker else None, features=features,
                                          documents=caps['documents'], permissions=desktop.permissions(conf),
-                                         tray=settings['tray'] == 'on' and features['desktop_tray'] and
-                                         (RUN / 'bus').exists() and desktop.gio_available(), reasons=reasons)
+                                         window_identity=identity, tray=tray, reasons=reasons)
         print(json.dumps(settings, indent=2))
         return
     with runtime_lock(app.dir, exclusive=True):
@@ -2986,6 +3026,8 @@ def main(argv):
             'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
             'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu}
+    for action in ('profile', 'diagnose', 'repair'):
+        cmds[action] = lambda args, key=action: app_profiles.command(sys.modules[__name__], key, args)
     if argv[:1] in (['--version'], ['version']):
         return print(f'transom {VERSION}')
     if argv[:1] in (['--help'], ['-h'], ['help']) or argv[1:2] in (['--help'], ['-h']) and argv[0] in cmds:

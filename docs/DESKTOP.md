@@ -147,3 +147,25 @@ X11 where applicable. Record the desktop version, build ID, app version and resu
 | Clipboard and drops | Round-trip formatted text and images. Copy and drop shared files, then check an unshared path remains inaccessible. |
 | Tray and media | Activate the tray item, open its context menu, disable notices, play and pause with media keys. |
 | Devices | Verify denial first, then enable one resource at a time. Test microphone, camera and CUPS printing. |
+
+## App profiles and recovery
+
+    transom list --json
+    transom profile show putty
+    transom profile disable putty
+    transom profile apply putty
+    transom diagnose putty
+    transom repair putty
+
+Profiles match the exact WinGet ID, version and verified installer SHA-256. A local filename
+or a registry match alone cannot enable one. The reviewed PuTTY and 7-Zip entries keep Wine
+dialogs. Explicit desktop preferences take priority. Disabling a profile survives updates.
+Applying it again enables matching defaults without changing permissions or user preferences.
+An update check clears the installer hash if the registered version changed independently.
+An undetected self-update may leave the old identity in place until the next check.
+
+Use `desktop show` to compare the requested settings with runtime support, the current
+display and available services. Portal discovery cannot confirm a usable Documents mount
+until launch. The diagnostic command checks the prefix, program, runtime and menu entries.
+Repair only regenerates menu launchers and icons. It refuses busy or incomplete apps and
+pending updates or migrations. It leaves the Windows prefix, user documents and grants alone.
