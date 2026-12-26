@@ -28,7 +28,7 @@ successful run prints `PASS` and exits zero. Missing prerequisites fail the test
 
 ## Exercise Windows dialogs through GTK
 
-Install Xvfb, xdotool, the x86-64 MinGW compiler and xdg-desktop-portal-gtk.
+Install Xvfb, xdotool, xclip, the x86-64 MinGW compiler and xdg-desktop-portal-gtk.
 Choose a runtime with native picker support. A Windows application runs in its own
 sandbox with Downloads disabled and no shared folders. A second virtual X display
 hosts the GTK picker. The test opens and replaces a file, cancels Save As, selects

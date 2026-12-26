@@ -41,7 +41,25 @@ def drive(screen, flags, targets):
     x('key', 'ctrl+l')
     time.sleep(.15)
     x('key', 'ctrl+a')
-    x('type', '--delay', '4', path)
+    # Keep Unicode and punctuation independent of the virtual keyboard layout.
+    env = dict(os.environ, DISPLAY=screen)
+    command = ['xclip', '-selection', 'clipboard']
+    with subprocess.Popen([*command, '-quiet'], env=env, stdin=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as owner:
+        try:
+            owner.stdin.write(path.encode())
+            owner.stdin.close()
+            for _ in range(50):
+                data = subprocess.run([*command, '-o'], env=env, capture_output=True, timeout=3)
+                if data.returncode == 0 and data.stdout == path.encode():
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError('test clipboard did not receive the requested path')
+            x('key', 'ctrl+v')
+            time.sleep(.25)
+        finally:
+            owner.terminate()
     time.sleep(.35)
     x('key', 'Return')
     if flags & 2:
@@ -56,5 +74,6 @@ def select(choose, screen, targets, bus, name, flags, suggestion, patterns, stop
         actual = choose(bus, name, flags, suggestion, patterns, stopped)
         keys.result()
     if sorted(actual) != sorted(targets):
+        print("Chooser selection differed", actual, targets, flush=True)
         raise ValueError(f'GTK returned unexpected selection: {actual}')
     return actual
