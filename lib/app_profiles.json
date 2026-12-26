@@ -1,0 +1,14 @@
+[
+  {
+    "id": "PuTTY.PuTTY",
+    "version": "0.83",
+    "sha256": "16cbe40fb24ce2d422afddb5a90a5801ced32ef52c22c2fc77b25a90837f28ad",
+    "desktop": {"file_picker": "wine"}
+  },
+  {
+    "id": "7zip.7zip",
+    "version": "26.06",
+    "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
+    "desktop": {"file_picker": "wine"}
+  }
+]

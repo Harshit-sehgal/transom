@@ -41,7 +41,7 @@ is downloaded from its publisher when you install it, and the publisher's terms 
 
 - A PC with an Intel or AMD processor (x86-64).
 - glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39, or anything later. Arch works too.
-- A desktop with X11, or Wayland with XWayland (the default on GNOME and KDE).
+- X11 or XWayland. Native Wayland is also available on compatible runtimes. See [Desktop integration](docs/DESKTOP.md).
 - `bubblewrap`, `xdg-dbus-proxy`, `python3`, `openssl`, `cabextract`, `zstd`, `curl` and `fontconfig`. The installer names
   the ones that are missing, with the command that adds them.
 - About 1 GB for the runtime, and 1 to 3 GB for each app.
@@ -78,13 +78,30 @@ programs without an AppArmor profile; the installer and `doctor` tell you how to
 
 `transom --help` lists all of them.
 
+**Optional GTK manager.** With a release that includes the manager, use
+`./install.sh --manager` and run `transom-manager`. It requires GTK 4 and PyGObject
+(`gir1.2-gtk-4.0` and `python3-gi` on Ubuntu). From a source checkout, run
+`tools/transom-manager` against your installed apps. Search, launch, adjust desktop
+settings, grant folder access or repair missing launchers. The [manager guide](docs/MANAGER.md)
+explains confirmation and recovery. The launcher works independently of GTK.
+
+**Verified releases.** For a tagged build with GitHub attestations, follow the
+[verification guide](docs/RELEASE.md) to verify the installer before running it
+and require provenance for the release manifest.
+
 **Testing a different Wine build.** `transom runtime list` shows installed builds and the apps that depend on them.
 You can pin one app to a local build and keep a rollback copy. See [Runtime management and real-app tests](docs/RUNTIMES.md)
 for switching, recovery and importing local results with `transom compatibility`.
 
-**Your files.** An app sees your Downloads folder. A file that you open with `transom run NAME FILE` is visible too, but only that
-one file: some programs cannot save to it, because they write a new file beside it. To work on files elsewhere, add their
-folder to `"share"` (below).
+**Desktop integration.** Run `transom doctor --desktop` to inspect your session. Try
+`transom run putty --display wayland` for one launch. [Desktop integration](docs/DESKTOP.md)
+covers native file dialogs, Open With, permissions, scaling, autostart and known limits.
+
+**Your files.** An app normally sees Downloads. Use `transom permissions deny NAME downloads` to hide it.
+Open a file with `transom run NAME -- FILE` or register an editor with `transom desktop associate NAME text/plain`.
+The Documents portal can pass individual files to a running app. A shared working folder supports
+editors that save by replacing a file, even without that portal.
+Use `transom permissions grant NAME DIRECTORY` only for folders you trust the app to change.
 
 **Updates.** Transom looks for new versions every five hours. It starts to do that with the first app that has a source for
 updates; `transom auto-update off` stops it.
@@ -157,8 +174,8 @@ For games, use Steam for Linux with Proton. It is made for them and Transom is n
 
 ## Is it safe?
 
-An app cannot see your home folder, your SSH keys, your other apps or the desktop's services. It can use the network, your
-Downloads folder and, unless you isolate it, the X11 screen, where any program can watch the others.
+By default, an app can use the network, Downloads, the display and any documents you open with it.
+Shared X11 allows programs to watch other X11 windows. Native Wayland exposes your compositor's protocols.
 [SECURITY.md](SECURITY.md) says what the sandbox stops and what it does not. Please read it before you use a browser
 for important accounts or run a program that you do not trust.
 

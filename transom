@@ -6,12 +6,18 @@
   transom install APP [--name NAME] [--yes]              by name or id, from the recipes (aside) or from the winget catalogue:
                                                          transom install obsidian, transom install VideoLAN.VLC
   transom search WORDS...                                look for an app in the winget catalogue
-  transom run NAME [ENTRY] [--] [ARGS or FILES or LINKS]...
+  transom run NAME [--display auto|x11|wayland] [ENTRY] [--] [ARGS or FILES or LINKS]...
   transom exec NAME WINDOWS-PROGRAM [ARGS]...            for example: transom exec dia winecfg
   transom update [NAME... | --all] [--quiet]             look for a new version and install it, as Windows does
   transom auto-update on|off|status                      check every few hours (a systemd user timer)
-  transom list | stop NAME | logs NAME | doctor | --version
+  transom list [--json] | stop NAME | logs NAME | doctor | --version
   transom remove NAME [--yes]                            deletes the app and its data (asks first)
+  transom profile show|apply|disable APP
+  transom inspect APP | diagnose APP | repair APP
+  transom doctor --desktop [--json]
+  transom desktop show APP | set APP KEY VALUE | reset APP | associate APP TYPE... | dissociate APP TYPE...
+  transom permissions show APP | allow/deny APP RESOURCE | read-only APP downloads | grant/revoke APP DIR | reset APP
+  transom autostart list | enable APP | disable APP
   transom compatibility APP | import REPORT.json          show or import local test results
   transom runtime list | add ID DIRECTORY | remove ID
   transom runtime use APP ID|default | rollback APP | recover APP | forget APP --yes
@@ -36,7 +42,7 @@ HOME = Path.home()
 LAUNCHER = Path(os.path.realpath(__file__))     # menu entries and timers must name the real file, not a link to it
 HERE = LAUNCHER.parent
 sys.path.insert(0, str(HERE / 'lib'))           # python3 -I leaves the folder of the script out
-import runtimes
+import runtimes, desktop, documents, app_profiles
 # install.sh puts the launcher in BASE/lib, beside BASE/runtime: that BASE is meant when nothing else is said
 BASE = Path(os.environ.get('TRANSOM_HOME') or (HERE.parent if HERE.name == 'lib' and (HERE.parent / 'runtime').is_dir() else
                                                HOME / '.local/share/transom'))
@@ -386,7 +392,7 @@ def unsafe_share(p):
     """Why an app must not get this folder or file with write access, or None. It could plant a program that the user starts
     later (menu entry, autostart, shell start-up file, this tool itself), or it holds the keys and sockets of the session."""
     p = Path(os.path.realpath(p))
-    guarded = [BASE, MENU, HERE, RUN, HOME / '.local/bin', HOME / '.local/share/applications', HOME / '.ssh', HOME / '.gnupg',
+    guarded = [BASE, MENU, HERE, RUN, desktop.startup_dir(), HOME / '.local/bin', HOME / '.local/share/applications', HOME / '.ssh', HOME / '.gnupg',
                HOME / '.config/autostart', HOME / '.config/systemd', HOME / '.config/environment.d', HOME / '.bashrc',
                HOME / '.profile', HOME / '.bash_profile', HOME / '.bash_login', HOME / '.zshrc', HOME / '.zshenv', HOME / '.xprofile',
                HOME / '.pam_environment', HOME / '.bash_logout', HOME / '.xinitrc', HOME / '.xsession', HOME / '.xsessionrc',
@@ -510,7 +516,8 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
             env[k] = os.environ[k]
     if re.search(r'utf-?8', os.environ.get('LC_ALL', ''), re.I):
         env['LC_ALL'] = os.environ['LC_ALL']
-    display = xdisplay or ('' if conf.get('x11') == 'isolated' else os.environ.get('DISPLAY', ''))
+    native = conf.get('_backend') == 'wayland'
+    display = '' if native else xdisplay or ('' if conf.get('x11') == 'isolated' else os.environ.get('DISPLAY', ''))
     if display:
         env['DISPLAY'] = display
     cmd = ['bwrap', '--die-with-parent', '--unshare-user', '--disable-userns', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
@@ -527,6 +534,24 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
     for d in ['/dev/dri', '/dev/ntsync', *glob.glob('/dev/nvidia*'), *(glob.glob('/dev/video*') if conf.get('camera') is True else [])]:
         cmd += ['--dev-bind-try', d, d]
     cmd += ['--tmpfs', '/tmp', '--tmpfs', '/run', '--tmpfs', '/home', '--perms', '0700', '--tmpfs', RUN]
+    if native:
+        sock = desktop.wayland_socket(RUN)
+        if not sock:
+            die('the Wayland session ended')
+        cmd += ['--ro-bind', sock, RUN / 'transom-wayland']
+        env['WAYLAND_DISPLAY'] = 'transom-wayland'
+        if (runtime_root(conf) / 'lib/wine/x86_64-unix/libxkbregistry.so.0').is_file():
+            env['LD_LIBRARY_PATH'] = RUNTIME / 'lib/wine/x86_64-unix'
+    if view := conf.get('_documents'):
+        if view.mount:
+            cmd += ['--bind', view.mount, '/run/transom-documents']
+    if '_backend' in conf:
+        env.update(conf.get('_status_files', {}))
+        features = conf.get('_features', {})
+        if features.get('graphics'):
+            env['TRANSOM_GRAPHICS'] = conf['_backend']
+        if features.get('window_identity') and (native or conf.get('desktop', {}).get('window_identity') == 'on'):
+            env['TRANSOM_APP_ID'] = conf['_desktop_id']
     resolv = os.path.realpath('/etc/resolv.conf')
     if resolv.startswith('/run/'):
         cmd += ['--ro-bind-try', resolv, resolv]
@@ -556,8 +581,10 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
     cmd += ['--ro-bind-try', app.updates, app.updates, '--ro-bind-try', BASE / 'fonts', app.home / '.local/share/fonts/transom']
     if conf.get('printers') is True:
         cmd += ['--ro-bind-try', '/run/cups/cups.sock', '/run/cups/cups.sock']
+    pairs = []
     dl = downloads(conf)
     if dl:
+        pairs.append((dl.resolve(), app.home / 'Downloads'))
         cmd += ['--ro-bind' if conf.get('downloads') == 'ro' else '--bind', dl, app.home / 'Downloads']
     for d in conf.get('share', []):
         d = Path(d).expanduser()
@@ -569,6 +596,19 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
             warn(f'not sharing {d} with {app.name}: {why}')
         else:
             cmd += ['--bind', real, d]
+            pairs.append((real, d))
+    if view:
+        view.set_shares(pairs)
+        if (inside / 'picker').is_socket():
+            if view.mount or pairs:
+                cmd += ['--ro-bind', inside / 'picker', '/run/transom-picker']
+                env['TRANSOM_PICKER'] = '1'
+            elif conf.get('desktop', {}).get('file_picker') == 'native':
+                die('native file picker needs a shared folder or a working Documents portal')
+    if native and conf.get('_features', {}).get('clipboard'):
+        env['TRANSOM_SHARED'] = '\n'.join(str(p) for pair in pairs if not any(CONTROL.search(str(v)) for v in pair) for p in pair)
+    for folder, path in desktop.known_folders(conf, unsafe_share):
+        cmd += ['--bind', path, app.home / folder]
     for f in extra_ro:
         cmd += ['--ro-bind', f, f]
     for f in extra_rw:
@@ -666,7 +706,8 @@ MPRIS = '''<node><interface name="org.mpris.MediaPlayer2"><method name="Raise"/>
 
 def theme_word(conf, scheme):
     """"dark", "light", or None to leave the colours of the app alone. scheme is the desktop's setting: 0 is no preference"""
-    want = conf.get('theme')
+    chosen = conf.get('desktop', {}).get('theme')
+    want = conf.get('theme') if chosen is None else {'off': False, 'system': None}.get(chosen, chosen)
     if want in ('dark', 'light'):
         return want
     return None if want is False or scheme is None else 'dark' if scheme == 1 else 'light'
@@ -712,6 +753,13 @@ def cmd_media(args):
     state, owner, parent = [None, '', '', ''], 0, os.getppid()
     V = GLib.Variant
 
+    status_item = None
+    if args[1:] == ['--desktop']:
+        from status import Status
+        icon = app.dir / f'icon-{slug(entry[0])}.png'
+        status_item = Status(app, bus, f'transom-{app.name}.{slug(entry[0])}',
+                             str(icon) if icon.is_file() else 'application-x-executable', read_under, send_line)
+
     def prop(name):
         if name == 'Metadata':
             m = {'mpris:trackid': V('o', '/transom/track'), 'xesam:title': V('s', state[1] or entry[1]['title'])}
@@ -734,6 +782,8 @@ def cmd_media(args):
         nonlocal state, owner
         if os.getppid() != parent:
             os._exit(0)
+        if status_item:
+            status_item.poll()
         try:    # the app can write anything here: no links, no pipes, not much of it
             fd = os.open(app.data / 'media', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with open(fd, 'rb') as f:
@@ -775,6 +825,8 @@ def cmd_sound(args):
 
 def display_problem(conf):
     """Why no window can be shown, or None"""
+    if conf.get('_backend') == 'wayland':
+        return None
     display, wayland = os.environ.get('DISPLAY', ''), os.environ.get('WAYLAND_DISPLAY')
     if conf.get('x11') == 'isolated':
         if (display and shutil.which('Xephyr')) or (wayland and shutil.which('Xwayland')):
@@ -831,7 +883,7 @@ def send_line(app, line):
         os.close(fd)
 
 
-SESSION_FILES = ('work', 'fifo', 'open', 'bus', 'pid', 'sound', 'xauth')
+SESSION_FILES = ('work', 'fifo', 'open', 'bus', 'pid', 'sound', 'xauth', 'backend', 'documents', 'picker')
 
 
 def child_dies_with_us():
@@ -849,7 +901,14 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
     def settings():
         if hasattr(app, 'migration'):
             return dict(app.conf, runtime_selection=app.migration[1], downloads=False, share=[], entries={}, env={})
-        return app.conf
+        conf = {k: v for k, v in app.conf.items() if not k.startswith('_')}
+        if gui:
+            conf['desktop'] = {**app_profiles.defaults(conf), **conf.get('desktop', {})}
+            conf['_features'] = desktop.features(runtimes.metadata(runtime_root(conf)))
+            conf['_backend'] = graphics(conf, getattr(app, 'display', None))
+            ident = getattr(app, 'entry', None) or next(iter(conf.get('entries', {})), 'main')
+            conf['_desktop_id'] = f'transom-{app.name}.{slug(ident)}'
+        return conf
 
     need_tools(settings(), gui and not send_line(app, ''))       # an open app has its display already
     app.joined = False
@@ -880,7 +939,20 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
         if not wait:
             lock.close()
             return None
-        if extra_rw and send_line(app, ''):     # an open sandbox cannot get more files
+        if getattr(app, 'display', 'auto') != 'auto' and (inside / 'backend').exists() and (inside / 'backend').read_text() != app.display:
+            die(f'close {app.name} to change its display')
+        if extra_rw and (inside / 'documents').is_socket() and send_line(app, ''):
+            try:
+                with documents.forward_batch(inside, extra_rw) as targets:
+                    request = document_line(app, targets.__getitem__)
+                    if not send_line(app, request):
+                        die('the app closed before receiving the document. Open it again.')
+            except (ValueError, OSError) as e:
+                die(f'cannot pass the document to {app.name}: {e}')
+            lock.close()
+            app.joined = True
+            return 0
+        if extra_rw and send_line(app, ''):
             text = f'{app.name} is open and cannot see {extra_rw[0].name}. Close it first, or put the file in Downloads.'
             notify(text)
             die(text)
@@ -897,13 +969,15 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
     app.updates.mkdir(exist_ok=True)      # bound read only: it has to exist for a sandbox that stays open to see files put there later
     for f in SESSION_FILES:
         (inside / f).unlink(missing_ok=True)
+    if gui:
+        (inside / 'backend').write_text(conf['_backend'])
     if work:
         (inside / 'work').touch()
     os.mkfifo(fifo, 0o600)
     os.mkfifo(inside / 'open', 0o600)
     (inside / 'pid').write_text(str(os.getpid()))
     make_fonts()
-    proxy = xserver = media = audio = links = fd = None
+    proxy = xserver = media = audio = links = fd = view = None
     stop_links = threading.Event()
     log = open(app.dir / 'last-run.log', 'wb')
     try:
@@ -926,7 +1000,15 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
         links.start()
         if conf.get('entries') and Path(f'{RUN}/bus').exists():
             rm_any(app.data / 'media')
-            media = subprocess.Popen([sys.executable, '-I', str(LAUNCHER), '_media', app.name], stdin=subprocess.DEVNULL,
+            if conf.get('_features', {}).get('desktop_tray') and conf.get('desktop', {}).get('tray') == 'on' and not work:
+                if desktop.gio_available():
+                    for key in ('tray', 'notice'):
+                        if key == 'notice' and conf.get('notifications') is False:
+                            continue
+                        rm_any(app.data / key)
+                        conf.setdefault('_status_files', {})['TRANSOM_' + key.upper()] = 'Z:' + str(app.data / key).replace('/', '\\')
+            shell_args = ['--desktop'] if conf.get('_status_files') else []
+            media = subprocess.Popen([sys.executable, '-I', str(LAUNCHER), '_media', app.name, *shell_args], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=child_dies_with_us)
         prog, pass_fds = seccomp_program(), []
         if prog:
@@ -934,8 +1016,30 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
             fd.write(prog)
             fd.seek(0)
             pass_fds = [fd.fileno()]
+        if gui and not work:
+            if conf.get('desktop', {}).get('file_picker') == 'native' and not conf['_features']['native_picker']:
+                die('native file picker requires a runtime with desktop integration')
+            view = documents.start(app, unsafe_share, downloads(conf))
+            if view and conf.get('desktop', {}).get('file_picker') == 'native' and not (inside / 'picker').is_socket():
+                die('native file picker requires the FileChooser portal and gdbus')
+            if view:
+                view.report = lambda reason: notify(reason, f'Transom — {app.name}')
+                conf['_documents'] = view
+                if view.mount and extra_rw and hasattr(app, 'document_args') and all(f.is_file() for f in extra_rw):
+                    try:
+                        line = document_line(app, view.grant)
+                        extra_rw = []
+                    except (OSError, ValueError) as e:
+                        die(f'cannot share document: {e}')
+            elif conf.get('desktop', {}).get('file_picker') == 'native':
+                die('native file picker requires PyGObject, gdbus and a FileChooser portal')
+        if gui:
+            line = desktop.prepare(app, conf, line)
         rc = subprocess.run(bwrap(app, conf, inside, extra_ro, net, extra_rw, xdisplay, pass_fds[0] if pass_fds else None) + ['bash', '-c', INIT, 'transom', line, str(RUNTIME)],
                             stdout=log, stderr=log, stdin=subprocess.DEVNULL, pass_fds=pass_fds).returncode
+        if not rc:
+            for marker, value in conf.get('_applied', {}).items():
+                marker.write_text(value)
         if rc:
             text = read_log(app)
             hint = explain_bwrap(text)
@@ -945,6 +1049,8 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
     finally:
         try:
             log.close()
+            if view:
+                view.close()
             if fd is not None:
                 fd.close()
             stop_links.set()
@@ -1104,6 +1210,8 @@ def manage_runtime(args):
             else:
                 runtimes.switch(app, args[-1], RUNTIME, BASE, lambda stage, target: migrate(app, stage, target),
                                 rollback=args[0] == 'rollback')
+            if args[0] != 'forget' and app.conf.get('entries'):
+                write_menu(app, app.conf)
             print(app.name, app.conf.get('runtime_selection', 'default'))
     else:
         die('runtime list | add ID DIRECTORY | remove ID | use APP ID | rollback APP | recover APP | forget APP --yes')
@@ -1604,15 +1712,24 @@ def write_menu(app, conf):
     MENU.mkdir(parents=True, exist_ok=True)
     remove_menu(app)
     taken = taken_schemes(app)
+    desktop_api = False
+    with contextlib.suppress(ValueError, OSError):
+        root = runtimes.resolve(BASE, RUNTIME, conf)
+        desktop_api = (desktop.features(runtimes.metadata(root))['window_identity'] and
+                       conf.get('desktop', {}).get('window_identity') == 'on')
     for i, (ident, e) in enumerate(conf['entries'].items()):
         browser = conf.get('browser') is True and i == 0        # the app's main program, not its other entries
         categories, mime = menu_kind(list(e.get('schemes', [])) + (['http', 'https'] if browser else []), browser, taken)
+        if i == 0:
+            mime += ''.join(t + ';' for t in sorted(set(conf.get('desktop', {}).get('mime', [])) & desktop.MIME))
         icon = 'application-x-executable'
         data = read_under(app.dir, Path(e['icon']), 4 << 20) if e.get('icon') else None
         if data and data[:8] == b'\x89PNG\r\n\x1a\n':       # a PNG, not a copy of some file that the app pointed to
             (app.dir / f'icon-{slug(ident)}.png').write_bytes(data)
             icon = str(app.dir / f'icon-{slug(ident)}.png')
         wm = re.sub(r'[^A-Za-z0-9._+-]', '', e.get('window_class') or os.path.basename(e.get('package_exe') or e.get('exe', '').replace('\\', '/')).lower())
+        if desktop_api:
+            wm = f'transom-{app.name}.{slug(ident)}'
         try:
             command = quote_exec([LAUNCHER, 'run', app.name, ident, '--'])
         except ValueError:
@@ -1958,7 +2075,7 @@ def install_winget(app, cat, row):
     for e in list(entries.values())[:1]:        # many apps register their links only when they first run
         e['schemes'] = sorted(links | set(e['schemes']))
     return entries, {'browser': {'http', 'https'} <= links, 'winget': {
-        'id': row['id'], 'version': row['version'], 'kind': x['kind'], 'scope': x['scope'], 'arch': str(x['Architecture']).lower(),
+        'id': row['id'], 'version': row['version'], 'sha256': x['InstallerSha256'].lower(), 'kind': x['kind'], 'scope': x['scope'], 'arch': str(x['Architecture']).lower(),
         **({'key': key, 'shown': now[key][1]} if key else {})}}
 
 
@@ -1998,6 +2115,12 @@ def update_winget(app, state, quiet):
         conf['winget'] = src
         app.save(conf)
     old = src.get('version')
+    # A self-update invalidates any defaults tied to the downloaded installer.
+    if 'sha256' in src and src.get('shown') and src.get('key'):
+        shown = uninstall_entries(app).get(src['key'], ('', '', ''))[1]
+        if shown != src['shown']:
+            src.pop('sha256')
+            app.save(conf)
     if winget_current(app, src, row):
         state.pop('pending', None)
         return 'current', f'up to date ({old})'
@@ -2020,7 +2143,7 @@ def update_winget(app, state, quiet):
     now = uninstall_entries(app)
     key = src.get('key') if src.get('key') in now else own_entry(before, now, str(manifest.get('PackageName') or app.name))
     conf = app.conf
-    conf['winget'] = {**src, 'version': row['version'], 'kind': x['kind'], **({'key': key, 'shown': now[key][1]} if key else {})}
+    conf['winget'] = {**src, 'version': row['version'], 'sha256': x['InstallerSha256'].lower(), 'kind': x['kind'], **({'key': key, 'shown': now[key][1]} if key else {})}
     main = next(iter(conf['entries'].values()))
     if entries and (x['kind'] in loose or not entry_exists(app, main)):
         conf['entries'] = entries       # the program has another name or folder now
@@ -2426,44 +2549,78 @@ def cmd_run(args):
         return _cmd_run(app, rest)
 
 
+def document_line(app, grant):
+    line, args, paths = app.document_args
+    args = args.copy()
+    for i, path in paths.items():
+        args[i] = shlex.quote('Z:' + str(grant(path)).replace('/', '\\'))
+    return ' '.join([line, *args])
+
+
 def _cmd_run(app, rest):
     conf = app.conf
     if conf.get('installing') or not conf.get('entries'):
         die(f'{app.name} was not installed completely. Remove it ("transom remove {app.name} --yes") and install it again')
+    if rest[:1] == ['--display']:
+        if len(rest) < 2:
+            die('--display needs auto, wayland or x11')
+        app.display = rest[1]
+        rest = rest[2:]
+    backend = graphics(conf, getattr(app, 'display', None))
     ident = next(iter(conf['entries']))
     if rest and rest[0] in conf['entries']:
         ident, rest = rest[0], rest[1:]
     if rest[:1] == ['--']:
         rest = rest[1:]
+    app.entry = ident
     e = conf['entries'][ident]
-    dl = downloads(conf)
-    dl = os.path.realpath(dl) if dl else None
+    # Resolve the XDG folder and each configured mount once per invocation.
+    # Still resolve every selected file, including symlinks, independently.
+    roots = None
+    paths = {}
     files, out = [], [shlex.quote(str(a)) for a in conf.get('args', [])]
     for a in rest:
         if not a.startswith(('-', '/', 'file://')) and os.path.exists(a):      # from a terminal: report.txt, ./folder/x
             a = os.path.abspath(a)
-        p = Path(urllib.parse.unquote(a[7:]) if a.startswith('file://') else a)
+        try:
+            p = documents.local_path(a) if a.startswith('file://') else Path(a)
+        except ValueError:
+            die('invalid file URI: not a file on this computer')
         if CONTROL.search(a) or CONTROL.search(str(p)):      # also after %0A is decoded: one line of the fifo is one command
             die('an argument has a line break or control character')
-        if a.startswith('file://') and not p.is_absolute():
-            die(f'{a} is not a file on this computer')
+        if a.startswith('file://') and not p.exists():
+            die(f'file does not exist: {p}')
         if a.startswith('file://') or (p.is_absolute() and p.exists()):
             given, p = Path(os.path.abspath(p)), Path(os.path.realpath(p))
-            shares = {os.path.realpath(Path(d).expanduser()): Path(d).expanduser() for d in conf.get('share', [])}
-            # The app can write in these folders: a link there may be its own work, to get at a file that you never meant to open
-            for d in filter(None, (dl, downloads(conf), *shares, *shares.values())):
-                if given.is_relative_to(d) and not p.is_relative_to(os.path.realpath(d)):
+            if roots is None:
+                downloads_dir = downloads(conf)
+                dl = downloads_dir.resolve() if downloads_dir else None
+                shares = {}
+                roots = {}
+                for raw in conf.get('share', []):
+                    mount = Path(raw).expanduser()
+                    real = Path(os.path.realpath(mount))
+                    shares[real] = mount
+                    roots[mount] = real
+                    roots[real] = real
+                if dl:
+                    roots[downloads_dir] = dl
+                    roots[dl] = dl
+            # A link in a writable mount may have been created by the app.
+            for alias, real in roots.items():
+                if given.is_relative_to(alias) and not p.is_relative_to(real):
                     die(f'{given} is a link to {p}, outside the folder that {app.name} may use. Open that file itself if you mean it')
-            shared = next((d for real, d in shares.items() if p.is_relative_to(real)), None)
+            shared = next((real for real in shares if p.is_relative_to(real)), None)
             if dl and p.is_relative_to(dl):
                 p = app.home / 'Downloads' / p.relative_to(dl)
             elif shared:
-                p = shared / p.relative_to(os.path.realpath(shared))
+                p = shares[shared] / p.relative_to(shared)
             else:
                 why = unsafe_share(p)
                 if why:
                     die(f'{app.name} may not write to {p}: {why}')
                 files.append(p)
+                paths[len(out)] = p
             a = 'Z:' + str(p).replace('/', '\\')
         out.append(shlex.quote(a))
     q = shlex.quote
@@ -2471,7 +2628,7 @@ def _cmd_run(app, rest):
         add_d3dcompiler(app)   # the download failed at install
     if 'package_exe' in e:
         stage = q(str(app.data / 'stage/app'))
-        line = f'cd {stage} && wine wineuwp-launch --stage "$PWD" --graphics x11 --exe {q(e["package_exe"])}'
+        line = f'cd {stage} && wine wineuwp-launch --stage "$PWD" --graphics {backend} --exe {q(e["package_exe"])}'
     elif 'exe' in e:
         line = f'wine {q(e["exe"])}'
     else:
@@ -2480,10 +2637,12 @@ def _cmd_run(app, rest):
         die(f'the entry {ident} of {app.name} is damaged')
     if conf.get('hangwatch') is True:
         line = f'{{ wine {q(str(RUNTIME / "shim/hangwatch.exe"))} & }}; {line}'
-    theme = theme_line(conf, desktop_scheme() if 'theme' not in conf else None)
+    follow = conf.get('desktop', {}).get('theme', 'system' if 'theme' not in conf else None) == 'system'
+    theme = theme_line(conf, desktop_scheme() if follow else None)
     if theme:
         line = f'{theme}; {line}'
     refresh_prefix(app)
+    app.document_args = line, out, paths
     start = time.monotonic()
     rc = sandbox(app, ' '.join([line, *out]), extra_rw=[f for f in files if f.exists()], work=False)
     if rc and time.monotonic() - start < 8:     # from the menu, nothing at all would be seen
@@ -2511,7 +2670,18 @@ def _cmd_exec(app, rest):
     sys.exit(r)
 
 
-def cmd_list(_):
+def cmd_list(args):
+    if args == ['--json']:
+        rows = []
+        for app in all_apps():
+            try:
+                conf = app.conf
+                if not conf.get('installing') and conf.get('entries'):
+                    rows.append(dict(name=app.name, title=plain(next(iter(conf['entries'].values()))['title'])))
+            except (SystemExit, KeyError, TypeError, AttributeError):
+                continue
+        print(json.dumps(rows))
+        return
     for app in all_apps():
         try:
             conf = app.conf
@@ -2547,6 +2717,7 @@ def cmd_menu(args):
         if args == ['on'] and not app.conf.get('installing'):
             write_menu(app, app.conf)
         elif args == ['off']:
+            desktop.startup(app, '', '', False)
             remove_menu(app)
 
 
@@ -2605,6 +2776,7 @@ def _cmd_remove(app, yes):
         if not ok:
             die('nothing was deleted')
     lock = lock_app(app)        # held until the folder is gone: no new start in between
+    desktop.startup(app, '', '', False)
     remove_menu(app)
     delete_app(app)
     if shutil.which('update-desktop-database'):
@@ -2693,9 +2865,9 @@ def doctor_checks():
     else:
         add('fail', f'the Wine runtime is missing: {RUNTIME}/bin/wine and wineserver. Put the runtime folder there.')
     display, wayland = os.environ.get('DISPLAY', ''), os.environ.get('WAYLAND_DISPLAY')
-    problem = display_problem({})
+    problem = display_problem({'_backend': graphics({})})
     if not problem:
-        add('ok', f'X display {display}')
+        add('ok', f'X display {display}' if display else f'Wayland display {wayland}')
     elif wayland and not display:
         add('fail', problem)
     else:
@@ -2735,7 +2907,141 @@ def doctor_checks():
     return out
 
 
-def cmd_doctor(_):
+def desktop_report(app, conf):
+    settings = {**{k: v[0] for k, v in desktop.OPTIONS.items()},
+                **app_profiles.defaults(conf), **conf.get('desktop', {})}
+    settings.setdefault('mime', [])
+    settings['supported_mime'] = sorted(desktop.MIME)
+    settings['autostart'] = desktop.managed(desktop.startup_dir() / f'transom-{app.name}.desktop')
+    root = runtimes.resolve(BASE, RUNTIME, conf)
+    features = desktop.features(runtimes.metadata(root))
+    caps = desktop.capabilities(root, RUN)
+    reasons = []
+    try:
+        display = desktop.backend(conf, root, RUN)
+        if display == 'wayland' and not features['wayland']:
+            raise ValueError('runtime lacks native Wayland support')
+    except ValueError as e:
+        display = None
+        reasons.append(str(e))
+    active = None
+    if app_profiles.session_busy(app):
+        value = read_under(app.inside, app.inside / 'backend', 8)
+        if value in (b'wayland', b'x11'):
+            active = value.decode()
+    picker = 'wine'
+    scope = 'shared folders'
+    if settings['file_picker'] == 'native':
+        picker = 'native'
+        if not (features['native_picker'] and 'FileChooser' in caps['portals'] and desktop.gio_available()):
+            picker = None
+            reasons.append('native picker requires runtime support, FileChooser and PyGObject')
+        elif caps['documents']:
+            scope = 'shared folders and temporary grants if the Documents mount is available'
+        elif not downloads(conf) and not any(Path(d).expanduser().is_dir() and not unsafe_share(Path(d).expanduser())
+                                             for d in conf.get('share', [])):
+            picker = None
+            reasons.append('no shared folder or Documents portal available')
+    tray = settings['tray'] == 'on'
+    if tray and not (features['desktop_tray'] and (RUN / 'bus').exists() and desktop.gio_available()):
+        tray = False
+        reasons.append('tray requires runtime support, the session bus and PyGObject')
+    identity = display == 'wayland' or settings['window_identity'] == 'on'
+    if identity and not features['window_identity']:
+        identity = False
+        reasons.append('runtime lacks window identity support')
+    settings['effective'] = dict(display=display, active_display=active, file_picker=picker,
+                                 file_scope=scope if picker else None, features=features,
+                                 documents=caps['documents'], permissions=desktop.permissions(conf),
+                                 window_identity=identity, tray=tray, reasons=reasons)
+    return settings
+
+
+def cmd_inspect(args):
+    """Read one configuration snapshot for all four manager panels."""
+    if len(args) != 1:
+        die('usage: transom inspect APP')
+    app, _ = get(args)
+    conf = app.conf
+    health = app_profiles.inspect_app(sys.modules[__name__], app, conf, locked=False)
+    try:
+        settings = desktop_report(app, conf)
+    except (OSError, ValueError) as e:
+        settings = {'unavailable': str(e)}
+    print(json.dumps(dict(desktop=settings, permissions=desktop.permissions(conf),
+                          profile=health.pop('profile'), diagnostics=health), indent=2))
+
+
+def cmd_settings(args, permissions=False):
+    if len(args) < 2:
+        die('give an action and an app name. See transom --help')
+    app, _ = get(args[1:2])
+    if args[0] == 'show':
+        conf = app.conf
+        try:
+            settings = desktop.permissions(conf) if permissions else desktop_report(app, conf)
+        except ValueError as e:
+            die(str(e))
+        print(json.dumps(settings, indent=2))
+        return
+    with runtime_lock(app.dir, exclusive=True):
+        conf = app.conf
+        if conf.get('installing') or 'runtime_pending' in conf:
+            die('finish installation or runtime recovery first')
+        options = args[:1] + args[2:]
+        try:
+            if permissions:
+                desktop.permit(conf, options, unsafe_share)
+            else:
+                desktop.configure(conf, options)
+        except ValueError as e:
+            die(str(e))
+        app.save(conf)
+        if not permissions:
+            write_menu(app, conf)
+
+
+def cmd_autostart(args):
+    if args == ['list']:
+        for app in all_apps():
+            path = desktop.startup_dir() / f'transom-{app.name}.desktop'
+            if desktop.managed(path):
+                print(app.name)
+        return
+    if len(args) != 2 or args[0] not in ('enable', 'disable'):
+        die('autostart list | enable APP | disable APP')
+    app, _ = get(args[1:])
+    with runtime_lock(app.dir, exclusive=True):
+        conf = app.conf
+        if not conf.get('entries') or conf.get('installing') or 'runtime_pending' in conf:
+            die('finish installation or runtime recovery first')
+        try:
+            desktop.startup(app, app.name, quote_exec([LAUNCHER, 'run', app.name]), args[0] == 'enable')
+        except (OSError, ValueError) as e:
+            die(str(e))
+
+
+def graphics(conf, override=None):
+    try:
+        root = runtime_root(conf)
+        selected = desktop.backend(conf, root, RUN, override)
+        if selected == 'wayland' and not desktop.features(runtimes.metadata(root))['wayland']:
+            raise ValueError('native Wayland requires a runtime advertising wayland support')
+        return selected
+    except ValueError as e:
+        die(str(e))
+
+
+def cmd_doctor(args):
+    if '--desktop' in args:
+        info = desktop.capabilities(RUNTIME, RUN)
+        info['color_scheme'] = desktop_scheme()
+        info['desktop_api'] = runtimes.metadata(RUNTIME).get('desktop_api', '0')
+        info['features'] = desktop.features(runtimes.metadata(RUNTIME))
+        info['native_picker'] = (info['features']['native_picker'] and
+                                 'FileChooser' in info['portals'] and desktop.gio_available())
+        print(json.dumps(info, indent=2) if '--json' in args else '\n'.join(f'{k:16} {v}' for k, v in info.items()))
+        return
     bad = False
     for level, text in doctor_checks():
         print(f'{level.upper():5}{text}')
@@ -2806,10 +3112,13 @@ def cmd_import_winapp(args):
 
 
 def main(argv):
-    cmds = {'compatibility': cmd_compatibility, 'runtime': cmd_runtime,
+    cmds = {'inspect': cmd_inspect, 'desktop': cmd_settings, 'permissions': lambda args: cmd_settings(args, True), 'autostart': cmd_autostart,
+            'compatibility': cmd_compatibility, 'runtime': cmd_runtime,
             'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
             'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu, '_prepare': cmd_prepare}
+    for action in ('profile', 'diagnose', 'repair'):
+        cmds[action] = lambda args, key=action: app_profiles.command(sys.modules[__name__], key, args)
     if argv[:1] in (['--version'], ['version']):
         return print(f'transom {VERSION}')
     if argv[:1] in (['--help'], ['-h'], ['help']) or argv[1:2] in (['--help'], ['-h']) and argv[0] in cmds:

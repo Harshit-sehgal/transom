@@ -83,7 +83,10 @@ appearance times and process-tree resident memory samples in KiB. Shared pages c
 more than once. Stop time includes launcher cleanup. Deltas are candidate minus baseline.
 Performance numbers are informational. A failed required case, a lost workflow step, a mismatched
 fixture or a setup failure returns a nonzero exit status. Check the console for setup failures.
-The release workflow runs the cases before packaging and attaches the report to the draft.
+The candidate workflow installs the release archives in a disposable home, verifies the Wine
+source tree and build identity and runs the extracted launcher. The migration test uses a pinned
+stable release and rejects a candidate with the same build ID. Only the tag workflow can create
+a draft release from verified artifacts.
 
     transom compatibility import dist/candidate.json
     transom compatibility putty
@@ -93,3 +96,47 @@ The local SQLite database records results by application, version, installer dig
 and test time. It accepts the shipped profiles. Import only reports you trust. An import never
 changes runtime selection, installs software or grants permissions. A pass describes only
 the steps listed. Keep the original JSON for measurements and detailed failure messages.
+
+## Desktop evidence
+
+    tests/e2e.sh --runtime /path/to/candidate --wayland --output dist/weston.json
+    tests/e2e.sh --runtime /path/to/candidate --compositor mutter --output dist/mutter.json
+    tests/e2e.sh --runtime /path/to/candidate --compositor kwin --output dist/kwin.json
+    tests/e2e.sh --runtime /path/to/candidate --expanded --output dist/expanded.json
+    tests/e2e.sh --runtime /path/to/stable --extended --repeat 5 --output dist/reference.json
+    tests/e2e.sh --runtime /path/to/candidate --extended --repeat 5 --baseline dist/reference.json --output dist/extended.json
+
+The app workflows run on private Xvfb displays. With `--wayland` the lab also starts each app
+with DISPLAY unset and checks the Wayland trace for an app ID, configured window and attached
+display buffer. This requires a runtime advertising native Wayland. The default compositor is
+Weston with the kiosk shell. `--compositor` enables this extra check and selects Weston, Mutter
+or KWin. For Mutter and KWin, install the respective `mutter` or `kwin_wayland` executable,
+`dbus-daemon` and working software rendering. These isolated, headless runs cover window creation.
+Check file managers, portal dialogs and task switching in full GNOME and Plasma sessions separately.
+
+The optional extended run adds two x64 portable applications. It requires xdotool and Pillow
+with XCB support. Notepad++ opens a second document with a Unicode name, edits and saves it,
+closes and reopens it, and checks both files on disk. SumatraPDF renders two distinct coloured
+pages. The probe checks their pixels in sequence and verifies the PDF is unchanged.
+
+Use `--expanded` for all eight apps, including the two extended profiles. The same tools
+suffice. Allow time and disk space for a 359 MiB Writer suite download and the unpacked
+Windows installation. The lab fetches the pinned archives over HTTPS, verifies each SHA-256
+digest and uses disposable documents. It measures elapsed time from launch for these checks.
+
+| Application | Required evidence on Xvfb | Warm median in ms |
+| --- | --- | --- |
+| WinMerge | An HTML report marks the expected changed lines and both source files stay intact. | `compare_ms` to finished report |
+| VLC | Software playback of a generated silent YUV clip advances from red to blue and preserves the file. | `frame_ms` to first red frame |
+| KeePass | The app creates a disposable database and reopens it on each restart. Its sample password is public. Never use it for real data. | `database_ms` to open database |
+| LibreOffice Writer | The app edits and saves a generated ODT. Every restart must preserve the previous edits, checked in the saved XML. | `writer_ms` through verified save, including key input |
+
+The VLC check uses WinGDI and software decoding. Audio, accelerated playback and other codecs
+need separate testing. All four new workflows are optional. The default and `--extended` sets
+retain their original membership.
+
+Schema 3 records passed, failed, blocked and untested checks separately. The importer also
+reads schema 1 and 2. A failed required check prevents the run passing. Five or more warm
+samples in both runs enable warnings for median regressions over 15% in reopening, opening
+a second document, rendering the first page and the four timings above. Compare on the same boot, architecture,
+kernel, lab revision and display setup. Timing warnings alone do not fail a release.

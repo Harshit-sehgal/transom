@@ -4,6 +4,8 @@
 #   ./install.sh                     download the latest release from GitHub and install it
 #   ./install.sh --version 0.1.3     install that release
 #   ./install.sh --local DIR         install from files that scripts/make-release wrote into DIR (no network)
+#   ./install.sh --verify --version X.Y.Z   require GitHub provenance for that release (online, requires gh)
+#   ./install.sh --manager          also install the optional transom-manager command (requires GTK 4 to run)
 #   ./install.sh --rollback          go back to the runtime and launcher that the last install replaced
 #   ./install.sh --uninstall         remove runtime, launcher and the command; keeps your apps and their data
 #   ./install.sh --uninstall --purge also delete the apps and everything in the Transom folder (asks you to type "purge")
@@ -20,7 +22,7 @@ TRANSOM_REPO=${TRANSOM_REPO:-Harshit-sehgal/transom}
 
 base=${TRANSOM_HOME:-$HOME/.local/share/transom}
 bindir=${TRANSOM_BIN:-$HOME/.local/bin}
-mode=install version='' local_dir='' purge=0 yes=0
+mode=install version='' local_dir='' purge=0 yes=0 manager=0 verify=0
 
 https=(--proto '=https' --proto-redir '=https')
 [ -n "${TRANSOM_DOWNLOAD_URL:-}${TRANSOM_API_URL:-}" ] && https=() # a mirror or a test server that you named yourself
@@ -32,15 +34,40 @@ while [ $# -gt 0 ]; do
   case $1 in
     --version) version=${2:?--version needs a number}; shift 2 ;;
     --local) local_dir=${2:?--local needs a folder}; shift 2 ;;
+    --verify) verify=1; shift ;;
+    --manager) manager=1; shift ;;
     --rollback) mode=rollback; shift ;;
     --uninstall) mode=uninstall; shift ;;
     --purge) purge=1; shift ;;
     --yes) yes=1; shift ;;
     -h|--help) [ -f "${BASH_SOURCE[0]:-}" ] || die "see https://github.com/$TRANSOM_REPO"
-      sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (try --help)" ;;
   esac
 done
+
+if [ "$verify" = 1 ]; then
+  [ "$mode" = install ] || die "--verify is for installing a release"
+  [[ $version =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || die "--verify requires --version X.Y.Z (without v)"
+  [[ $TRANSOM_REPO =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "invalid repository identity"
+  command -v gh >/dev/null || die "--verify needs a current GitHub CLI (gh attestation verify)"
+fi
+
+manager_link=$bindir/transom-manager
+manager_tool=$base/lib/tools/transom-manager
+owns_manager_link() {
+  [ "$(readlink "$manager_link" 2>/dev/null || true)" = "$manager_tool" ]
+}
+# Record the choice inside each installed launcher so rollback restores it too.
+sync_manager() {
+  if [ -f "$base/lib/.manager-enabled" ] && [ -x "$manager_tool" ]; then
+    if ! owns_manager_link; then
+      ln -sT "$manager_tool" "$manager_link" || say "could not link $manager_link; launch $manager_tool directly"
+    fi
+  elif owns_manager_link; then
+    rm -f "$manager_link"
+  fi
+}
 
 # ---- an app running from the runtime must not be pulled away -------------------------------------------------------
 running() {
@@ -91,6 +118,7 @@ PYTHON
   fi
   swap runtime
   swap lib
+  sync_manager
   prepare_apps
   say "rolled back; the replaced versions are kept as runtime.prev and lib.prev (run --rollback again to undo)"
   exit 0
@@ -120,6 +148,7 @@ if [ "$mode" = uninstall ]; then
     [ -d "$base/apps" ] && say "kept your apps in $base/apps (add --purge to delete them)"
   fi
   [ "$(readlink "$bindir/transom" 2>/dev/null || true)" = "$base/lib/transom" ] && rm -f "$bindir/transom"
+  sync_manager
   say "uninstalled"
   exit 0
 fi
@@ -229,23 +258,56 @@ else
 fi
 [ -f "$src/SHA256SUMS" ] && [ -f "$src/BUILD-INFO" ] || die "$src has no SHA256SUMS and BUILD-INFO"
 
+if [ "$verify" = 1 ]; then
+  ref=refs/tags/v$version
+  GH_HOST=github.com gh attestation verify "$src/SHA256SUMS" --repo "$TRANSOM_REPO" \
+    --cert-identity "https://github.com/$TRANSOM_REPO/.github/workflows/release.yml@$ref" \
+    --source-ref "$ref" --deny-self-hosted-runners ||
+    die "GitHub provenance verification failed for $TRANSOM_REPO $ref"
+  say "verified release manifest for $TRANSOM_REPO $ref"
+fi
+
+# Use only exact, unambiguous release filenames, before using any in a URL
+# or destination path. Other entries (such as reports) are not installed.
+version=$(python3 -I - "$src" "$version" <<'PYTHON'
+import pathlib, re, sys
+
+src = pathlib.Path(sys.argv[1])
+entries = {}
+for line in (src / "SHA256SUMS").read_text().splitlines():
+    match = re.fullmatch(r"([0-9a-f]{64}) [ *]([^/\\\s]+)", line)
+    if not match or match[2] in entries:
+        sys.exit("invalid or duplicate entry in SHA256SUMS")
+    entries[match[2]] = match[1]
+versions = [m[1] for name in entries if (m := re.fullmatch(r"transom-([0-9][0-9A-Za-z.+-]*)\.tar\.gz", name))]
+if len(versions) != 1 or (sys.argv[2] and versions[0] != sys.argv[2]):
+    sys.exit("launcher version does not match release")
+version = versions[0]
+runtime = f"transom-runtime-{version}-x86_64.tar.zst"
+if [name for name in entries if name.startswith("transom-runtime-")] != [runtime] or "BUILD-INFO" not in entries:
+    sys.exit("missing or mismatched runtime or BUILD-INFO")
+for name in ("BUILD-INFO", runtime, f"transom-{version}.tar.gz"):
+    (src / (name + ".sha256")).write_text(f"{entries[name]}  {name}\n")
+print(version)
+PYTHON
+) || die "invalid release manifest"
+rt_name=transom-runtime-$version-x86_64.tar.zst
+lib_name=transom-$version.tar.gz
+(cd "$src" && sha256sum --strict -c --quiet BUILD-INFO.sha256) ||
+  die "checksum mismatch: BUILD-INFO does not match SHA256SUMS"
 glibc_min=$(sed -n 's/^glibc_min=//p' "$src/BUILD-INFO")
 glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
 [ -n "$glibc" ] || die "this computer does not use glibc, which the runtime needs"
 [ "$(printf '%s\n%s\n' "$glibc_min" "$glibc" | sort -V | head -n 1)" = "$glibc_min" ] ||
   die "glibc $glibc is older than the $glibc_min this runtime was built with"
 
-rt_name=$(awk '$2 ~ /^transom-runtime-.*-x86_64\.tar\.zst$/ {print $2; exit}' "$src/SHA256SUMS")
-lib_name=$(awk '$2 ~ /^transom-[0-9].*\.tar\.gz$/ {print $2; exit}' "$src/SHA256SUMS")
-[ -n "$rt_name" ] && [ -n "$lib_name" ] || die "SHA256SUMS does not list a runtime and a launcher"
 if [ -z "$local_dir" ]; then
   curl -fsSL "${https[@]}" --retry 3 -o "$src/$rt_name" "$url/$rt_name"
   curl -fsSL "${https[@]}" --retry 3 -o "$src/$lib_name" "$url/$lib_name"
 fi
-(cd "$src" && grep -E " (BUILD-INFO|$rt_name|$lib_name)\$" SHA256SUMS | sha256sum -c --quiet -) ||
+(cd "$src" && sha256sum --strict -c --quiet "$rt_name.sha256" "$lib_name.sha256") ||
   die "checksum mismatch: the files do not match SHA256SUMS, nothing was installed"
 say "checksums ok"
-version=${lib_name#transom-}; version=${version%.tar.gz}
 
 # ---- install: unpack beside the target, then swap by renaming -----------------------------------------------------
 refuse_if_running
@@ -256,6 +318,13 @@ zstd -dc --long=27 "$src/$rt_name" | tar -x -C "$stage/runtime" --no-same-owner
 tar -xzf "$src/$lib_name" -C "$stage/lib" --strip-components=1 --no-same-owner
 echo "$version" > "$stage/lib/VERSION"
 [ -x "$stage/runtime/bin/wine" ] && [ -x "$stage/lib/transom" ] || die "the archives do not hold what was expected"
+
+if [ "$manager" = 1 ] && [ ! -x "$stage/lib/tools/transom-manager" ]; then
+  die "this release does not include transom-manager"
+fi
+if [ -x "$stage/lib/tools/transom-manager" ] && { [ "$manager" = 1 ] || owns_manager_link; }; then
+  touch "$stage/lib/.manager-enabled"
+fi
 
 put() { # put NAME: the staged NAME becomes $base/NAME, the old one becomes NAME.prev
   if [ -n "$again" ]; then rm -rf "${base:?}/$1" # the same version once more: .prev stays the version before it
@@ -270,6 +339,7 @@ again=''
 put runtime
 put lib
 ln -sfn "$base/lib/transom" "$bindir/transom"
+sync_manager
 TRANSOM_HOME=$base "$base/lib/transom" _menu on || say "the menu entries of your apps could not be written again"
 prepare_apps
 say "installed Transom $version in $base"
