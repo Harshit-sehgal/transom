@@ -1,5 +1,38 @@
 # Linux desktop integration
 
+Use an installed app name in place of putty. Close the app before changing permissions or its display.
+The launcher and the Wine build can be upgraded separately. A runtime built from this tree advertises
+`desktop_api=2` in BUILD-INFO. Native picker, Wayland, graphics selection, and window identity
+capabilities are checked individually. Missing flags disable the corresponding feature.
+Use `transom desktop show APP` to inspect configured settings and the capabilities of its selected runtime.
+
+## Choose a display
+
+    transom doctor --desktop --json
+    transom desktop show putty
+    transom run putty --display wayland
+    transom desktop set putty display wayland
+    transom desktop set putty window-identity on
+    transom desktop set putty scaling 125
+    transom desktop set putty theme dark
+
+The diagnostic reports session sockets, the default runtime's drivers, portal interfaces and device
+availability. A listed driver can still be missing a system library. Check `transom logs putty` for load
+errors and install your distribution's Wayland client, EGL, xkbcommon and xkbregistry libraries.
+
+* `auto` keeps X11 or XWayland. An explicit `wayland` request requires a local, user-owned Wayland socket
+  and a compatible runtime with winewayland. Native Wayland uses the Transom app ID. X11 grouping by
+  that ID is opt-in with `window-identity on`.
+  Native mode mounts the compositor socket without the X socket or Xauthority cookie. This grants
+  access to compositor protocols. Network access can still expose abstract X sockets.
+* `x11` selects X11. Existing isolated X11 settings stay isolated. Close all windows of an app before
+  changing backends. Entries sharing one prefix share the first launch's desktop identity until exit.
+* Scaling accepts system, 100, 125, 150, 175 and 200. Overrides set the whole Wine prefix's DPI.
+  Returning to system after an override restores 96 DPI. The compositor may apply additional scaling.
+  Theme accepts system, light, dark and off. Windows apps decide whether to follow the Windows theme.
+* `transom desktop reset putty` clears the desktop overrides and MIME registrations. It leaves permissions,
+  autostart and older top-level app.json settings in place.
+
 ## Open and save files
 
 For an installed Windows editor named `editor`, close the app and choose a working folder.
@@ -23,6 +56,33 @@ To remove the association or the folder grant, close the editor and run
 Associations offer the first app entry. Transom leaves your default-app preferences alone.
 The supported MIME list is in lib/desktop.py. Protocol handlers are separate.
 
+### File dialogs
+
+    transom doctor --desktop
+    transom desktop set editor file-picker native
+
+Both `auto` and `wine` keep Wine dialogs. Choose `native` to require the host's XDG FileChooser,
+gdbus and Python GObject bindings with a compatible Wine build. Custom controls, hooks and classic multi-select use Wine. Modern file dialogs can
+request multiple files or a folder. Complex filters fall back to Wine. The chooser has no parent
+window token and times out after two minutes. Cancellation leaves the dialog cancelled.
+
+| Available services | Opening and saving |
+|---|---|
+| FileChooser and Documents | The Linux picker uses existing folder mounts first, then requests temporary access for other selections. |
+| FileChooser alone | The Linux picker is limited to shared folders, including Downloads when enabled. A selection elsewhere is refused. With no shared folder, native mode refuses to start. |
+| No FileChooser or an older runtime | Use the Wine dialog in shared folders or open a document from the Linux file manager. |
+
+A read-only Downloads mount permits opening an existing document. Use Save As in a writable
+folder for changes. Share a folder only when the editor should be able to modify all its files.
+
+The guest can request a chooser, supply a name suggestion and suggest filters. It cannot name a
+host path to grant. A separate host-only socket accepts explicit file arguments from later launches.
+With Documents, the sandbox gets a per-session view of individual selections outside its shares.
+These temporary grants are deleted on normal shutdown. Recent-file paths in that view can expire.
+A forced exit can leave temporary IDs until the portal exits. Without Documents, a file outside
+the shares can be bound individually at startup. Opening a different unshared file may require
+closing the app, and editors that save by replacing the original can fail on a single-file bind.
+
 ## Manage access
 
     transom permissions show putty
@@ -43,8 +103,36 @@ bridge. The full session bus and PipeWire socket are never required for file dia
 
 ## Login
 
-    transom autostart enable editor
+    transom autostart enable putty
     transom autostart list
-    transom autostart disable editor
+    transom autostart disable putty
+Only a user command creates the managed XDG autostart file. Removal cleans it up.
 
-Transom removes its own startup entry on uninstall. Applications cannot enable startup through their menu entries.
+## Verification
+
+    python3 -I -m unittest discover -s tests -v
+    python3 -I tests/open_with.py /path/to/runtime
+    python3 -I tests/picker.py /path/to/runtime x86_64
+    tests/e2e.sh --runtime /path/to/runtime --wayland --repeat 5 --output /tmp/transom.json
+
+The Windows probes require MinGW, PyGObject, Xvfb, xwininfo and bubblewrap. Omit the
+architecture to also test the picker with i686 on a WoW64-capable machine.
+
+* The picker probe uses a scripted chooser with real Linux files and no Documents mount.
+  It verifies editing by replacement, Save As, cancellation and multiple selections.
+* The editor probe opens two Linux file URIs in Wine's Notepad through the launcher, invokes
+  Save on the second window and checks both files on Linux.
+* The desktop tests use private D-Bus services to verify file chooser requests, file descriptor
+  transfer and grant cleanup. Use a real desktop to check the Documents FUSE mount.
+* The compatibility lab uses a private Weston compositor and Xvfb for the named app workflows.
+
+Before promoting native mode to the default, repeat the following on GNOME and KDE Wayland and on
+X11 where applicable. Record the desktop version, build ID, app version and result of each check.
+
+| Area | Manual check |
+|---|---|
+| Window management | Pin, reopen, switch focus, use modal dialogs and move between monitors with different scale factors. |
+| File portal | Open two files outside Downloads, cancel, save a new Unicode filename, replace it, open another file while running and verify grants disappear on exit. |
+| Clipboard and drops | Round-trip formatted text and images. Copy and drop shared files, then check an unshared path remains inaccessible. |
+| Tray and media | Activate the tray item, open its context menu, disable notices, play and pause with media keys. |
+| Devices | Verify denial first, then enable one resource at a time. Test microphone, camera and CUPS printing. |

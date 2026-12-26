@@ -1,10 +1,17 @@
 """Host session discovery and per-app desktop policy. No desktop libraries needed at import time."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
-OPTIONS = {}
+OPTIONS = {
+    'window_identity': ('off', 'on'),
+    'display': ('auto', 'wayland', 'x11'),
+    'file_picker': ('auto', 'native', 'wine'),
+    'theme': ('system', 'light', 'dark', 'off'),
+    'scaling': ('system', '100', '125', '150', '175', '200'),
+}
 DEFAULTS = dict(network=True, downloads='rw', notifications=True, camera=False, microphone=False, printers=False)
 FOLDERS = dict(DESKTOP='Desktop', DOCUMENTS='Documents', PICTURES='Pictures', MUSIC='Music', VIDEOS='Videos')
 # Only a user can opt an entry into these associations. Never make it the default.
@@ -14,9 +21,93 @@ MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'app
         'audio/mpeg', 'audio/ogg', 'video/mp4', 'video/webm', 'video/x-matroska'}
 
 
+def features(metadata):
+    return {key: metadata.get('desktop_api') == '2' and metadata.get(key) == '1'
+            for key in ('graphics', 'wayland', 'window_identity', 'native_picker')}
+
+
+def wayland_socket(run):
+    name = os.getenv('WAYLAND_DISPLAY')
+    if not name:
+        return None
+    path = Path(name)
+    if not path.is_absolute() and (path.name != name or name in ('.', '..')):
+        return None
+    path = run / path
+    try:
+        if path.is_socket() and path.stat().st_uid == os.getuid():
+            return path
+    except OSError:
+        pass
+    return None
+
+
+def drivers(root):
+    return [d for d in ('x11', 'wayland') if (root / 'lib/wine/x86_64-unix' / ('wine' + d + '.so')).is_file()]
+
+
+def backend(conf, root, run, override=None):
+    mode = override or conf.get('desktop', {}).get('display', 'auto')
+    if mode not in OPTIONS['display']:
+        raise ValueError('display must be auto, wayland or x11')
+    if conf.get('x11') == 'isolated':
+        if mode == 'wayland':
+            raise ValueError('native Wayland conflicts with isolated X11')
+        return 'x11'
+    if mode in ('auto', 'x11'):
+        return 'x11'
+    if wayland_socket(run) and 'wayland' in drivers(root):
+        return 'wayland'
+    if mode == 'wayland':
+        raise ValueError('native Wayland needs a local compositor socket and a Wayland-capable runtime')
+    return 'x11'
+
+
+def gio_available():
+    try:
+        from gi.repository import Gio
+        return hasattr(Gio, 'UnixFDList')
+    except (ImportError, ValueError):
+        return False
+
+
+def introspect(name, path):
+    if not os.getenv('DBUS_SESSION_BUS_ADDRESS') or not shutil.which('gdbus'):
+        return ''
+    try:
+        return subprocess.run(['gdbus', 'introspect', '--session', '--dest', name, '--object-path', path],
+                              capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def capabilities(root, run):
+    portal = introspect('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop')
+    docs = introspect('org.freedesktop.portal.Documents', '/org/freedesktop/portal/documents')
+    x = re.fullmatch(r':(\d+)(?:\.\d+)?', os.getenv('DISPLAY', ''))
+    return dict(desktop=os.getenv('XDG_CURRENT_DESKTOP') or 'unknown',
+                session=os.getenv('XDG_SESSION_TYPE') or ('wayland' if wayland_socket(run) else 'x11' if x else 'headless'),
+                x11=bool(x and Path('/tmp/.X11-unix/X' + x[1]).is_socket()),
+                wayland=bool(wayland_socket(run)), drivers=drivers(root),
+                dbus=(run / 'bus').is_socket() or bool(portal),
+                portals=[k for k in ('FileChooser', 'OpenURI', 'Settings', 'Notification', 'Print', 'ScreenCast', 'Screenshot')
+                         if 'org.freedesktop.portal.' + k in portal],
+                documents='AddFull' in docs, pipewire=(run / 'pipewire-0').is_socket(),
+                pulse=(run / 'pulse/native').is_socket(), cups=Path('/run/cups/cups.sock').is_socket(),
+                cursor=os.getenv('XCURSOR_THEME', 'system'), cursor_size=os.getenv('XCURSOR_SIZE', 'system'),
+                mime=bool(shutil.which('xdg-mime')), gpu=sorted(p.name for p in Path('/dev/dri').glob('render*')))
+
+
 def configure(conf, args):
     if args == ['reset']:
         conf.pop('desktop', None)
+    elif len(args) == 3 and args[0] == 'set':
+        key, value = args[1].replace('-', '_'), args[2]
+        if value not in OPTIONS.get(key, ()):
+            raise ValueError('valid settings: ' + ', '.join(k + '=' + '|'.join(v) for k, v in OPTIONS.items()))
+        if key == 'display' and value == 'wayland' and conf.get('x11') == 'isolated':
+            raise ValueError('isolated X11 is enabled')
+        conf.setdefault('desktop', {})[key] = value
     elif args[0] in ('associate', 'dissociate') and len(args) >= 2:
         if not set(args[1:]) <= MIME:
             raise ValueError('unsupported MIME type. Available: ' + ', '.join(sorted(MIME)))
@@ -24,7 +115,7 @@ def configure(conf, args):
         types = set(settings.get('mime', []))
         settings['mime'] = sorted(types.union(args[1:]) if args[0] == 'associate' else types.difference(args[1:]))
     else:
-        raise ValueError('desktop show APP | reset APP | associate APP MIME... | dissociate APP MIME...')
+        raise ValueError('desktop show APP | set APP KEY VALUE | reset APP | associate APP MIME... | dissociate APP MIME...')
 
 
 def permissions(conf):
@@ -96,3 +187,37 @@ def startup(app, entry, command, enable):
     with temp.open('x') as f:
         f.write(f'[Desktop Entry]\nType=Application\nName={entry}\nX-Transom-Managed=true\nExec={command}\nTerminal=false\n')
     temp.replace(path)
+
+
+def prepare(app, conf, line):
+    """Set registry-only preferences before the first program of an idle session."""
+    commands = []
+    # Cache only after a clean exit. A pending value forces reapplication
+    # after a crash. Prefix swaps invalidate the cache via the inode.
+    prefix = app.prefix.stat()
+    key = f'{prefix.st_dev}:{prefix.st_ino}:'
+    conf['_applied'] = {}
+    marker = app.dir / 'desktop-active'
+    backend = conf['_backend']
+    scale = conf.get('desktop', {}).get('scaling', 'system')
+    if scale not in OPTIONS['scaling']:
+        raise ValueError('unsupported desktop scaling')
+    if ((backend == 'wayland' and not conf.get('_features', {}).get('graphics')) or marker.exists()) and (
+            not marker.exists() or marker.read_text() != key + backend):
+        # Older runtimes have no process-local graphics override. A marker makes a
+        # subsequent X11 launch restore the registry even after a killed session.
+        marker.write_text('pending')
+        conf['_applied'][marker] = key + backend
+        commands.append(r"wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d " + backend + " /f")
+    scale_marker = app.dir / 'desktop-scaled'
+    if (scale != 'system' or scale_marker.exists()) and (
+            not scale_marker.exists() or scale_marker.read_text() != key + scale):
+        scale_marker.write_text('pending')
+        conf['_applied'][scale_marker] = key + scale
+        dpi = 96 if scale == 'system' else round(int(scale) * 96 / 100)
+        commands.append(r"wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d " + str(dpi) + ' /f')
+    if commands:
+        commands.append('wineserver -w')
+    if not commands:
+        return line
+    return ' && '.join(commands) + ' || exit $?; ' + line

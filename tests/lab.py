@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT / 'lib')]
 import runtimes
-from virtual_display import display
+from virtual_display import display, weston
 from compatibility import PROFILES as APPS
 
 
@@ -61,7 +62,7 @@ def rss(pid):
     return total * os.sysconf('SC_PAGE_SIZE') // 1024
 
 
-def workflow(runtime, root, screen, name, spec, installer, result, switch_runtime):
+def workflow(runtime, root, screen, name, spec, installer, result, switch_runtime, repeat, wayland):
     home, base, menu, run = (root / d for d in ('home', 'base', 'menu', 'run'))
     for d in (home / 'Downloads', base, menu, run):
         d.mkdir(parents=True)
@@ -91,7 +92,9 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
     require(any(menu.glob(f'transom-{name}.*.desktop')), 'missing menu')
     require(any(line.startswith(name + ' ') for line in cli('list').splitlines()), 'missing list entry')
     steps.append('install')
-    for attempt in ('first', 'reopen'):
+    samples = []
+    for i in range(1 + repeat):
+        attempt = 'first' if not i else 'reopen'
         require(not window(), 'stale window')
         start = time.monotonic()
         proc = subprocess.Popen([launcher, 'run', name], env=env)
@@ -104,7 +107,10 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
             # Wait past the first paint to distinguish early crashes from an intentional stop.
             time.sleep(1)
             require(proc.poll() is None and window(), 'window disappeared after startup')
-            steps.append(attempt)
+            if i:
+                samples.append(result['reopen_ms'])
+            if i <= 1:
+                steps.append(attempt)
         finally:
             try:
                 stop = time.monotonic()
@@ -116,7 +122,43 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
                     proc.kill()
                     proc.wait()
         require(not window(), 'window still open')
+    result['samples_ms'] = samples
+    result['reopen_ms'] = statistics.median(samples)
     steps.append('stop')
+    if wayland:
+        with weston(run) as socket:
+            config = app / 'app.json'
+            original = config.read_bytes()
+            conf = json.loads(original)
+            conf['env']['WAYLAND_DEBUG'] = '1'
+            config.write_text(json.dumps(conf))
+            log = app / 'last-run.log'
+            log.unlink(missing_ok=True)
+            native = dict(env, WAYLAND_DISPLAY=socket)
+            del native['DISPLAY']
+            proc = subprocess.Popen([launcher, 'run', name, '--display', 'wayland'], env=native)
+            try:
+                start = time.monotonic()
+                while True:
+                    require(proc.poll() is None and time.monotonic() - start < 60, 'no Wayland window')
+                    trace = log.read_text(errors='replace') if log.exists() else ''
+                    if (f'.set_app_id("transom-{name}.' in trace and '.ack_configure(' in trace
+                            and '.attach(wl_buffer' in trace and spec['window'] in trace):
+                        break
+                    time.sleep(.1)
+                result['wayland_ms'] = round(1000 * (time.monotonic() - start))
+                time.sleep(1)
+                require(proc.poll() is None and not window(), 'Wayland launch failed or used X11')
+                steps.append('wayland')
+            finally:
+                try:
+                    cli('stop', name)
+                    proc.wait(timeout=15)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    config.write_bytes(original)
     if spec['id'] == 'PuTTY.PuTTY':
         canary = home / 'private.txt'
         canary.write_text('private-canary')
@@ -148,9 +190,9 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
     steps.append('remove')
 
 
-def measure(runtime, cache, switch_runtime=None):
+def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False):
     switch_runtime = switch_runtime or runtime
-    report = dict(schema=1, build=runtimes.validate(runtime), metadata=runtimes.metadata(runtime),
+    report = dict(schema=2, desktop=['xvfb', 'weston'] if wayland else ['xvfb'], build=runtimes.validate(runtime), metadata=runtimes.metadata(runtime),
                   switch_build=runtimes.validate(switch_runtime),
                   kernel=platform.release(), machine=platform.machine(), timestamp=int(time.time()), apps={})
     for name, spec in APPS.items():
@@ -159,7 +201,7 @@ def measure(runtime, cache, switch_runtime=None):
         installer = fixture(cache, spec)
         with tempfile.TemporaryDirectory(prefix='transom-lab-') as root, display() as screen:
             try:
-                workflow(runtime, Path(root), screen, name, spec, installer, row, switch_runtime)
+                workflow(runtime, Path(root), screen, name, spec, installer, row, switch_runtime, repeat, wayland)
                 row['ok'] = True
             except (RuntimeError, OSError, subprocess.SubprocessError) as e:
                 row['error'] = str(e)
@@ -171,7 +213,7 @@ def measure(runtime, cache, switch_runtime=None):
 
 
 def compare(old, new):
-    if old['schema'] != new['schema'] or old['apps'].keys() != new['apps'].keys():
+    if old['schema'] not in (1, 2) or new['schema'] not in (1, 2) or old['apps'].keys() != new['apps'].keys():
         raise ValueError('different test suites')
     changes = {}
     for name, before in old['apps'].items():
@@ -181,7 +223,10 @@ def compare(old, new):
         lost = sorted(set(before['passed']) - set(after['passed']))
         changes[name] = dict(lost=lost, regression=bool(lost or (before['ok'] and not after['ok'])),
                              delta={k: after[k] - v for k, v in before.items()
-                                    if k.endswith(('_ms', '_kib')) and k in after})
+                                    if k.endswith(('_ms', '_kib')) and k in after and isinstance(v, (float, int))})
+        a, b = before.get('samples_ms', []), after.get('samples_ms', [])
+        if min(len(a), len(b)) >= 5 and statistics.median(b) > 1.15 * statistics.median(a):
+            changes[name]['warning'] = 'median reopen time increased by more than 15%'
     return changes
 
 
@@ -192,12 +237,17 @@ def main():
     parser.add_argument('--switch-runtime', type=Path, help='second local build for the PuTTY migration and rollback')
     parser.add_argument('--baseline', type=Path, help='previous JSON report or another runtime directory')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/compatibility.json')
+    parser.add_argument('--repeat', type=int, default=1, help='number of warm launches per app')
+    parser.add_argument('--wayland', action='store_true', help='also test native Wayland with headless Weston')
     args = parser.parse_args()
+    if not 1 <= args.repeat <= 100:
+        parser.error('--repeat must be in 1..100')
     cache = args.cache.expanduser().resolve()
     if args.baseline:
-        old = (measure(args.baseline.resolve(), cache) if args.baseline.is_dir()
+        old = (measure(args.baseline.resolve(), cache, repeat=args.repeat, wayland=args.wayland) if args.baseline.is_dir()
                else json.loads(args.baseline.read_text()))
-    report = measure(args.runtime.expanduser().resolve(), cache, args.switch_runtime.resolve() if args.switch_runtime else None)
+    report = measure(args.runtime.expanduser().resolve(), cache, args.switch_runtime.resolve() if args.switch_runtime else None,
+                     args.repeat, args.wayland)
     if args.baseline:
         report['comparison'] = compare(old, report)
         report['baseline'] = old['build']

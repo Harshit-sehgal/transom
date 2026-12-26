@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Transom contributors <transom@example.invalid>
+Date: Sat, 26 Dec 2026 16:04:32 +0000
+Subject: [PATCH] comdlg32: Route standard file dialogs to the private Transom
+ picker
+
+
+diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
+index 4de12ae3487c357a6ca53be43ac5d9600253a5a8..a5e9a9295f24e039e8b92b8245a419f7f7831ae9 100644
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -1,5 +1,6 @@
+ EXTRADEFS = -D_COMDLG32_
+ MODULE    = comdlg32.dll
++UNIXLIB   = comdlg32.so
+ IMPORTLIB = comdlg32
+ IMPORTS   = uuid shell32 shlwapi comctl32 user32 gdi32 advapi32
+ DELAYIMPORTS = ole32 winspool
+@@ -8,6 +9,8 @@ VER_FILEDESCRIPTION_STR = "Common Dialog Boxes"
+ VER_PRODUCTVERSION      = 6,0,2900,5512
+ 
+ SOURCES = \
++	portal_unix.c \
++	portal.c \
+ 	cdlg32.c \
+ 	colordlg.c \
+ 	comdlg32.rc \
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index 286b9f4581e38aafa4dd706f1ebe2ae7b4ace6bd..b0e76eb3e449df2c32930f97a9b708519e978a5b 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -62,6 +62,7 @@
+ #include "commdlg.h"
+ #include "dlgs.h"
+ #include "cdlg.h"
++#include "portal.h"
+ #include "cderr.h"
+ #include "shellapi.h"
+ #include "shlobj.h"
+@@ -4134,6 +4135,82 @@ static BOOL BrowseSelectedFolder(HWND hwnd)
+   return bBrowseSelFolder;
+ }
+ 
++static HRESULT portal_legacy(OPENFILENAMEW *ofn, BOOL ansi, BOOL save)
++{
++    OPENFILENAMEA *a = (OPENFILENAMEA *)ofn;
++    WCHAR name[2048], spec[2048], suffix[256];
++    const WCHAR *pattern = ofn->lpstrFilter, *defext = ofn->lpstrDefExt;
++    const char *filter = a->lpstrFilter;
++    struct picker packet;
++    WCHAR *title, *ext;
++    HRESULT hr;
++    DWORD size, index = ofn->nFilterIndex ? ofn->nFilterIndex : 1;
++
++    if (!GetEnvironmentVariableW(L"TRANSOM_PICKER", NULL, 0) ||
++        !ofn->lpstrFile || !ofn->nMaxFile ||
++        (ofn->Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE |
++                       OFN_ALLOWMULTISELECT | OFN_NOVALIDATE)))
++        return E_NOTIMPL;
++    if (ansi)
++    {
++        if (filter && *filter && filter[strlen(filter)+1+strlen(filter+strlen(filter)+1)+1]) return E_NOTIMPL;
++        if (a->lpstrDefExt)
++        {
++            if (!MultiByteToWideChar(CP_ACP, 0, a->lpstrDefExt, -1, suffix, ARRAY_SIZE(suffix))) return E_NOTIMPL;
++            defext = suffix;
++        }
++        while (filter && *filter && --index) { filter += strlen(filter)+1; filter += strlen(filter)+1; }
++        if (!MultiByteToWideChar(CP_ACP, 0, a->lpstrFile, -1, name, ARRAY_SIZE(name)) ||
++            !MultiByteToWideChar(CP_ACP, 0, filter && *filter ? filter+strlen(filter)+1 : "", -1,
++                                 spec, ARRAY_SIZE(spec))) return E_NOTIMPL;
++        pattern = spec;
++    }
++    else
++    {
++        if (pattern && *pattern && pattern[wcslen(pattern)+1+wcslen(pattern+wcslen(pattern)+1)+1]) return E_NOTIMPL;
++        while (pattern && *pattern && --index) { pattern += wcslen(pattern)+1; pattern += wcslen(pattern)+1; }
++        if (pattern && *pattern) pattern += wcslen(pattern)+1;
++    }
++    COMDLG32_SetCommDlgExtendedError(0);
++    hr = portal_show(ofn->hwndOwner, save, ansi ? name : ofn->lpstrFile, pattern, defext, &packet);
++    if (hr == E_FAIL) COMDLG32_SetCommDlgExtendedError(CDERR_DIALOGFAILURE);
++    if (hr != S_OK) return hr;
++    size = ansi ? WideCharToMultiByte(CP_ACP, 0, packet.text, -1, NULL, 0, NULL, NULL) : wcslen(packet.text)+1;
++    if (size > ofn->nMaxFile)
++    {
++        if (!ansi || ofn->nMaxFile >= 2) *ofn->lpstrFile = size;
++        COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
++        return E_FAIL;
++    }
++    title = PathFindFileNameW(packet.text);
++    ext = PathFindExtensionW(title);
++    ofn->nFileOffset = title - packet.text;
++    ofn->nFileExtension = *ext ? ext+1-packet.text : 0;
++    if (ansi)
++    {
++        WCHAR roundtrip[32768];
++        if (!WideCharToMultiByte(CP_ACP, 0, packet.text, -1, a->lpstrFile, size, NULL, NULL) ||
++            !MultiByteToWideChar(CP_ACP, 0, a->lpstrFile, -1, roundtrip, ARRAY_SIZE(roundtrip)) ||
++            wcscmp(roundtrip, packet.text))
++        {
++            a->lpstrFile[0] = 0;
++            COMDLG32_SetCommDlgExtendedError(FNERR_INVALIDFILENAME);
++            return E_FAIL;
++        }
++        ofn->nFileOffset = PathFindFileNameA(a->lpstrFile) - a->lpstrFile;
++        if (*ext) ofn->nFileExtension = PathFindExtensionA(a->lpstrFile)+1-a->lpstrFile;
++        if (a->lpstrFileTitle && a->nMaxFileTitle)
++            WideCharToMultiByte(CP_ACP, 0, title, -1, a->lpstrFileTitle, a->nMaxFileTitle, NULL, NULL);
++    }
++    else
++    {
++        lstrcpyW(ofn->lpstrFile, packet.text);
++        if (ofn->lpstrFileTitle && ofn->nMaxFileTitle)
++            lstrcpynW(ofn->lpstrFileTitle, title, ofn->nMaxFileTitle);
++    }
++    return S_OK;
++}
++
+ static inline BOOL valid_struct_size( DWORD size )
+ {
+     return (size == OPENFILENAME_SIZE_VERSION_400W) ||
+@@ -4172,6 +4249,11 @@ BOOL WINAPI GetOpenFileNameA(OPENFILENAMEA *ofn)
+     if (ofn->Flags & OFN_FILEMUSTEXIST)
+         ofn->Flags |= OFN_PATHMUSTEXIST;
+ 
++    {
++        HRESULT hr = portal_legacy((OPENFILENAMEW *)ofn, TRUE, FALSE);
++        if (hr != E_NOTIMPL) return hr == S_OK;
++    }
++
+     if (is_win16_looks(ofn->Flags))
+         return GetFileName31A(ofn, OPEN_DIALOG);
+     else
+@@ -4207,6 +4289,11 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
+     if (ofn->Flags & OFN_FILEMUSTEXIST)
+         ofn->Flags |= OFN_PATHMUSTEXIST;
+ 
++    {
++        HRESULT hr = portal_legacy((OPENFILENAMEW *)ofn, FALSE, FALSE);
++        if (hr != E_NOTIMPL) return hr == S_OK;
++    }
++
+     if (is_win16_looks(ofn->Flags))
+         return GetFileName31W(ofn, OPEN_DIALOG);
+     else
+@@ -4237,6 +4324,11 @@ BOOL WINAPI GetSaveFileNameA(OPENFILENAMEA *ofn)
+         return FALSE;
+     }
+ 
++    {
++        HRESULT hr = portal_legacy((OPENFILENAMEW *)ofn, TRUE, TRUE);
++        if (hr != E_NOTIMPL) return hr == S_OK;
++    }
++
+     if (is_win16_looks(ofn->Flags))
+         return GetFileName31A(ofn, SAVE_DIALOG);
+     else
+@@ -4267,6 +4359,11 @@ BOOL WINAPI GetSaveFileNameW(
+         return FALSE;
+     }
+ 
++    {
++        HRESULT hr = portal_legacy((OPENFILENAMEW *)ofn, FALSE, TRUE);
++        if (hr != E_NOTIMPL) return hr == S_OK;
++    }
++
+     if (is_win16_looks(ofn->Flags))
+         return GetFileName31W(ofn, SAVE_DIALOG);
+     else
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index d8c64a2d802da08d322bb25ea04df777330284e8..f9177d48e7d755a158cc42e849575e1ed10d6749 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -30,6 +30,7 @@
+ 
+ #include "commdlg.h"
+ #include "cdlg.h"
++#include "portal.h"
+ #include "filedlgbrowser.h"
+ 
+ #include "wine/debug.h"
+@@ -2524,6 +2525,53 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
+     return ref;
+ }
+ 
++static HRESULT portal_items(FileDialogImpl *This, HWND owner)
++{
++    struct picker packet;
++    LPITEMIDLIST *ids;
++    IShellFolder *desktop;
++    WCHAR *path;
++    UINT count = 0, i = 0;
++    UINT flags = This->dlg_type == ITEMDLG_TYPE_SAVE ? 1 : 0;
++    const WCHAR *spec = This->filetypeindex < This->filterspec_count ?
++                        This->filterspecs[This->filetypeindex].pszSpec : NULL;
++    HRESULT hr;
++
++    if (!list_empty(&This->cctrls) || (This->options & FOS_ALLNONSTORAGEITEMS)) return E_NOTIMPL;
++    if (This->options & FOS_ALLOWMULTISELECT) flags |= 2;
++    if (This->options & FOS_PICKFOLDERS) flags |= 4;
++    if ((flags & 1) && flags != 1) return E_NOTIMPL;
++    if (This->filterspec_count > 1 || (This->options & FOS_STRICTFILETYPES)) return E_NOTIMPL;
++    hr = portal_show(owner, flags, This->set_filename, spec, This->default_ext, &packet);
++    if (hr != S_OK) return hr;
++    for (path = packet.text; *path; path += wcslen(path)+1) count++;
++    if (!(ids = calloc(count, sizeof(*ids)))) return E_OUTOFMEMORY;
++    for (path = packet.text; *path; path += wcslen(path)+1)
++    {
++        ids[i] = ILCreateFromPathW(path);
++        if (!ids[i] && flags == 1) ids[i] = SHSimpleIDListFromPath(path);
++        if (!ids[i]) break;
++        i++;
++    }
++    if (This->psia_results) IShellItemArray_Release(This->psia_results);
++    This->psia_results = NULL;
++    hr = i == count ? SHGetDesktopFolder(&desktop) : E_FAIL;
++    if (SUCCEEDED(hr))
++    {
++        hr = SHCreateShellItemArray(NULL, desktop, count, (PCUITEMID_CHILD_ARRAY)ids, &This->psia_results);
++        IShellFolder_Release(desktop);
++    }
++    while (i) ILFree(ids[--i]);
++    free(ids);
++    if (SUCCEEDED(hr) && events_OnFileOk(This) != S_OK)
++    {
++        IShellItemArray_Release(This->psia_results);
++        This->psia_results = NULL;
++        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
++    }
++    return hr;
++}
++
+ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
+@@ -2531,6 +2579,10 @@ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+ 
+     This->opendropdown_has_selection = FALSE;
+ 
++    {
++        HRESULT hr = portal_items(This, hwndOwner);
++        if (hr != E_NOTIMPL) return hr;
++    }
+     return create_dialog(This, hwndOwner);
+ }
+ 
+diff --git a/dlls/comdlg32/portal.c b/dlls/comdlg32/portal.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..2962e502e7e3ce0766cfeedce8e473c44db07caf
+--- /dev/null
++++ b/dlls/comdlg32/portal.c
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "shlwapi.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++#include "portal.h"
++
++HRESULT portal_show(HWND owner, UINT flags, const WCHAR *name, const WCHAR *patterns, const WCHAR *ext, struct picker *p)
++{
++    BOOL enable;
++    NTSTATUS status;
++    unsigned int len;
++
++    if (!GetEnvironmentVariableW(L"TRANSOM_PICKER", NULL, 0) || __wine_init_unix_call())
++        return E_NOTIMPL;
++
++    p->flags = flags;
++    lstrcpynW(p->text, name ? name : L"", 2048);
++    /* Offer a complete name before the user confirms the destination.
++     * Appending extensions after approval could target a different file. */
++    if ((flags & 1) && *p->text && ext && *ext && !*PathFindExtensionW(p->text))
++    {
++        if (*ext == '.') ext++;
++        if (wcspbrk(ext, L"\\/:*?\"<>|") || lstrlenW(p->text) + lstrlenW(ext) >= 2047) return E_NOTIMPL;
++        lstrcatW(p->text, L".");
++        lstrcatW(p->text, ext);
++    }
++    len = lstrlenW(p->text) + 1;
++    lstrcpynW(p->text + len, patterns ? patterns : L"", 4094 - len);
++    enable = owner && IsWindowEnabled(owner);
++    if (enable) EnableWindow(owner, FALSE);
++    status = WINE_UNIX_CALL(0, p);
++    if (enable) EnableWindow(owner, TRUE);
++    if (status) return E_FAIL;
++    return p->text[0] ? S_OK : HRESULT_FROM_WIN32(ERROR_CANCELLED);
++}
+diff --git a/dlls/comdlg32/portal.h b/dlls/comdlg32/portal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a95240f80b90889d5bee4202bff59192bb8196a
+--- /dev/null
++++ b/dlls/comdlg32/portal.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* This packet is pointer-free and identical on Win32 and Win64. */
++struct picker
++{
++    UINT flags;
++    WCHAR text[32768];
++};
++HRESULT portal_show(HWND owner, UINT flags, const WCHAR *name, const WCHAR *patterns, const WCHAR *ext, struct picker *packet);
+diff --git a/dlls/comdlg32/portal_unix.c b/dlls/comdlg32/portal_unix.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ed69c671bd8ef63a5bf0451aea1c798939bd0a3
+--- /dev/null
++++ b/dlls/comdlg32/portal_unix.c
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#if 0
++#pragma makedep unix
++#endif
++#include <errno.h>
++#include <sys/time.h>
++#include <poll.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include <stdarg.h>
++#include "windef.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++#include "portal.h"
++
++static NTSTATUS choose(void *args)
++{
++    struct sockaddr_un addr = { AF_UNIX, "/run/transom-picker" };
++    struct picker *p = args;
++    int fd, i = 0, count = 0;
++    ssize_t n;
++    struct timeval timeout = { 3, 0 };
++    struct timespec start, now;
++    struct pollfd pollfd;
++    int left, ready;
++
++    while (i < 4094 && count < 2)
++        if (!p->text[i++]) count++;
++    if (count != 2) return STATUS_NOT_SUPPORTED;
++    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++    if (fd < 0) return STATUS_NOT_SUPPORTED;
++    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
++        connect(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
++        send(fd, p, 4 + (i-1)*2, MSG_NOSIGNAL) < 0)
++    {
++        close(fd);
++        return STATUS_NOT_SUPPORTED;
++    }
++    pollfd.fd = fd;
++    pollfd.events = POLLIN;
++    clock_gettime(CLOCK_MONOTONIC, &start);
++    do
++    {
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        left = 130000 - (now.tv_sec - start.tv_sec) * 1000 - (now.tv_nsec - start.tv_nsec) / 1000000;
++        if (left <= 0) break;
++        ready = poll(&pollfd, 1, left);
++        if (ready < 0 && errno == EINTR) continue;
++        if (ready <= 0) break;
++        n = recv(fd, p->text, sizeof(p->text), MSG_DONTWAIT | MSG_TRUNC);
++        if (n < 0 && errno == EINTR) continue;
++        close(fd);
++        if (n < 4 || n > sizeof(p->text) || n % 2 || p->text[n/2-1] || p->text[n/2-2])
++            return STATUS_UNSUCCESSFUL;
++        return STATUS_SUCCESS;
++    } while (1);
++    close(fd);
++    return STATUS_IO_TIMEOUT;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] = { choose };
++#ifdef _WIN64
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] = { choose };
++#endif
