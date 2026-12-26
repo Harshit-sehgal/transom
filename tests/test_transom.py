@@ -3,7 +3,7 @@
 
     python3 tests/test_transom.py            (about a minute)
 
-They use their own X display :96 (Xvfb) and a folder in ~/code/transom-test; they never touch ~/.local/share/winapp,
+They use their own X display (Xvfb) and a folder in ~/code/transom-test; they never touch ~/.local/share/winapp,
 ~/.local/share/transom, ~/.wine or the real menu. Tests marked "security" fail when the fix they cover is taken out.
 """
 import atexit, configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
@@ -13,13 +13,20 @@ from importlib.util import find_spec, module_from_spec, spec_from_loader
 from pathlib import Path
 from unittest import mock
 
+from virtual_display import display
+
 ROOT = Path(__file__).resolve().parent.parent
+
 TESTROOT = Path(os.environ.get('TRANSOM_TEST_ROOT') or Path.home() / 'code/transom-test/ut')
 TESTROOT.mkdir(parents=True, exist_ok=True)
-for k in ('XAUTHORITY', 'WAYLAND_DISPLAY'):
+TESTROOT = Path(tempfile.mkdtemp(prefix='suite-', dir=TESTROOT))
+_stack = contextlib.ExitStack()
+DISPLAY = _stack.enter_context(display()) if shutil.which('Xvfb') else ':96'
+XSOCKET = '/tmp/.X11-unix/X' + DISPLAY[1:]
+for k in ('XAUTHORITY', 'WAYLAND_DISPLAY', 'LC_ALL'):
     os.environ.pop(k, None)
 os.environ.update(TRANSOM_HOME=str(TESTROOT / 'x-home'), TRANSOM_MENU=str(TESTROOT / 'x-menu'), XDG_RUNTIME_DIR=str(TESTROOT / 'x-run'),
-                  DISPLAY=':96', TRANSOM_WINGET_URL='http://127.0.0.1:9')     # nobody listens there: these tests are offline
+                  DISPLAY=DISPLAY, TRANSOM_WINGET_URL='http://127.0.0.1:9')     # nobody listens there: these tests are offline
 _loader = SourceFileLoader('transom_launcher', str(ROOT / 'transom'))
 T = module_from_spec(spec_from_loader('transom_launcher', _loader))
 _loader.exec_module(T)
@@ -69,20 +76,9 @@ PE_GUI = b'MZ' + bytes(58) + (64).to_bytes(4, 'little') + b'PE\0\0' + bytes(88) 
 
 FAKE_INSTALLER = FAKE_INSTALLER.replace('PEHEX', PE_GUI.hex())
 
-_xvfb = None
-if not Path('/tmp/.X11-unix/X96').exists() and shutil.which('Xvfb'):      # our own display, for the tests of the sandbox
-    _xvfb = subprocess.Popen(['Xvfb', ':96', '-screen', '0', '800x600x24'], stderr=subprocess.DEVNULL)
-    for _ in range(50):
-        if Path('/tmp/.X11-unix/X96').exists():
-            break
-        time.sleep(0.1)
-
-
 @atexit.register          # test_winget uses the display and the folder too
 def clean_up():
-    if _xvfb:
-        _xvfb.terminate()
-        _xvfb.wait()
+    _stack.close()
     shutil.rmtree(TESTROOT, ignore_errors=True)
 
 
@@ -93,7 +89,7 @@ def have_bwrap():
 
 
 needs_bwrap = unittest.skipUnless(shutil.which('bwrap') and have_bwrap(), 'bwrap does not work here')
-needs_x = unittest.skipUnless(Path('/tmp/.X11-unix/X96').exists(), 'no Xvfb for :96')
+needs_x = unittest.skipUnless(shutil.which('Xvfb'), 'no Xvfb')
 
 
 class World:
@@ -114,7 +110,7 @@ class World:
             (self.base / 'runtime/bin' / n).chmod(0o755)
         env = {'HOME': str(self.home), 'XDG_CONFIG_HOME': str(self.home / '.config'), 'XDG_DATA_HOME': str(self.home / '.local/share'),
                'XDG_DATA_DIRS': str(r / 'nodata'), 'TRANSOM_HOME': str(self.base), 'TRANSOM_MENU': str(self.menu),
-               'XDG_RUNTIME_DIR': str(self.run), 'DISPLAY': ':96', 'LANG': 'C.UTF-8', 'PATH': f'{self.bin}:{os.environ["PATH"]}',
+               'XDG_RUNTIME_DIR': str(self.run), 'DISPLAY': DISPLAY, 'LANG': 'C.UTF-8', 'PATH': f'{self.bin}:{os.environ["PATH"]}',
                'TRANSOM_WINAPP_HOME': str(r / 'winapp')}
         self.env = {**os.environ, **env}
         for k in ('XAUTHORITY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS'):
@@ -743,20 +739,20 @@ class Cmdline(Base):
         def entry(family, *parts):
             return struct.pack('>H', family) + b''.join(struct.pack('>H', len(p)) + p for p in parts)
         cookies = self.w.root / 'cookies'
-        cookies.write_bytes(entry(256, b'thispc', b'96', b'MIT-MAGIC-COOKIE-1', b'mine') + entry(256, b'server', b'10', b'MIT-MAGIC-COOKIE-1', b'other')
-                            + entry(0, b'1234', b'96', b'MIT-MAGIC-COOKIE-1', b'tcp') + b'\x01')
+        cookies.write_bytes(entry(256, b'thispc', DISPLAY[1:].encode(), b'MIT-MAGIC-COOKIE-1', b'mine') + entry(256, b'server', b'99999', b'MIT-MAGIC-COOKIE-1', b'other')
+                            + entry(0, b'1234', DISPLAY[1:].encode(), b'MIT-MAGIC-COOKIE-1', b'tcp') + b'\x01')
         with mock.patch.dict(os.environ, {'XAUTHORITY': str(cookies)}):
             host = self.cmd(app)
             iso = self.cmd(app, conf={**app.conf, 'x11': 'isolated'})
             nested = self.cmd(app, conf={**app.conf, 'x11': 'isolated'}, xdisplay=':123')
-        self.assertIn('/tmp/.X11-unix/X96', host)
+        self.assertIn(XSOCKET, host)
         # only the cookie of this display, for any host name (the sandbox has another one)
         passed = T.App('demo').inside / 'xauth'
         self.assertIn(str(passed), host)
-        self.assertEqual(passed.read_bytes(), entry(0xffff, b'', b'96', b'MIT-MAGIC-COOKIE-1', b'mine'))
+        self.assertEqual(passed.read_bytes(), entry(0xffff, b'', DISPLAY[1:].encode(), b'MIT-MAGIC-COOKIE-1', b'mine'))
         self.assertNotIn(str(cookies), host)
         self.assertNotIn('DISPLAY', [iso[i + 1] for i, a in enumerate(iso) if a == '--setenv'])
-        self.assertNotIn('/tmp/.X11-unix/X96', iso)
+        self.assertNotIn(XSOCKET, iso)
         self.assertIn('/tmp/.X11-unix/X123', nested)
         self.assertNotIn(str(T.RUN / 'Xauthority'), nested)
         self.assertIn(':123', nested)
@@ -965,10 +961,10 @@ class Sandbox(Base):
     def test_security_abstract_sockets_with_shared_network(self):
         """Documented: the X server's abstract socket is reachable by a sandbox with the host network; "network": false closes it"""
         app = self.w.app()
-        probe = textwrap.dedent('''
+        probe = textwrap.dedent(f'''
             import socket
             s = socket.socket(socket.AF_UNIX)
-            try: s.connect("\\0/tmp/.X11-unix/X96"); print("ABSTRACT-REACHABLE")
+            try: s.connect("\\0{XSOCKET}"); print("ABSTRACT-REACHABLE")
             except OSError as e: print("ABSTRACT-BLOCKED", e.errno)
         ''')
         (app.data / 'probe.py').write_text(probe)
@@ -984,8 +980,8 @@ class Sandbox(Base):
         rc, log = self.w.sh(app, 'echo "display=$DISPLAY"; ls /tmp/.X11-unix; xwininfo -root >/dev/null && echo CONNECTED')
         self.assertEqual(rc, 0, log)
         line = next(l for l in log.splitlines() if l.startswith('display='))
-        self.assertNotEqual(line, 'display=:96')
-        self.assertNotIn('X96', log)
+        self.assertNotEqual(line, 'display=' + DISPLAY)
+        self.assertNotIn('X' + DISPLAY[1:], log.splitlines())
         self.assertIn('CONNECTED', log)                           # xwininfo reached the nested server
 
     def test_downloads_ro(self):
@@ -2092,6 +2088,7 @@ class Everyday(Base):
         (base / 'runtime').mkdir(parents=True)
         (base / 'lib').mkdir()
         shutil.copy(LAUNCHER, base / 'lib/transom')
+        shutil.copytree(ROOT / 'lib', base / 'lib/lib')
         (base / 'lib/VERSION').write_text('9.8.7\n')
         env = {k: v for k, v in self.w.env.items() if k != 'TRANSOM_HOME'}
         run = lambda *a: subprocess.run([base / 'lib/transom', *a], capture_output=True, text=True, env=env).stdout
@@ -2168,7 +2165,7 @@ class Private(Base):
 class Doctor(Base):
     def test_ok(self):
         r = self.w.cli('doctor')
-        if have_bwrap() and Path('/tmp/.X11-unix/X96').exists():
+        if have_bwrap() and shutil.which('Xvfb'):
             self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn('bwrap', r.stdout)
         self.assertIn('Wine runtime', r.stdout)

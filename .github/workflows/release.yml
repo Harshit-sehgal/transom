@@ -21,10 +21,23 @@ jobs:
           persist-credentials: false
       - name: Build the runtime
         run: scripts/build-wine --work "$RUNNER_TEMP/build" --cpus "$(nproc)" --mem 14g
+      - name: Install desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Verify the candidate runtime before packaging
+        run: |
+          tests/e2e.sh --runtime "$RUNNER_TEMP/build/runtime" --output "$RUNNER_TEMP/compatibility.json"
       - name: Pack the release files
         env:
           TAG: ${{ github.ref_name }}
         run: scripts/make-release "${TAG#v}" --runtime "$RUNNER_TEMP/build/runtime" --out "$RUNNER_TEMP/dist"
+      - name: Include workflow evidence in the release checksums
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          cp "$RUNNER_TEMP/compatibility.json" .
+          sha256sum compatibility.json >> SHA256SUMS
       - name: Attach them to a draft release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -12,6 +12,9 @@
   transom auto-update on|off|status                      check every few hours (a systemd user timer)
   transom list | stop NAME | logs NAME | doctor | --version
   transom remove NAME [--yes]                            deletes the app and its data (asks first)
+  transom compatibility APP | import REPORT.json          show or import local test results
+  transom runtime list | add ID DIRECTORY | remove ID
+  transom runtime use APP ID|default | rollback APP | recover APP | forget APP --yes
   transom import-winapp NAME                             copies an app of the older tool "winapp"
 
 An app sees its own folder, your Downloads folder, the display, sound, graphics and the network: not the rest of
@@ -33,6 +36,7 @@ HOME = Path.home()
 LAUNCHER = Path(os.path.realpath(__file__))     # menu entries and timers must name the real file, not a link to it
 HERE = LAUNCHER.parent
 sys.path.insert(0, str(HERE / 'lib'))           # python3 -I leaves the folder of the script out
+import runtimes
 # install.sh puts the launcher in BASE/lib, beside BASE/runtime: that BASE is meant when nothing else is said
 BASE = Path(os.environ.get('TRANSOM_HOME') or (HERE.parent if HERE.name == 'lib' and (HERE.parent / 'runtime').is_dir() else
                                                HOME / '.local/share/transom'))
@@ -543,11 +547,12 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
     # sound goes through the filter of lib/sound.py, never straight to the sound server
     cmd += ['--ro-bind-try', inside / 'sound', RUN / 'pulse/native', '--bind-try', inside / 'bus', RUN / 'bus',
             '--bind', inside / 'fifo', RUN / 'transom-fifo', '--bind', inside / 'open', RUN / 'transom-open',
-            '--ro-bind', RUNTIME, RUNTIME, '--ro-bind', SHIM, '/run/transom-shim']
+            '--ro-bind', runtime_root(conf), RUNTIME, '--ro-bind', SHIM, '/run/transom-shim']
     # Only these folders. The launcher writes its log and settings beside them, so an app must not be able to put a
     # link to one of the user's files in their place. The installer of an update is one of them, read only.
     for d in (app.prefix, app.home, app.data):
-        cmd += ['--bind', d, d]
+        source = app.migration[0] if hasattr(app, 'migration') and d == app.prefix else d
+        cmd += ['--bind', source, d]
     cmd += ['--ro-bind-try', app.updates, app.updates, '--ro-bind-try', BASE / 'fonts', app.home / '.local/share/fonts/transom']
     if conf.get('printers') is True:
         cmd += ['--ro-bind-try', '/run/cups/cups.sock', '/run/cups/cups.sock']
@@ -682,7 +687,7 @@ def desktop_scheme():
 def theme_line(conf, scheme):
     """The shell line that gives the app the light or dark colours, or an empty one"""
     word, exe = theme_word(conf, scheme), RUNTIME / 'shim/theme.exe'
-    return f'wine {shlex.quote(str(exe))} {word}' if word and exe.exists() else ''
+    return f'wine {shlex.quote(str(exe))} {word}' if word and (runtime_root(conf) / 'shim/theme.exe').exists() else ''
 
 
 def media_state(raw):
@@ -789,8 +794,9 @@ def display_problem(conf):
 def need_tools(conf, gui=True):
     if not shutil.which('bwrap'):
         die(f'bwrap (bubblewrap) is not installed. Install it: {get_package("bubblewrap")}')
-    if not (RUNTIME / 'bin/wine').exists() or not (RUNTIME / 'bin/wineserver').exists():
-        die(f'the Wine runtime is missing: {RUNTIME}/bin/wine. Put the runtime folder there (see the README).')
+    root = runtime_root(conf)
+    if not (root / 'bin/wine').exists() or not (root / 'bin/wineserver').exists():
+        die(f'the Wine runtime is missing: {root}/bin/wine. Put the runtime folder there (see the README).')
     if not RUN.is_dir():
         die(f'XDG_RUNTIME_DIR ({RUN}) does not exist. Log in through a normal desktop session.')
     problem = display_problem(conf) if gui else None
@@ -839,7 +845,13 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
     work on the prefix, which starts of the app wait for: it may have no network, and it ends by itself."""
     if not app.conf_file.exists():
         die(f'{app.name} was removed')
-    need_tools(app.conf, gui and not send_line(app, ''))       # an open app has its display already
+
+    def settings():
+        if hasattr(app, 'migration'):
+            return dict(app.conf, runtime_selection=app.migration[1], downloads=False, share=[], entries={}, env={})
+        return app.conf
+
+    need_tools(settings(), gui and not send_line(app, ''))       # an open app has its display already
     app.joined = False
     inside = app.inside
     inside.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -881,7 +893,7 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
         die(f'{app.name} is busy: another transom is starting or stopping it. If it stays so, run: transom stop {app.name}')
     if not app.conf_file.exists():
         die(f'{app.name} was removed')
-    conf = app.conf
+    conf = settings()
     app.updates.mkdir(exist_ok=True)      # bound read only: it has to exist for a sandbox that stays open to see files put there later
     for f in SESSION_FILES:
         (inside / f).unlink(missing_ok=True)
@@ -996,21 +1008,103 @@ def lock_app(app):
     die(f'{app.name} did not stop')
 
 
-def runtime_id():
-    """Names this build of Wine: it changes when the runtime is replaced"""
-    for f in ('share/wine/wine.inf', 'bin/wine'):
+def runtime_root(conf):
+    try:
+        return runtimes.resolve(BASE, RUNTIME, conf)
+    except ValueError as e:
+        die(str(e))
+
+
+def runtime_id(conf=None):
+    return runtimes.identity(runtime_root(conf or {}))
+
+
+@contextlib.contextmanager
+def runtime_lock(folder, exclusive=False):
+    # Directory locks survive atomic app.json replacement. Never stop an open app to switch it.
+    fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+    try:
         try:
-            s = (RUNTIME / f).stat()
-            return f'{s.st_size}-{s.st_mtime_ns}'
-        except OSError:
-            pass
-    return ''
+            fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH))
+        except BlockingIOError:
+            die(f'{folder.name} is busy. Close the app and wait for any updates or runtime changes.')
+        if not exclusive and (folder / 'app.json').exists():
+            if 'runtime_pending' in App(folder.name).conf:
+                die(f'interrupted runtime change. Run: transom runtime recover {folder.name}')
+        yield
+    finally:
+        os.close(fd)
+
+
+def migrate(app, stage, target):
+    # Mount the staged copy at the real Wine path. Keep the real prefix out of the sandbox.
+    app.migration = (stage, target)
+    try:
+        rc = sandbox(app, 'wineboot -u && wineserver -w', net=False, wait=False, gui=False)
+        if rc != 0 or any(not read_under(stage, stage / f, 1 << 28) for f in
+                          ('system.reg', 'user.reg', 'userdef.reg') if f == 'system.reg' or (app.prefix / f).exists()):
+            die(f'{app.name}: migration failed. Original prefix unchanged. See transom logs {app.name}')
+    finally:
+        del app.migration
+
+
+def cmd_compatibility(args):
+    import compatibility, sqlite3
+    try:
+        for line in compatibility.command(BASE, args):
+            print(line)
+    except (ValueError, sqlite3.Error) as e:
+        die(str(e))
+
+
+def cmd_runtime(args):
+    BASE.mkdir(parents=True, exist_ok=True)
+    with runtime_lock(BASE, exclusive=True):
+        try:
+            manage_runtime(args)
+        except (ValueError, subprocess.CalledProcessError) as e:
+            die(str(e))
+
+
+def manage_runtime(args):
+    if args == ['list']:
+        used = runtimes.users(all_apps())
+        paths = {'default': RUNTIME}
+        paths.update({p.name: p for p in sorted((BASE / 'runtimes').glob('*')) if p.is_dir() and not p.name.startswith('.')})
+        for name in sorted(set(paths) | set(used)):
+            path = paths.get(name)
+            build = runtimes.validate(path) if path and path.is_dir() else ''
+            print(name, build or 'missing', ', '.join(used.get(name, [])) or '-')
+    elif len(args) == 3 and args[0] == 'add':
+        print(args[1], runtimes.add(BASE, args[1], Path(args[2])))
+    elif len(args) == 2 and args[0] == 'remove':
+        path = runtimes.local(BASE, args[1])
+        used = runtimes.users(all_apps()).get(args[1])
+        if used:
+            die('runtime in use by ' + ', '.join(used))
+        shutil.rmtree(path)
+    elif ((len(args) == 3 and args[0] == 'forget' and args[2] == '--yes') or
+          (len(args) == 3 and args[0] == 'use') or
+          (len(args) == 2 and args[0] in ('rollback', 'recover'))):
+        app, _ = get(args[1:2])
+        with runtime_lock(app.dir, exclusive=True):
+            if args[0] == 'forget':
+                runtimes.forget(app)
+            elif args[0] == 'recover':
+                runtimes.recover(app)
+            else:
+                runtimes.switch(app, args[-1], RUNTIME, BASE, lambda stage, target: migrate(app, stage, target),
+                                rollback=args[0] == 'rollback')
+            print(app.name, app.conf.get('runtime_selection', 'default'))
+    else:
+        die('runtime list | add ID DIRECTORY | remove ID | use APP ID | rollback APP | recover APP | forget APP --yes')
 
 
 def refresh_prefix(app):
     """After the runtime was replaced, bring the prefix up to date with wineboot -u, which Wine does by itself when its
     wine.inf is newer. The registry is copied first and put back if it fails, so that a failure leaves the old prefix."""
-    conf, rid = app.conf, runtime_id()
+    conf = app.conf
+    rid = runtime_id(conf)
     if not rid or conf.get('runtime') == rid or conf.get('installing'):
         return
     regs = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in ('system.reg', 'user.reg', 'userdef.reg')}
@@ -2014,6 +2108,11 @@ def update_state(app):
 def update_app(app, progress=None):
     """Look for a new version of an app that was installed from a recipe, and install it. Returns (status, text):
     current, updated, failed or skipped. A failure leaves the old version as it was."""
+    with runtime_lock(app.dir):
+        return _update_app(app, progress)
+
+
+def _update_app(app, progress):
     conf = app.conf
     if conf.get('installing') or conf.get('updates') is False:
         return 'skipped', 'it is not installed completely' if conf.get('installing') else 'its updates are switched off ("updates": false)'
@@ -2049,6 +2148,9 @@ def update_app(app, progress=None):
         new = run_installer(app, recipe, path, update, old)
         if not new:
             raise UpdateFailed(f'the installer did not make a new version; {old} still works. The installer is kept in {app.updates}')
+        conf = app.conf
+        if 'runtime_previous' in conf:
+            app.save({**conf, 'snapshot_revision': 'updated'})
         state.update(fails=0, offline=0, checked=int(time.time()), version=new)
         return 'updated', f'{old} -> {new}' + (' (restart the app to use it)' if app.joined else '')
     except UpdateFailed as e:
@@ -2227,62 +2329,63 @@ def cmd_install(args):
         app.dir.mkdir()     # two installs of one name at once: the second one stops here
     except FileExistsError:
         die(f'{name} is already installed, or is being installed. Use another --name, or "transom remove {name}" first')
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-    signal.signal(signal.SIGHUP, signal.default_int_handler)
-    try:
-        app.save({'user': 'user', 'entries': {}, 'share': [], 'env': {}, 'block_hosts': [], 'camera': False, 'microphone': False, 'installing': True})
-        new_prefix(app)
-        if recipe:
-            entries = install_recipe(app, recipe)
-        elif listed:
-            entries, more = install_winget(app, *listed)
-        else:
-            entries = install_package(app, f, frameworks) if package else install_zip(app, f) if kind == '.zip' else install_program(app, f, portable, options)
-        if not entries:
-            die('no program was found after the installation' + ('. If the file is the program itself, not an installer, use --portable'
-                if kind == '.exe' else ''))
-    except KeyboardInterrupt:
-        if app.conf_file.exists() and not app.conf.get('installing'):
-            die(f'interrupted. {name} is installed')
-        abandon(app)
-        die('interrupted: nothing was kept')
-    except BaseException:
-        with contextlib.suppress(OSError):
-            log = BASE / f'install-{name}.log'
-            os.replace(app.dir / 'last-run.log', log)
-            warn(f'the log of this failed installation is {log}')
-        delete_app(app)
-        raise
-    add_webview2(app, entries)
-    conf = app.conf
-    conf['entries'] = entries
-    conf.pop('installing')
-    if recipe:
-        use_recipe(conf, files[0], recipe)
-    elif listed:
-        conf.update(more)
-        conf['asked'] = files[0]
-    elif not portable and kind != '.zip':
-        import winget
-        with contextlib.suppress(winget.CatalogueError, OSError):      # no network: "transom update" looks again
-            if src := match_catalogue(app, catalogue()):
-                conf['winget'] = src
-                print(plain(f'Updates come from the winget catalogue ({src["id"]}).'))
-    # the app or a framework it brings (app.data/windows) has the WinUI compositor
-    if wants_d3dcompiler(app.data if package else app.prefix / 'drive_c'):
-        conf['d3dcompiler'] = True
-    app.save(conf)
-    write_menu(app, conf)
-    if conf.get('d3dcompiler'):
-        add_d3dcompiler(app)        # "transom run" tries again when this is cut off
-    print(plain(f'Installed {name}: ' + ', '.join(e['title'] for e in entries.values())))
-    print(f'Start it from the app menu, or with: transom run {name}')
-    if (recipe or conf.get('winget')) and shutil.which('systemctl') and 'TRANSOM_HOME' not in os.environ and not timer_file().exists() and not (BASE / 'auto-update-off').exists():
+    with runtime_lock(app.dir):
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
         try:
-            cmd_auto_update(['on'])
-            print('Transom keeps this app up to date by itself. To switch that off: transom auto-update off')
-        except SystemExit as e:     # the app itself is installed
-            warn(f'automatic updates are not on: {e.code}. Update by hand with: transom update {name}')
+            app.save({'user': 'user', 'entries': {}, 'share': [], 'env': {}, 'block_hosts': [], 'camera': False, 'microphone': False, 'installing': True})
+            new_prefix(app)
+            if recipe:
+                entries = install_recipe(app, recipe)
+            elif listed:
+                entries, more = install_winget(app, *listed)
+            else:
+                entries = install_package(app, f, frameworks) if package else install_zip(app, f) if kind == '.zip' else install_program(app, f, portable, options)
+            if not entries:
+                die('no program was found after the installation' + ('. If the file is the program itself, not an installer, use --portable'
+                    if kind == '.exe' else ''))
+        except KeyboardInterrupt:
+            if app.conf_file.exists() and not app.conf.get('installing'):
+                die(f'interrupted. {name} is installed')
+            abandon(app)
+            die('interrupted: nothing was kept')
+        except BaseException:
+            with contextlib.suppress(OSError):
+                log = BASE / f'install-{name}.log'
+                os.replace(app.dir / 'last-run.log', log)
+                warn(f'the log of this failed installation is {log}')
+            delete_app(app)
+            raise
+        add_webview2(app, entries)
+        conf = app.conf
+        conf['entries'] = entries
+        conf.pop('installing')
+        if recipe:
+            use_recipe(conf, files[0], recipe)
+        elif listed:
+            conf.update(more)
+            conf['asked'] = files[0]
+        elif not portable and kind != '.zip':
+            import winget
+            with contextlib.suppress(winget.CatalogueError, OSError):      # no network: "transom update" looks again
+                if src := match_catalogue(app, catalogue()):
+                    conf['winget'] = src
+                    print(plain(f'Updates come from the winget catalogue ({src["id"]}).'))
+        # the app or a framework it brings (app.data/windows) has the WinUI compositor
+        if wants_d3dcompiler(app.data if package else app.prefix / 'drive_c'):
+            conf['d3dcompiler'] = True
+        app.save(conf)
+        write_menu(app, conf)
+        if conf.get('d3dcompiler'):
+            add_d3dcompiler(app)        # "transom run" tries again when this is cut off
+        print(plain(f'Installed {name}: ' + ', '.join(e['title'] for e in entries.values())))
+        print(f'Start it from the app menu, or with: transom run {name}')
+        if (recipe or conf.get('winget')) and shutil.which('systemctl') and 'TRANSOM_HOME' not in os.environ and not timer_file().exists() and not (BASE / 'auto-update-off').exists():
+            try:
+                cmd_auto_update(['on'])
+                print('Transom keeps this app up to date by itself. To switch that off: transom auto-update off')
+            except SystemExit as e:     # the app itself is installed
+                warn(f'automatic updates are not on: {e.code}. Update by hand with: transom update {name}')
 
 
 def other_names(app):
@@ -2310,6 +2413,11 @@ def get(args):
 
 def cmd_run(args):
     app, rest = get(args)
+    with runtime_lock(app.dir):
+        return _cmd_run(app, rest)
+
+
+def _cmd_run(app, rest):
     conf = app.conf
     if conf.get('installing') or not conf.get('entries'):
         die(f'{app.name} was not installed completely. Remove it ("transom remove {app.name} --yes") and install it again')
@@ -2381,6 +2489,11 @@ def cmd_run(args):
 
 def cmd_exec(args):
     app, rest = get(args)
+    with runtime_lock(app.dir):
+        return _cmd_exec(app, rest)
+
+
+def _cmd_exec(app, rest):
     r = sandbox(app, 'wine ' + shlex.join(rest), work=False)
     if app.joined:      # the app is open: the command runs in it, and what it prints goes to the log of that run
         print(f'{app.name} is open: the command was sent to it. Its output is in the log: transom logs {app.name}')
@@ -2431,6 +2544,11 @@ def cmd_menu(args):
 def cmd_remove(args):
     yes = '--yes' in args
     app, _ = get([a for a in args if a != '--yes'][:1])
+    with runtime_lock(app.dir):
+        return _cmd_remove(app, yes)
+
+
+def _cmd_remove(app, yes):
     if not yes:
         try:
             ok = input(f'Delete {app.name} with all its settings, sign-ins and data? Type yes: ').strip() == 'yes'
@@ -2615,6 +2733,8 @@ def cmd_import_winapp(args):
                 data = data.replace(a.encode(), b.encode())
             f.write_bytes(data)
         conf = json.loads((tmp / 'app.json').read_text())
+        for k in ('runtime_selection', 'runtime_previous', 'previous_build', 'runtime_pending', 'snapshot_revision'):
+            conf.pop(k, None)
         conf['imported_from'] = old
         users = [d.name for d in (tmp / 'prefix/drive_c/users').glob('*') if d.is_dir() and d.name not in ('Public', 'Default', 'All Users', 'Default User')]
         if len(users) == 1:
@@ -2638,7 +2758,8 @@ def cmd_import_winapp(args):
 
 
 def main(argv):
-    cmds = {'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
+    cmds = {'compatibility': cmd_compatibility, 'runtime': cmd_runtime,
+            'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
             'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu}
     if argv[:1] in (['--version'], ['version']):
