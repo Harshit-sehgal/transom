@@ -41,7 +41,7 @@ cp transom README.md SECURITY.md NOTICE.md LICENSE* COPYING* "$top"/
 for d in lib recipes docs; do
   find "$d" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0 | xargs -0 cp --parents -t "$top"
 done
-if [ -d shim ]; then cp -r shim/. "$top/shim/"
+if [ -d shim ]; then cp -R shim/. "$top/shim/"
 else cp xdg-open hangwatch.c theme.c "$top/shim/"; fi
 tar "${tar_flags[@]}" -C "$stage" -cf - "transom-$version" | gzip -n -9 > "$out/transom-$version.tar.gz"
 
