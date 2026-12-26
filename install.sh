@@ -70,27 +70,47 @@ sync_manager() {
 }
 
 # ---- an app running from the runtime must not be pulled away -------------------------------------------------------
-running() {
-  local p exe cmd real
-  real=$(readlink -f "$base" 2>/dev/null || echo "$base")
-  for p in /proc/[0-9]*; do
-    [ "$p" = "/proc/$$" ] || [ "$p" = "/proc/$PPID" ] && continue
-    exe=$(readlink "$p/exe" 2>/dev/null || true)
-    case $exe in "$base"/runtime/*|"$real"/runtime/*|"$base"/runtimes/*|"$real"/runtimes/*) echo "${p#/proc/} ${exe}"; return 0 ;; esac
-    cmd=$(cat "$p/cmdline" 2>/dev/null | tr '\0' ' ' || true)
-    case $cmd in *" $base/lib/transom "*|*" $bindir/transom "*) echo "${p#/proc/} ${cmd}"; return 0 ;; esac
-  done
-  return 1
+running() { # the process number of an app or launcher that is running, or nothing
+  # Read /proc in one process. Match whole arguments so spaces in paths work
+  # and never print the command line (it may contain private document names).
+  python3 -I - "$base" "$bindir" "$$" <<'PYTHON'
+import os, sys
+
+base, bindir, installer = map(os.fsencode, sys.argv[1:])
+roots = {os.path.abspath(base), os.path.realpath(base)}
+runtimes = tuple(os.path.join(root, d) for root in roots for d in (b'runtime/', b'runtimes/'))
+launchers = {os.path.join(root, name) for root in roots for name in (b'lib/transom', b'lib/tools/transom-manager')}
+launchers.update(os.path.join(bindir, name) for name in (b'transom', b'transom-manager'))
+for pid in os.listdir(b'/proc'):
+    if not pid.isdigit() or pid == installer or int(pid) == os.getpid():
+        continue
+    prefix = b'/proc/' + pid
+    try:
+        if os.readlink(prefix + b'/exe').startswith(runtimes):
+            print(int(pid))
+            break
+    except OSError:
+        pass
+    try:
+        with open(prefix + b'/cmdline', 'rb') as f:
+            if not launchers.isdisjoint(f.read().split(b'\0')):
+                print(int(pid))
+                break
+    except OSError:
+        pass
+PYTHON
 }
 refuse_if_running() {
-  local r i
+  local pid i
   for i in {1..20}; do
     # an earlier installation may still be at work on the apps: it stops after the one it is at
     if [ -x "$base/lib/transom" ]; then TRANSOM_HOME=$base "$base/lib/transom" _prepare stop >/dev/null 2>&1 || true; fi
-    r=$(running) || return 0
-    case $r in *"/lib/transom _prepare "*) sleep 0.5 ;; *) break ;; esac # it had only just started
+    pid=$(running) || die "could not check for running apps"
+    [ -n "$pid" ] || return 0
+    [ ! -e "/proc/$pid" ] || grep -qzx _prepare "/proc/$pid/cmdline" 2>/dev/null || break
+    sleep 0.5 # it has just ended, or _prepare had only just started
   done
-  die "an app is still running (process ${r%% *}: ${r#* }). Close it with 'transom stop NAME', then run this again."
+  die "an app is still running (process $pid). Close the app or manager, then run this again."
 }
 
 # The first start of each app with another runtime would take many seconds: that work is done now, while nobody waits for it.
@@ -99,10 +119,6 @@ prepare_apps() {
 }
 
 # ---- uninstall and rollback --------------------------------------------------------------------------------------
-swap() { # swap NAME: put NAME.prev back as NAME, and the current NAME aside as NAME.prev
-  [ -d "$base/$1.prev" ] || die "no previous $1 to go back to"
-  mv -T "$base/$1" "$base/$1.tmp" && mv -T "$base/$1.prev" "$base/$1" && mv -T "$base/$1.tmp" "$base/$1.prev"
-}
 if [ "$mode" = rollback ]; then
   refuse_if_running
   [ -d "$base/runtime.prev" ] && [ -d "$base/lib.prev" ] || die "no previous version to go back to"
@@ -116,8 +132,31 @@ PYTHON
   then
     die "the older launcher cannot handle per-app runtimes. Restore the default runtime for pinned apps before rolling back."
   fi
-  swap runtime
-  swap lib
+  python3 -I - "$base" <<'PYTHON'
+import os, pathlib, sys
+
+base = pathlib.Path(sys.argv[1])
+moves = []
+for component in ("runtime", "lib"):
+    current = base / component
+    previous = base / (component + ".prev")
+    temp = base / (component + ".tmp")
+    if not current.is_dir() or not previous.is_dir():
+        sys.exit(f"missing current or previous {component}, cannot roll back")
+    if os.path.lexists(temp):
+        sys.exit(f"rollback blocked by existing {temp.name}")
+    moves.extend(((current, temp), (previous, current), (temp, previous)))
+
+completed = []
+try:
+    for src, dst in moves:
+        src.rename(dst)
+        completed.append((src, dst))
+except (OSError, KeyboardInterrupt):
+    for src, dst in reversed(completed):
+        dst.rename(src)
+    raise
+PYTHON
   sync_manager
   prepare_apps
   say "rolled back; the replaced versions are kept as runtime.prev and lib.prev (run --rollback again to undo)"
@@ -310,7 +349,10 @@ fi
 say "checksums ok"
 
 # ---- install: unpack beside the target, then swap by renaming -----------------------------------------------------
-refuse_if_running
+if { [ -e "$bindir/transom" ] || [ -L "$bindir/transom" ]; } &&
+   [ "$(readlink "$bindir/transom" 2>/dev/null || true)" != "$base/lib/transom" ]; then
+  die "$bindir/transom belongs to another installation. Move it or choose a different TRANSOM_BIN."
+fi
 mkdir -p "$base" "$bindir"
 stage=$(mktemp -d "$base/.stage.XXXXXX")
 mkdir "$stage/runtime" "$stage/lib"
@@ -334,6 +376,7 @@ put() { # put NAME: the staged NAME becomes $base/NAME, the old one becomes NAME
   fi
   mv -T "$stage/$1" "$base/$1"
 }
+refuse_if_running
 again=''
 [ "$(cat "$base/lib/VERSION" 2>/dev/null || true)" = "$version" ] && [ -d "$base/runtime.prev" ] && [ -d "$base/lib.prev" ] && again=1
 put runtime
