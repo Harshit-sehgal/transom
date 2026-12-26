@@ -49,6 +49,10 @@ class Desktop(base.Base):
         file = self.w.menu / 'transom-demo.demo.desktop'
         self.assertEqual('transom-demo.demo', self.desktop(file)['StartupWMClass'])
         self.assertIn('text/plain;', self.desktop(file)['MimeType'])
+        info = json.loads(self.cli('desktop', 'show', 'demo'))
+        self.assertEqual(info['mime'], ['application/pdf', 'text/plain'])
+        self.assertEqual(info['supported_mime'], sorted(T.desktop.MIME))
+        self.assertFalse(info['autostart'])
         self.assertFalse((self.w.home / '.config/mimeapps.list').exists())
         self.assertNotEqual(self.w.cli('desktop', 'associate', 'demo', 'x-scheme-handler/http').returncode, 0)
         self.cli('desktop', 'dissociate', 'demo', 'text/plain')
@@ -57,6 +61,7 @@ class Desktop(base.Base):
     def test_startup(self):
         self.cli('autostart', 'enable', 'demo')
         self.assertEqual('demo', self.cli('autostart', 'list').strip())
+        self.assertTrue(json.loads(self.cli('desktop', 'show', 'demo'))['autostart'])
         path = T.desktop.startup_dir() / 'transom-demo.desktop'
         self.assertIn('run', self.desktop(path)['Exec'])
         self.cli('autostart', 'disable', 'demo')

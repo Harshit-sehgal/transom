@@ -8,6 +8,7 @@ import re
 import secrets
 import select
 import socket
+import stat
 import struct
 import threading
 import time
@@ -199,10 +200,20 @@ class Documents:
             if path not in self.ids:
                 permissions = ['read', 'write']
                 new = save and not path.exists()
-                fd = os.open(path.parent if new else path, os.O_PATH | os.O_NOFOLLOW)
+                target = path.parent if new else path
+                # The portal rejects O_PATH descriptors carrying O_NOFOLLOW.
+                # Pin the object first, reject links and special files, then
+                # reopen that exact object through procfs for the portal.
+                pin = os.open(target, os.O_PATH | os.O_NOFOLLOW)
                 try:
-                    if os.path.realpath(f'/proc/self/fd/{fd}') != str(path.parent if new else path):
+                    fdpath = f'/proc/self/fd/{pin}'
+                    valid = stat.S_ISDIR if new or folder else stat.S_ISREG
+                    if not valid(os.fstat(pin).st_mode) or os.path.realpath(fdpath) != str(target):
                         raise ValueError('path changed')
+                    fd = os.open(fdpath, os.O_PATH)
+                finally:
+                    os.close(pin)
+                try:
                     if new:
                         params = GLib.Variant('(hayusas)', (0, os.fsencode(path.name) + b'\0', 0, self.identity, permissions))
                         ident = self.call('AddNamedFull', params, fd)[0]
@@ -265,6 +276,24 @@ class Documents:
             request.check()
             conn.sendall(reply + b'\0\0')
 
+    def deliver_open(self, conn, data):
+        """Grant a host-side Open With selection until the launcher queues it."""
+        paths = [Path(os.fsdecode(raw)) for raw in data[1:].split(b'\0')]
+        for path in paths:
+            self.validate(path, False, False)
+        with self.delivery():
+            targets = []
+            for path in paths:
+                if self.stop.is_set():
+                    raise ConnectionAbortedError('session closed')
+                targets.append(os.fsencode(self.grant(path)))
+            reply = b'\0'.join(targets)
+            if len(reply) > REPLY_LIMIT:
+                raise ValueError('too many files')
+            conn.sendall(reply)
+            if conn.recv(2) != b'+':
+                raise ConnectionAbortedError('launcher did not queue the files')
+
     def listen(self, name, picker):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         path = self.app.inside / name
@@ -301,7 +330,10 @@ class Documents:
                         request = PickerRequest(self.stop, conn)
                         paths = choose(self.bus, title, flags, suggestion, patterns, request)
                         self.deliver_picker(conn, flags, paths, request)
+                    elif data.startswith(b'\0'):
+                        self.deliver_open(conn, data)
                     else:
+                        # Earlier host launchers sent a single absolute path.
                         with self.delivery():
                             conn.sendall(os.fsencode(self.grant(Path(os.fsdecode(data)))))
                 except (ValueError, OSError, GLib.Error, struct.error, RuntimeError) as error:
@@ -358,3 +390,24 @@ def forward(inside, path):
         if not reply.startswith('/run/transom-documents/'):
             raise ValueError('document access unavailable')
         return Path(reply)
+
+
+@contextlib.contextmanager
+def forward_batch(inside, paths):
+    """Only commit new grants after the caller writes the complete FIFO command."""
+    paths = list(dict.fromkeys(paths))
+    request = b'\0' + b'\0'.join(os.fsencode(path) for path in paths)
+    if not paths or len(request) > 8192:
+        raise ValueError('invalid document selection size')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        conn.settimeout(12)
+        conn.connect(str(inside / 'documents'))
+        conn.sendall(request)
+        reply = conn.recv(REPLY_LIMIT + 1)
+        targets = [Path(os.fsdecode(item)) for item in reply.split(b'\0')]
+        if len(reply) > REPLY_LIMIT or len(targets) != len(paths) or any(
+                target.parent.parent != Path('/run/transom-documents') or target.name != path.name
+                for path, target in zip(paths, targets)):
+            raise ValueError('document access unavailable')
+        yield dict(zip(paths, targets))
+        conn.sendall(b'+')
