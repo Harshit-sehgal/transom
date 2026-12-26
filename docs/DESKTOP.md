@@ -77,6 +77,8 @@ folder for changes. Share a folder only when the editor should be able to modify
 
 The guest can request a chooser, supply a name suggestion and suggest filters. It cannot name a
 host path to grant. A separate host-only socket accepts explicit file arguments from later launches.
+The broker validates the entire batch before granting access. If a file fails or the command
+cannot be queued, the broker revokes new grants and retains earlier ones.
 With Documents, the sandbox gets a per-session view of individual selections outside its shares.
 These temporary grants are deleted on normal shutdown. Recent-file paths in that view can expire.
 A forced exit can leave temporary IDs until the portal exits. Without Documents, a file outside
@@ -124,6 +126,7 @@ drag previews and compositor-specific clipboard protocols still need work.
     python3 -I -m unittest discover -s tests -v
     python3 -I tests/open_with.py /path/to/runtime
     python3 -I tests/picker.py /path/to/runtime x86_64
+    python3 -I tests/clipboard.py /path/to/runtime
     tests/e2e.sh --runtime /path/to/runtime --wayland --repeat 5 --output /tmp/transom.json
 
 The Windows probes require MinGW, PyGObject, Xvfb, xwininfo and bubblewrap. Omit the
@@ -134,7 +137,10 @@ architecture to also test the picker with i686 on a WoW64-capable machine.
 * The editor probe opens two Linux file URIs in Wine's Notepad through the launcher, invokes
   Save on the second window and checks both files on Linux.
 * The desktop tests use private D-Bus services to verify file chooser requests, file descriptor
-  transfer and grant cleanup. Use a real desktop to check the Documents FUSE mount.
+  transfer and grant cleanup. The [FUSE test](PORTAL-TEST.md) checks the real portal in a disposable mount namespace.
+* The clipboard probe needs KWin with its virtual backend, dbus-daemon, wl-copy and wl-paste.
+  It sends text, HTML, PNG and file URIs to a Windows program and checks the echoed data on Linux.
+  The clipboard belongs to the private compositor. The unshared neighbor must stay out of the result.
 * The compatibility lab uses a private Weston compositor and Xvfb for the named app workflows.
 
 Before promoting native mode to the default, repeat the following on GNOME and KDE Wayland and on
@@ -151,6 +157,7 @@ X11 where applicable. Record the desktop version, build ID, app version and resu
 ## App profiles and recovery
 
     transom list --json
+    transom inspect putty
     transom profile show putty
     transom profile disable putty
     transom profile apply putty
@@ -164,6 +171,7 @@ Applying it again enables matching defaults without changing permissions or user
 An update check clears the installer hash if the registered version changed independently.
 An undetected self-update may leave the old identity in place until the next check.
 
+Use `transom inspect APP` for one JSON snapshot of all four [manager](MANAGER.md) panels.
 Use `desktop show` to compare the requested settings with runtime support, the current
 display and available services. Portal discovery cannot confirm a usable Documents mount
 until launch. The diagnostic command checks the prefix, program, runtime and menu entries.

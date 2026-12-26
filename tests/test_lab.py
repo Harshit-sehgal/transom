@@ -1,5 +1,5 @@
 """Offline contracts for the local compatibility reports and optional document workflows."""
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
@@ -33,7 +33,7 @@ class Reports(unittest.TestCase):
         compatibility.command(self.base, ['import', str(self.path)])
 
     def test_legacy_and_desktop_specific_results_coexist(self):
-        with sqlite3.connect(self.base / 'compatibility.db') as db:
+        with closing(sqlite3.connect(self.base / 'compatibility.db')) as db, db:
             db.execute('CREATE TABLE results (id,version,installer,build,tested,ok,steps)')
             db.execute('INSERT INTO results VALUES (?,?,?,?,?,?,?)',
                        (self.row['id'], self.row['version'], self.row['sha256'], self.report['build'], 1, 0, 'install'))

@@ -16,8 +16,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT / 'lib')]
 import lab_documents
+import lab_expanded
 import runtimes
-from virtual_display import display, weston
+from virtual_display import compositor, display
 from compatibility import PROFILES as APPS, workflow_steps
 
 
@@ -26,7 +27,8 @@ def fixture(cache, spec):
     path = cache / (spec['sha256'] + Path(spec['url']).suffix)
     if not path.exists():
         with tempfile.TemporaryDirectory(dir=cache) as tmpdir, (Path(tmpdir) / 'download').open('w+b') as tmp:
-            subprocess.run(['curl', '-fsSL', '--proto', '=https', '--max-time', '180', spec['url']],
+            timeout = '600' if spec['id'] == 'TheDocumentFoundation.LibreOffice' else '180'
+            subprocess.run(['curl', '-fsSL', '--proto', '=https', '--max-time', timeout, spec['url']],
                            stdout=tmp, check=True)
             tmp.seek(0)
             if hashlib.file_digest(tmp, 'sha256').hexdigest() != spec['sha256']:
@@ -64,7 +66,7 @@ def rss(pid):
     return total * os.sysconf('SC_PAGE_SIZE') // 1024
 
 
-def workflow(runtime, root, screen, name, spec, installer, result, switch_runtime, repeat, wayland):
+def workflow(runtime, root, screen, name, spec, installer, result, switch_runtime, repeat, wayland, backend='weston'):
     home, base, menu, run = (root / d for d in ('home', 'base', 'menu', 'run'))
     for d in (home / 'Downloads', base, menu, run):
         d.mkdir(parents=True)
@@ -76,7 +78,8 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
     app = base / 'apps' / name
 
     def cli(*args, check=True):
-        r = subprocess.run([launcher, *args], env=env, text=True, capture_output=True, timeout=180)
+        r = subprocess.run([launcher, *args], env=env, text=True, capture_output=True,
+                           timeout=420 if name == 'libreoffice' and args[0] == 'install' else 180)
         if check and r.returncode:
             raise RuntimeError(f'{args[0]} exited {r.returncode}: ' + (r.stderr + r.stdout)[-600:])
         return r.stdout
@@ -97,12 +100,12 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
     require(any(menu.glob(f'transom-{name}.*.desktop')), 'missing menu')
     require(any(line.startswith(name + ' ') for line in cli('list').splitlines()), 'missing list entry')
     steps.append('install')
-    samples, joins, pages = [], [], []
+    samples, timings = [], {}
     for i in range(1 + repeat):
         attempt = 'first' if not i else 'reopen'
         result['current'] = attempt
         require(not window(), 'stale window')
-        inputs = lab_documents.inputs(name, home, i)
+        inputs = lab_expanded.inputs(name, home, app, i) or lab_documents.inputs(name, home, i)
         start = time.monotonic()
         proc = subprocess.Popen([launcher, 'run', name, *inputs], env=env)
         try:
@@ -111,14 +114,22 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
                 time.sleep(.1)
             result[attempt + '_ms'] = round(1000 * (time.monotonic() - start))
             result[attempt + '_rss_kib'] = rss(proc.pid)
-            # Measure actual page readiness before the crash-detection grace period.
-            if name == 'sumatrapdf':
-                result['current'] = 'pdf_render'
-                rendered = lab_documents.render(env, home, i, start, window)
+            # Time the workflow before the crash-detection grace period.
+            probes = {
+                'sumatrapdf': ('pdf_render', 'page_ready', lambda: lab_documents.render(env, home, i, start, window)),
+                'winmerge': ('compare', 'compare', lambda: lab_expanded.diff(home, i, start)),
+                'keepass': ('database', 'database', lambda: lab_expanded.database(env, home, app, i, start, window)),
+                'libreoffice': ('writer', 'writer', lambda: lab_expanded.writer(env, home, i, start, window)),
+                'vlc': ('playback', 'frame', lambda: lab_expanded.playback(env, home, i, start, window)),
+            }
+            if name in probes:
+                step, metric, probe = probes[name]
+                result['current'] = step
+                elapsed = probe()
                 if i:
-                    pages.append(rendered)
+                    timings.setdefault(metric, []).append(elapsed)
                 else:
-                    steps.append('pdf_render')
+                    steps.append(step)
                 result['current'] = attempt
             time.sleep(1)
             require(proc.poll() is None and window(), 'window disappeared after startup')
@@ -130,7 +141,7 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
                 result['current'] = 'edit_reopen'
                 joined = lab_documents.edit(env, home, i, lambda uri: cli('run', name, '--', uri), window)
                 if i:
-                    joins.append(joined)
+                    timings.setdefault('join', []).append(joined)
                 else:
                     steps.append('edit_reopen')
             result['current'] = 'stop'
@@ -147,14 +158,13 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
         require(not window(), 'window still open')
     result['samples_ms'] = samples
     result['reopen_ms'] = statistics.median(samples)
-    for key, values in [('join', joins), ('page_ready', pages)]:
-        if values:
-            result[key + '_samples_ms'] = values
-            result[key + '_ms'] = statistics.median(values)
+    for key, values in timings.items():
+        result[key + '_samples_ms'] = values
+        result[key + '_ms'] = statistics.median(values)
     steps.append('stop')
     if wayland:
         result['current'] = 'wayland'
-        with weston(run) as socket:
+        with compositor(run, backend) as socket:
             config = app / 'app.json'
             original = config.read_bytes()
             conf = json.loads(original)
@@ -225,37 +235,40 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
 def suite_id():
     digest = hashlib.sha256()
     for path in [ROOT / 'transom', *sorted((ROOT / 'lib').glob('*.py')),
-                 HERE / 'lab.py', HERE / 'lab_documents.py', HERE / 'virtual_display.py']:
+                 HERE / 'lab.py', HERE / 'lab_documents.py', HERE / 'lab_expanded.py', HERE / 'virtual_display.py']:
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 
-def profiles(extended):
-    return {name: spec for name, spec in APPS.items() if extended or not spec.get('extended')}
+def profiles(extended=False, expanded=False):
+    return {name: spec for name, spec in APPS.items()
+            if expanded or not spec.get('expanded') and (extended or not spec.get('extended'))}
 
 
 def dependencies(name):
     required = ['Xvfb', 'xwininfo', 'bwrap']
-    if name in ('sumatrapdf', 'notepadpp'):
+    if name in ('sumatrapdf', 'notepadpp', 'keepass', 'libreoffice'):
         required.append('xdotool')
     for tool in required:
         require(shutil.which(tool), f'missing test tool: {tool}')
-    if name == 'sumatrapdf':
+    if name in ('sumatrapdf', 'vlc'):
         from PIL import Image, ImageGrab
-        require(getattr(Image.core, 'HAVE_XCB', False), 'Pillow requires XCB for the PDF rendering check')
+        require(getattr(Image.core, 'HAVE_XCB', False), 'Pillow requires XCB for rendering checks')
 
 
-def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extended=False):
+def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extended=False, expanded=False, backend=None):
+    wayland = wayland or bool(backend)
+    backend = backend or 'weston'
     switch_runtime = switch_runtime or runtime
     build = runtimes.validate(runtime)
     # A reboot invalidates timing comparisons. Avoid publishing a persistent host identifier.
     boot = Path('/proc/sys/kernel/random/boot_id')
-    report = dict(schema=3, desktop=['xvfb', 'weston'] if wayland else ['xvfb'], build=build,
+    report = dict(schema=3, desktop=['xvfb', backend] if wayland else ['xvfb'], build=build,
                   metadata=runtimes.metadata(runtime), suite=suite_id(),
                   boot=hashlib.sha256(boot.read_bytes()).hexdigest() if boot.is_file() else None,
                   switch_build=build if switch_runtime == runtime else runtimes.validate(switch_runtime),
                   kernel=platform.release(), machine=platform.machine(), timestamp=int(time.time()), apps={})
-    for name, spec in profiles(extended).items():
+    for name, spec in profiles(extended, expanded).items():
         expected = workflow_steps(spec)
         row = dict(id=spec['id'], version=spec['version'], sha256=spec['sha256'], passed=[],
                    checks=dict.fromkeys(expected, 'untested'), ok=False, current='setup')
@@ -266,7 +279,7 @@ def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extend
                 installer = fixture(cache, spec)
                 with display() as screen:
                     row['passed'].append('setup')
-                    workflow(runtime, Path(root), screen, name, spec, installer, row, switch_runtime, repeat, wayland)
+                    workflow(runtime, Path(root), screen, name, spec, installer, row, switch_runtime, repeat, wayland, backend)
                 row['ok'] = True
             except (RuntimeError, ValueError, OSError, ImportError, subprocess.SubprocessError) as e:
                 step = row['current']
@@ -304,7 +317,9 @@ def compare(old, new):
             continue
         warnings = []
         for label, key in [('reopen', 'samples_ms'), ('second document', 'join_samples_ms'),
-                           ('first page', 'page_ready_samples_ms')]:
+                           ('first page', 'page_ready_samples_ms'), ('comparison', 'compare_samples_ms'),
+                           ('first frame', 'frame_samples_ms'), ('database', 'database_samples_ms'),
+                           ('Writer save', 'writer_samples_ms')]:
             a, b = before.get(key, []), after.get(key, [])
             if min(len(a), len(b)) >= 5 and statistics.median(b) * 100 > 115 * statistics.median(a):
                 warnings.append(f'median {label} time increased by more than 15%')
@@ -323,15 +338,19 @@ def main():
     parser.add_argument('--repeat', type=int, default=1, help='number of fresh sandbox restarts after the first launch')
     parser.add_argument('--wayland', action='store_true', help='also test native Wayland with headless Weston')
     parser.add_argument('--extended', action='store_true', help='include Notepad++ and SumatraPDF workflows on Xvfb')
+    parser.add_argument('--expanded', action='store_true', help='include all extended and expanded Xvfb workflows')
+    parser.add_argument('--compositor', choices=('weston', 'mutter', 'kwin'), help='select compositor and enable --wayland')
     args = parser.parse_args()
     if not 1 <= args.repeat <= 100:
         parser.error('--repeat must be in 1..100')
     cache = args.cache.expanduser().resolve()
+    options = dict(repeat=args.repeat, wayland=args.wayland, extended=args.extended,
+                   expanded=args.expanded, backend=args.compositor)
     if args.baseline:
-        old = (measure(args.baseline.resolve(), cache, repeat=args.repeat, wayland=args.wayland, extended=args.extended) if args.baseline.is_dir()
+        old = (measure(args.baseline.resolve(), cache, **options) if args.baseline.is_dir()
                else json.loads(args.baseline.read_text()))
-    report = measure(args.runtime.expanduser().resolve(), cache, args.switch_runtime.resolve() if args.switch_runtime else None,
-                     args.repeat, args.wayland, args.extended)
+    report = measure(args.runtime.expanduser().resolve(), cache,
+                     args.switch_runtime.resolve() if args.switch_runtime else None, **options)
     if args.baseline:
         report['comparison'] = compare(old, report)
         report['baseline'] = old['build']

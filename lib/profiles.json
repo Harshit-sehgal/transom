@@ -45,5 +45,53 @@
     "steps": [
       "pdf_render"
     ]
+  },
+  "winmerge": {
+    "id": "WinMerge.WinMerge",
+    "version": "2.16.60.2",
+    "url": "https://github.com/WinMerge/winmerge/releases/download/v2.16.60.2/winmerge-2.16.60.2-x64-exe.zip",
+    "sha256": "efffb5e08fa0e4fa8035ea57dac811a2d23927063baa6e63998fa8b621b27934",
+    "window": "WinMerge",
+    "mode": "zip",
+    "expanded": true,
+    "steps": [
+      "compare"
+    ]
+  },
+  "vlc": {
+    "id": "VideoLAN.VLC",
+    "version": "3.0.24",
+    "url": "https://download.videolan.org/pub/vlc/3.0.24/win64/vlc-3.0.24-win64.zip",
+    "sha256": "fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323",
+    "window": "VLC media player",
+    "mode": "zip",
+    "expanded": true,
+    "steps": [
+      "playback"
+    ]
+  },
+  "keepass": {
+    "id": "DominikReichl.KeePass",
+    "version": "2.62",
+    "url": "https://downloads.sourceforge.net/project/keepass/KeePass%202.x/2.62/KeePass-2.62.zip",
+    "sha256": "49b008e4ca9e9db9cb22e1173ec0f7676235b5309d7b47213cf81010cd1bbeed",
+    "window": "KeePass",
+    "mode": "zip",
+    "expanded": true,
+    "steps": [
+      "database"
+    ]
+  },
+  "libreoffice": {
+    "id": "TheDocumentFoundation.LibreOffice",
+    "version": "26.8.4",
+    "url": "https://download.documentfoundation.org/libreoffice/stable/26.8.4/win/x86_64/LibreOffice_26.8.4_Win_x86-64.msi",
+    "sha256": "ee44cbdb322e78eb730ccc4f6a3363443f71918b8ac7970dd3297a44da4588db",
+    "window": "LibreOffice",
+    "mode": "msi",
+    "expanded": true,
+    "steps": [
+      "writer"
+    ]
   }
 }
