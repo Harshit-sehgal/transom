@@ -100,6 +100,12 @@ LINKS = '\0'.join(('DejaVuSans.ttf,DejaVu Sans', 'NotoSansCJK-Regular.ttc,Noto S
 REG += '\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]\n' + ''.join(
     f'"{f}"=hex(7):{LINKS.encode().hex(",")}\n' for f in ('Tahoma', 'Noto Sans', 'Microsoft Sans Serif', 'Arial', 'Verdana'))
 
+# Wine looks for game controllers through SDL, which wakes up every millisecond for as long as an app is open. The sandbox has no
+# /dev/input and no /dev/hidraw*, so no controller can be found there. If bwrap() ever passes one in, remove this value from REG and
+# from refresh_prefix, and delete it in the prefixes that have it. Wine's other way to controllers (udev) stays on: it sleeps.
+PADS = r'HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus', 'Enable SDL'
+REG += f'\n[{PADS[0]}]\n"{PADS[1]}"=dword:00000000\n'
+
 
 def get_package(apt, dnf='', pacman='', zypper=''):
     """How to install a package on this system: the command, or only its name"""
@@ -1110,7 +1116,10 @@ def refresh_prefix(app):
     regs = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in ('system.reg', 'user.reg', 'userdef.reg')}
     regs = {f: d for f, d in regs.items() if d}
     print('Bringing the Windows environment up to date for the new Wine...', flush=True)
-    r = sandbox(app, 'wineboot -u && wineserver -w', net=False, wait=False, gui=False)
+    line = 'wineserver -w'
+    if f'"{PADS[1]}"='.lower().encode() not in regs.get('system.reg', b'').lower():      # a value that the user has set stays
+        line = f"{{ wine reg add '{PADS[0]}' /v '{PADS[1]}' /t REG_DWORD /d 0 /f; wineserver -w; }}"
+    r = sandbox(app, f'wineboot -u && {line}', net=False, wait=False, gui=False)
     if r is None:
         return      # the app is open: at its next start
     now = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in regs}
