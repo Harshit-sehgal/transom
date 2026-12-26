@@ -28,7 +28,10 @@ errors and install your distribution's Wayland client, EGL, xkbcommon and xkbreg
 * `x11` selects X11. Existing isolated X11 settings stay isolated. Close all windows of an app before
   changing backends. Entries sharing one prefix share the first launch's desktop identity until exit.
 * Scaling accepts system, 100, 125, 150, 175 and 200. Overrides set the whole Wine prefix's DPI.
-  Returning to system after an override restores 96 DPI. The compositor may apply additional scaling.
+  Returning to system after an override restores the 96 DPI prefix default. On native Wayland,
+  runtimes with patch 0157 also report each monitor's effective DPI to per-monitor-aware apps
+  when the compositor supplies consistent physical and logical output sizes. Fixed overrides
+  keep the same DPI on every output. The compositor may apply additional scaling.
   Theme accepts system, light, dark and off. Windows apps decide whether to follow the Windows theme.
 * `transom desktop reset putty` clears the desktop overrides and MIME registrations. It leaves permissions,
   autostart and older top-level app.json settings in place.
@@ -118,8 +121,18 @@ to one every two seconds. The existing D-Bus notification permission still appli
 
 The native Wayland driver supports plain text, HTML fragments, PNG and shared file lists. File
 translation uses Downloads and explicit shares. Dragging an unshared file grants no access. Use Open
-With for that file. Receiving a copy drop uses the core Wayland data device. Outgoing native drags,
-drag previews and compositor-specific clipboard protocols still need work.
+With for that file. Receiving a copy drop uses the core Wayland data device.
+
+On runtimes with patch 0156, drag a selection with the left mouse button from a Windows
+app across the window edge into a Linux app. The source must support OLE copying, and the
+compositor must support version 3 of the Wayland data device manager. Transom offers shared
+files or Unicode text and leaves the clipboard untouched. Paths through symbolic links and
+private files are filtered out of file lists. A selection containing both shared and private
+files transfers only the shared files. Drops never move or delete originals.
+
+A drag can transfer up to 1 MiB of Windows selection data, including file names rather than
+the contents of the files. A pending transfer is cancelled after 60 seconds. This bridge
+does not handle virtual files, drag previews or app-specific formats.
 
 ## Verification
 
@@ -128,6 +141,7 @@ drag previews and compositor-specific clipboard protocols still need work.
     python3 -I tests/picker.py /path/to/runtime x86_64
     python3 -I tests/clipboard.py /path/to/runtime
     python3 -I tests/tray.py /path/to/runtime
+    python3 -I tests/drop.py /path/to/runtime
     tests/e2e.sh --runtime /path/to/runtime --wayland --repeat 5 --output /tmp/transom.json
 
 The Windows probes require MinGW, PyGObject, Xvfb, xwininfo and bubblewrap. Omit the
@@ -139,6 +153,11 @@ architecture to also test the picker with i686 on a WoW64-capable machine.
   Save on the second window and checks both files on Linux.
 * The desktop tests use private D-Bus services to verify file chooser requests, file descriptor
   transfer and grant cleanup. The [FUSE test](PORTAL-TEST.md) checks the real portal in a disposable mount namespace.
+* The drop probe runs Weston with the X11 backend inside a private Xvfb. It needs the Weston
+  desktop shell, xdotool, GTK3 with Python GObject bindings and Pillow with XCB support.
+  A Windows program copies shared files and Unicode text into a GTK window. The test checks
+  rejection, unshared files, symlinks and move-only drags. It also queries Windows monitor DPI
+  on two virtual outputs at different scales.
 * The tray probe registers a watcher on a private session bus. It checks the Windows tooltip,
   clicks the icon and requests its context menu. Both clicks must reach the Windows callback.
 * The clipboard probe needs KWin with its virtual backend, dbus-daemon, wl-copy and wl-paste.

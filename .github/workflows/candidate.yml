@@ -11,6 +11,8 @@ on:
       - 'scripts/make-release'
       - 'scripts/unpack-candidate'
       - 'tests/clipboard.*'
+      - 'tests/drop.*'
+      - 'tests/recovery.py'
   workflow_dispatch:
     inputs:
       expanded:
@@ -54,7 +56,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract \
             weston libxkbregistry0 libwayland-egl1 python3-gi gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
-            libglib2.0-bin desktop-file-utils xdotool python3-pil
+            libglib2.0-bin desktop-file-utils xdotool python3-pil gir1.2-gtk-3.0
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Fetch and verify pinned stable runtime
         run: scripts/fetch-stable "$RUNNER_TEMP/stable"
@@ -81,6 +83,14 @@ jobs:
             exit 1
           fi
         shell: bash
+      - name: Check recovery, tray actions and outbound Wayland drops
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          out="$RUNNER_TEMP/evidence"
+          python3 -IB tests/recovery.py ../runtime "$HOME/.cache/transom/lab" 2>&1 | tee "$out/recovery.log"
+          python3 -IB tests/tray.py ../runtime 2>&1 | tee "$out/tray.log"
+          python3 -IB tests/drop.py ../runtime 2>&1 | tee "$out/drop.log"
       - name: Compare matched X11 profiles and test stable to candidate migration and rollback
         run: |
           cd "$RUNNER_TEMP/installed/base/lib"

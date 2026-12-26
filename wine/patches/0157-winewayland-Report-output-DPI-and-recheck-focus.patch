@@ -1,0 +1,92 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Report output DPI and recheck focus
+
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+index 1d46d64..78d947e 100644
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -198,7 +198,20 @@ static void wayland_add_device_gpu(const struct gdi_device_manager *device_manag
+ static void wayland_add_device_source(const struct gdi_device_manager *device_manager,
+                                        void *param, UINT state_flags, struct output_info *output_info)
+ {
++    struct wayland_output_state *output = output_info->output;
+     UINT dpi = NtUserGetSystemDpiForProcess( NULL );
++    const char *monitor_dpi = getenv("TRANSOM_MONITOR_DPI");
++
++    /* With system scaling the compositor controls the physical-to-logical
++     * ratio. Both axes must agree, allowing integer rounding of logical
++     * extents. Fixed prefix DPI and incomplete output reports stay unchanged. */
++    if (monitor_dpi && !strcmp(monitor_dpi, "1") && output->logical_w > 0 && output->logical_h > 0)
++    {
++        double x = (double)output->current_mode->width / output->logical_w;
++        double y = (double)output->current_mode->height / output->logical_h;
++        if (x >= 1.0 && x <= 4.0 && y >= 1.0 && y <= 4.0 && x - y < 0.01 && y - x < 0.01)
++            dpi = (UINT)((x + y) * 48.0 + 0.5);
++    }
+     TRACE("name=%s state_flags=0x%x\n",
+           output_info->output->name, state_flags);
+     device_manager->add_source(output_info->output->name, state_flags, dpi, param);
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+index 5154e03..d2f6b4f 100644
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -695,7 +695,7 @@ static void release_all_keys(HWND hwnd)
+  *          Keyboard handling
+  */
+ 
+-static HWND wayland_keyboard_get_focused_hwnd(void)
++HWND wayland_keyboard_get_focused_hwnd(void)
+ {
+     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
+     HWND hwnd;
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index ef3086a..9bca21f 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -416,6 +416,7 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
+  */
+ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+ {
++    const char *app_id = getenv("TRANSOM_APP_ID");
+     WCHAR text[1024];
+ 
+     TRACE("surface=%p\n", surface);
+@@ -435,8 +436,8 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+     if (!surface->xdg_toplevel) goto err;
+     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
+ 
+-    if (process_name)
+-        xdg_toplevel_set_app_id(surface->xdg_toplevel, getenv("TRANSOM_APP_ID") ?: process_name);
++    if (!app_id || !*app_id) app_id = process_name;
++    if (app_id) xdg_toplevel_set_app_id(surface->xdg_toplevel, app_id);
+ 
+     if (!NtUserInternalGetWindowText(surface->hwnd, text, ARRAY_SIZE(text)))
+         text[0] = 0;
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 58a4217..f757905 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -412,6 +412,7 @@ void wayland_window_init(void);
+  *          Wayland Keyboard
+  */
+ 
++HWND wayland_keyboard_get_focused_hwnd(void);
+ void wayland_keyboard_init(struct wl_keyboard *wl_keyboard);
+ void wayland_keyboard_deinit(void);
+ const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index a88364c..eadde54 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -627,7 +627,10 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         wayland_configure_window(hwnd);
+         return 0;
+     case WM_WAYLAND_SET_FOREGROUND:
+-        NtUserSetForegroundWindowInternal(hwnd);
++        /* An asynchronous activation may arrive after the compositor moved
++         * focus to another toplevel or another application. */
++        if (wayland_keyboard_get_focused_hwnd() == hwnd)
++            NtUserSetForegroundWindowInternal(hwnd);
+         return 0;
+     default:
+         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
