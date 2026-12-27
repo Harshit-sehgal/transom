@@ -23,7 +23,7 @@ XML = f'''<node><interface name="{WATCHER}">
 class Tray(unittest.TestCase):
     def test_actions(self):
         world = World(self)
-        app = world.app(desktop={'tray': 'on'}, notifications=False)
+        app = world.app(desktop={'tray': 'on'}, notifications=True)
         (app.prefix / 'system.reg').unlink()
         subprocess.run(['x86_64-w64-mingw32-gcc', Path(__file__).with_suffix('.c'), '-o',
                         app.home / 'tray.exe', '-lshell32'], check=True)
@@ -38,7 +38,20 @@ class Tray(unittest.TestCase):
         bus = Gio.DBusConnection.new_for_address_sync(address, flags.AUTHENTICATION_CLIENT |
                                                        flags.MESSAGE_BUS_CONNECTION, None, None)
         self.addCleanup(bus.close_sync, None)
-        registered = []
+        registered, notices = [], []
+        notify = 'org.freedesktop.Notifications'
+        notification_path = '/org/freedesktop/Notifications'
+        fields = ''.join(f'<arg type="{kind}" direction="in"/>' for kind in ('s','u','s','s','s','as','a{sv}','i'))
+        xml = (f'<node><interface name="{notify}"><method name="Notify">{fields}'
+               '<arg type="u" direction="out"/></method></interface></node>')
+
+        def receive(conn, sender, path, interface, method, args, invocation):
+            notices.append(args.unpack())
+            invocation.return_value(GLib.Variant('(u)', (91,)))
+
+        bus.register_object(notification_path, Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0], receive, None, None)
+        bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                      'RequestName', GLib.Variant('(su)', (notify, 0)), None, 0, 3000, None)
 
         def register(conn, sender, path, interface, method, args, invocation):
             registered.append((sender, args.unpack()[0]))
@@ -66,6 +79,18 @@ class Tray(unittest.TestCase):
                                   GLib.Variant('(s)', (ITEM,)), None, 0, 3000, None).unpack()[0]
             self.assertEqual(props['Title'], 'Transom ★')
             self.assertEqual(props['Status'], 'Active')
+            wait_for(lambda: notices, 'notification')
+            self.assertEqual(notices[0][4], '&lt;document&gt; saved')
+            self.assertEqual(notices[0][5], ['default', 'Open'])
+            for ident in (99, 91):
+                bus.emit_signal(None, notification_path, notify, 'ActionInvoked', GLib.Variant('(us)', (ident, 'default')))
+                bus.flush_sync(None)
+                if ident == 99:
+                    time.sleep(.4)
+                    self.assertFalse((app.home / 'activated').exists())
+            wait_for((app.home / 'activated').exists, 'notification activation')
+            (app.home / 'activated').unlink()
+            time.sleep(.4)
             for method, marker in [('Activate', 'activated'), ('ContextMenu', 'context')]:
                 if method == 'ContextMenu':
                     time.sleep(.4)  # The bridge rate-limits clicks.

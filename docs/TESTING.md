@@ -68,9 +68,11 @@ kinds of checks.
   its OLE type library registered inside the disposable prefix before opening a file.
   A window check alone cannot establish that every feature works.
 * Command-line profiles install a standalone Windows executable and use `transom exec`
-  with generated Linux files in Downloads. Checks include search results, structured data
-  extraction, file modification and compression round trips. Each run uses new files.
-  These cases do not exercise desktop windows or Wayland.
+  with generated files in Downloads or synthetic arguments. The lab checks results such
+  as exact formatted text, file hashes, compression round trips, compiled PDF headers
+  and trailers, generated HTML and structured benchmark output. The HTTP client renders
+  a request offline. Each invocation gets a fresh folder. These cases do not exercise
+  desktop windows or Wayland.
 
 If a case fails, check its `checks` and `error` fields. A blocked setup indicates an
 unavailable dependency or unverified download. Preserve the JSON report for diagnosis,
@@ -98,18 +100,51 @@ action. A normal `--wayland` or `--compositor` run alone checks native startup.
 | Windows application | Evidence required from the Wayland session |
 | --- | --- |
 | Notepad++ | Open a second Unicode path in the running editor, edit, save, close and reopen twice. Compare exact bytes and preserve the first file. |
-| Notepad4, gVim, Lite XL, BowPad | Type into a generated text file, save and compare the resulting Linux file byte for byte. BowPad uses Save in its close prompt because the tested Wine configuration lacks the ribbon shortcut. |
+| Notepad4, Notepad3, Textadept, gVim, Lite XL, BowPad | Type into a generated text file, save and compare the resulting Linux file byte for byte. BowPad uses Save in its close prompt because the tested Wine configuration lacks the ribbon shortcut. |
 | SumatraPDF | Display a red page, navigate to a blue page and verify the PDF is unchanged. |
 | VLC | Play a synthetic video, observe red and blue frames and verify the input is unchanged. |
 | WinMerge | Compare two new files and verify the changed lines in the generated report. |
 | LibreOffice Writer | Edit and save an ODT, then read the updated paragraph from the archive. |
 | AutoHotkey | Dismiss a dialog and verify that the script continued by checking its output file. |
-| LibreSprite | Open a generated PNG and verify the rendered colour. |
+| LibreSprite, nomacs | Open a PNG and check both generated colours on screen. |
+| 7-Zip, Double Commander | Use the new-folder dialog and confirm the directory appeared in Linux Downloads. |
+| WinDirStat | Scan Downloads, wait for completion and check that the input file is intact. |
+| DB Browser for SQLite | Open a generated database, cancel its file chooser and check the filename and database bytes. |
+| KeePass | Reopen the empty sample database created by the X11 test with its disposable password. |
+| Qalculate! | Type an expression, close the app and read the expression and result from history. |
+| PuTTY, grepWin | Open and dismiss About or Help twice and check that the parent window returns. |
+| PeaZip | Request and cancel a folder name twice in Downloads. |
+| KeePassXC, Caesium, melonDS | Open and cancel the app's file picker twice, checking the dialog and owner titles after each step. |
 
 Interactive reports use separate desktop names such as `xvfb+weston-interactive`.
 Check the `native_*` result as well as `wayland`. A failure after startup keeps the
 startup evidence and identifies the failed action. The tests use synthetic files in
 Downloads and cannot establish physical GPU support or full desktop shell behavior.
+
+## Test automatic desktop launch
+
+Install GIO (the `gio` command, packaged as `libglib2.0-bin` on Debian or Ubuntu)
+in addition to the interactive test dependencies. Run all reviewed entries or select
+apps explicitly.
+
+    tests/e2e.sh --runtime /path/to/runtime --desktop-launch --output dist/desktop.json
+    tests/e2e.sh --runtime /path/to/runtime --desktop-launch --compositor kwin \
+        --app notepadpp --app notepad4 --output dist/desktop-kwin.json
+    transom compatibility import dist/desktop.json
+
+After the X11 checks the harness runs `gio launch` on the generated menu entry,
+passing only a document URI when required. Both displays remain available. Transom
+must choose Wayland automatically. A successful dispatch alone is insufficient.
+The check requires the expected Wayland app ID, window and attached buffer, a live
+Wayland session and the same app-specific action as the interactive workflow.
+Check `desktop_launch`, `wayland` and the `native_*` action in the resulting
+`xvfb+kwin-desktop`, `xvfb+mutter-desktop` or `xvfb+weston-desktop` report.
+
+The default list follows the reviewed installer hashes that select Wayland.
+An explicit `--app` never enables a profile. An X11 fallback fails this test.
+KeePass, VLC and WinMerge require special command arguments in their fixtures,
+so use `--native-workflows` for those. This tests entry dispatch and application
+behavior. Check menu placement, taskbar grouping and icons on a real desktop.
 
 ## Check performance changes
 

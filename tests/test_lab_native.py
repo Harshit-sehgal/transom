@@ -19,7 +19,7 @@ class Native(unittest.TestCase):
                     desktop=['xvfb', 'weston-interactive'])
 
     def test_import_requires_native_step(self):
-        self.assertGreaterEqual(len(compatibility.NATIVE_WORKFLOWS), 10)
+        self.assertGreaterEqual(len(compatibility.NATIVE_WORKFLOWS), 25)
         for name, step in compatibility.NATIVE_WORKFLOWS.items():
             with self.subTest(app=name):
                 report = self.report(name)
@@ -64,6 +64,31 @@ class Native(unittest.TestCase):
         self.assertTrue(lab_native.title_matches(trace, 'two'))
         self.assertFalse(lab_native.title_matches(trace, 'one'))
         self.assertFalse(lab_native.title_matches('unrelated log message', 'log'))
+
+    def test_modal_destroy_restores_owner_with_same_object_id_in_other_process(self):
+        trace = '{100} -> xdg_toplevel#7.set_title("owner")\n{101} -> xdg_toplevel#7.set_title("dialog")\n'
+        self.assertTrue(lab_native.title_matches(trace, 'dialog'))
+        trace += '{101} -> xdg_toplevel#7.destroy()\n'
+        self.assertTrue(lab_native.title_matches(trace, 'owner'))
+        self.assertFalse(lab_native.title_matches(trace, 'dialog'))
+        trace += '{100} -> xdg_toplevel#7.destroy()\n'
+        self.assertFalse(lab_native.title_matches(trace, 'owner'))
+
+    def test_dialog_must_reopen_after_cancel(self):
+        def verify(predicate, failure):
+            if not predicate():
+                raise RuntimeError(failure)
+        owner, dialog = 'PuTTY Configuration', 'About PuTTY'
+        for final in (owner, dialog):
+            titles = iter([owner, dialog, owner, final, owner])
+            with patch.object(lab_native, 'wait_for', verify), patch.object(lab_native, 'send') as send:
+                args = ('putty', Path('.'), 1, 0, {}, lambda name: name == next(titles), None)
+                if final == owner:
+                    with self.assertRaisesRegex(RuntimeError, 'dialog did not appear'):
+                        lab_native.exercise(*args)
+                else:
+                    lab_native.exercise(*args)
+                    self.assertEqual([c.args[-1] for c in send.call_args_list], ['alt+a', 'Escape'] * 2)
 
     def test_editor_requires_saved_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:

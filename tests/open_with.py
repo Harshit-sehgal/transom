@@ -18,6 +18,31 @@ class DialogTest(unittest.TestCase):
     def test_open_remembered_while_running(self):
         self.open_with(remember=True)
 
+    def test_staged_replacement_without_portal(self):
+        w = World(self)
+        T.RUNTIME.rename(w.root / 'fake')
+        T.RUNTIME.symlink_to(runtime)
+        app = w.app(entries={'editor': dict(title='Editor', exe=r'C:\stage.exe')}, downloads=False)
+        (app.prefix / 'system.reg').unlink()
+        subprocess.run(['x86_64-w64-mingw32-gcc', '-municode', Path(__file__).with_name('stage.c'),
+                        '-o', app.prefix / 'drive_c/stage.exe'], check=True)
+        project = w.home / 'Private'
+        project.mkdir()
+        source = project / "Résumé #2.txt"
+        neighbor = project / 'neighbor.txt'
+        source.write_bytes(b'original')
+        neighbor.write_bytes(b'private')
+        result = w.cli('documents', 'stage', app.name, source, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row, = json.loads(w.cli('documents', 'pending').stdout)
+        self.assertEqual(row['files'], [source.name])
+        self.assertEqual(source.read_bytes(), b'original')
+        self.assertEqual(neighbor.read_bytes(), b'private')
+        output = project / 'recovered.txt'
+        result = w.cli('documents', 'recover', row['id'], output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_bytes(), b'saved from Wine', T.read_log(app))
+
     def open_with(self, remember):
         w = World(self)
         T.RUNTIME.rename(w.root / 'fake')

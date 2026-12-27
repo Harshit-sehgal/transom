@@ -1,5 +1,30 @@
 # Testing and selecting Wine builds
 
+## Add a verified release without switching apps
+
+Choose an exact published Transom version from a trusted announcement. Replace
+`X.Y.Z` with its version number, omitting the `v` prefix. Install a current
+GitHub CLI with `gh attestation verify` support, sign in to github.com and
+install `zstd`. Choose a new local ID such as `trial`.
+
+    transom runtime install trial X.Y.Z
+    transom runtime list
+
+This downloads the release manifest from `Harshit-sehgal/transom`. It requires
+GitHub build provenance matching that repository, its release workflow and the
+exact tag, with self-hosted runners excluded. Transom then downloads the
+matching build information and runtime, verifies both SHA-256 digests, checks the
+runtime content stamp and installs it under `$TRANSOM_HOME/runtimes/trial`.
+The application launcher and default runtime remain unchanged. An existing ID,
+even a missing one still referenced by an app or rollback snapshot, cannot be
+reused. Installing a build never starts Wine or changes an app's selection.
+
+An old release without the required attestation and content stamp, a test build,
+an incompatible host or a failed check stops installation. This command accepts
+only explicit release versions. It ignores installer mirror and repository
+overrides. See [release provenance](RELEASE.md) for the trust assumptions.
+The separate `runtime add` command below is for independent, trusted local builds.
+
 ## Keep an app on a local build
 
 Existing apps follow the runtime installed by `install.sh`. Local runtimes are optional.
@@ -15,6 +40,8 @@ Use a trusted, unpacked Transom runtime directory containing `bin/wine`, `bin/wi
 `add` copies the build to `$TRANSOM_HOME/runtimes/trial` (by default under
 `~/.local/share/transom`). IDs are local names. The reserved ID `default` follows the installer.
 `list` validates installed builds and shows the apps using each one, including rollback references.
+`list --json` is a faster inventory of declared identities for the Manager. Use ordinary
+`list` for full content validation. Switching validates the runtime again.
 Treat the copies as immutable. Pinned builds do not receive automatic runtime upgrades.
 Application updates still use the selected build.
 

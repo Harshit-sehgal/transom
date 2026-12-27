@@ -17,13 +17,14 @@ from zipfile import BadZipFile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT / 'lib')]
+import lab_desktop
 import lab_documents
 import lab_expanded
 import lab_matrix
 import lab_native
 import runtimes
 from virtual_display import compositor, display, window_tree
-from compatibility import PROFILES as APPS, workflow_steps, NATIVE_WORKFLOWS
+from compatibility import PROFILES as APPS, rows, workflow_steps, NATIVE_WORKFLOWS, DESKTOP_WORKFLOWS
 
 
 def fixture(cache, spec):
@@ -128,6 +129,24 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
     else:
         desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, wayland, backend, cli, window)
     if spec['id'] == 'PuTTY.PuTTY':
+        result['current'] = 'isolation'
+        canary = home / 'private.txt'
+        canary.write_text('private-canary')
+        require('Directory of Z:' in cli('exec', name, 'cmd', '/c', 'dir Z:\\usr'), 'cmd control failed')
+        path = 'Z:' + str(canary).replace('/', '\\')
+        require('private-canary' not in cli('exec', name, 'cmd', '/c', 'type ' + path, check=False), 'canary visible')
+        steps.append('isolation')
+    if spec['id'] == '7zip.7zip':
+        result['current'] = 'archive'
+        source = home / 'Downloads/probe.txt'
+        source.write_text('archive round trip')
+        exe = r'C:\Program Files\7-Zip\7z.exe'
+        folder = 'Z:' + str(app / 'home/Downloads').replace('/', '\\')
+        cli('exec', name, exe, 'a', folder + r'\test.zip', folder + r'\probe.txt')
+        cli('exec', name, exe, 'x', folder + r'\test.zip', '-o' + folder + r'\out')
+        require((source.parent / 'out/probe.txt').read_bytes() == source.read_bytes(), 'round trip failed')
+        steps.append('archive')
+    if spec['id'] == 'PuTTY.PuTTY':
         result['current'] = 'migration'
         cli('runtime', 'add', 'candidate', str(switch_runtime))
         cli('runtime', 'use', name, 'candidate')
@@ -227,8 +246,9 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
     steps.append('stop')
     if wayland:
         result['current'] = 'wayland'
-        interactive = backend.endswith('-interactive')
-        stage = lab_native.nested(run, env, backend.removesuffix('-interactive')) if interactive else compositor(run, backend)
+        automatic = backend.endswith('-desktop')
+        interactive = automatic or backend.endswith('-interactive')
+        stage = lab_native.nested(run, env, backend.split('-', 1)[0]) if interactive else compositor(run, backend)
         with stage as socket:
             config = app / 'app.json'
             original = config.read_bytes()
@@ -244,13 +264,18 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
                 native_inputs = launch_inputs(repeat + 1)
                 if interactive:
                     lab_native.prepare(name, home, repeat + 1)
+                    if name == '7zip':
+                        native_inputs = ['--', (home / 'Downloads').as_uri()]
+                if automatic:
+                    return lab_desktop.run(name, app, env, socket, native_inputs, repeat + 1, window, cli, result)
                 proc = subprocess.Popen([launcher, 'run', name, '--display', 'wayland', *native_inputs], env=native)
                 start = time.monotonic()
+                expected_title = 'Downloads' if interactive and name == '7zip' else spec['window']
                 while True:
                     require(proc.poll() is None and time.monotonic() - start < 60, 'no Wayland window')
                     trace = log.read_text(errors='replace') if log.exists() else ''
                     if (f'.set_app_id("transom-{name}.' in trace and '.ack_configure(' in trace
-                            and '.attach(wl_buffer' in trace and spec['window'] in trace):
+                            and '.attach(wl_buffer' in trace and expected_title in trace):
                         break
                     time.sleep(.1)
                 result['wayland_ms'] = round(1000 * (time.monotonic() - start))
@@ -268,8 +293,8 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
                         subprocess.run([launcher, 'run', name, '--display', 'wayland', '--', uri],
                                        env=native, check=True, timeout=30)
 
-                    lab_native.exercise(name, home, repeat + 1, start, env, native_window, launch)
-                    if name in ('autohotkey', 'bowpad'):
+                    lab_native.exercise(name, home, repeat + 1, start, env, native_window, launch, app=app)
+                    if name in ('autohotkey', 'bowpad', 'qalculate-qt'):
                         require(proc.wait(timeout=30) == 0, 'app did not exit cleanly')
                     else:
                         require(proc.poll() is None, 'app closed during native interaction')
@@ -284,31 +309,14 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
                         proc.kill()
                         proc.wait()
                     config.write_bytes(original)
-    if spec['id'] == 'PuTTY.PuTTY':
-        result['current'] = 'isolation'
-        canary = home / 'private.txt'
-        canary.write_text('private-canary')
-        require('Directory of Z:' in cli('exec', name, 'cmd', '/c', 'dir Z:\\usr'), 'cmd control failed')
-        path = 'Z:' + str(canary).replace('/', '\\')
-        require('private-canary' not in cli('exec', name, 'cmd', '/c', 'type ' + path, check=False), 'canary visible')
-        steps.append('isolation')
-    if spec['id'] == '7zip.7zip':
-        result['current'] = 'archive'
-        source = home / 'Downloads/probe.txt'
-        source.write_text('archive round trip')
-        exe = r'C:\Program Files\7-Zip\7z.exe'
-        folder = 'Z:' + str(app / 'home/Downloads').replace('/', '\\')
-        cli('exec', name, exe, 'a', folder + r'\test.zip', folder + r'\probe.txt')
-        cli('exec', name, exe, 'x', folder + r'\test.zip', '-o' + folder + r'\out')
-        require((source.parent / 'out/probe.txt').read_bytes() == source.read_bytes(), 'round trip failed')
-        steps.append('archive')
 
 
 def suite_id():
     digest = hashlib.sha256()
     for path in [ROOT / 'transom', *sorted((ROOT / 'lib').glob('*.py')),
-                 HERE / 'lab.py', HERE / 'lab_documents.py', HERE / 'lab_expanded.py', HERE / 'lab_matrix.py', HERE / 'lab_native.py',
-                 ROOT / 'lib/profiles.json', HERE / 'virtual_display.py']:
+                 HERE / 'lab.py', HERE / 'lab_desktop.py', HERE / 'lab_documents.py', HERE / 'lab_expanded.py',
+                 HERE / 'lab_matrix.py', HERE / 'lab_native.py',
+                 ROOT / 'lib/profiles.json', ROOT / 'lib/app_profiles.json', HERE / 'virtual_display.py']:
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
@@ -322,15 +330,17 @@ def profiles(extended=False, expanded=False, matrix=False, apps=None):
             and (matrix or expanded or extended or not spec.get('extended'))}
 
 
-def dependencies(name):
+def dependencies(name, *, interactive=False, automatic=False):
     required = ['Xvfb', 'xwininfo', 'bwrap']
-    if name in ('sumatrapdf', 'notepadpp', 'keepass', 'libreoffice'):
+    if automatic:
+        required.append('gio')
+    if interactive or name in ('sumatrapdf', 'notepadpp', 'keepass', 'libreoffice'):
         required.append('xdotool')
     for tool in required:
         require(shutil.which(tool), f'missing test tool: {tool}')
-    if name == 'libresprite':
+    if name in ('libresprite', 'nomacs'):
         from PIL import Image
-    if name in ('sumatrapdf', 'vlc'):
+    if name in ('sumatrapdf', 'vlc') or interactive and name in ('libresprite', 'nomacs'):
         from PIL import Image, ImageGrab
         require(getattr(Image.core, 'HAVE_XCB', False), 'Pillow requires XCB for rendering checks')
 
@@ -340,6 +350,10 @@ def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extend
     wayland = wayland or bool(backend)
     backend = backend or 'weston'
     switch_runtime = switch_runtime or runtime
+    automatic = backend.endswith('-desktop')
+    if automatic and not apps:
+        apps = lab_desktop.reviewed()
+        require(apps, 'no reviewed desktop launch profiles')
     if backend.endswith('-interactive') and not apps:
         apps = list(NATIVE_WORKFLOWS)
     build = runtimes.validate(runtime)
@@ -351,13 +365,14 @@ def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extend
                   switch_build=build if switch_runtime == runtime else runtimes.validate(switch_runtime),
                   kernel=platform.release(), machine=platform.machine(), timestamp=int(time.time()), apps={})
     for name, spec in profiles(extended, expanded, matrix, apps).items():
-        expected = workflow_steps(spec, name if backend.endswith('-interactive') else None)
+        interactive = automatic or backend.endswith('-interactive')
+        expected = workflow_steps(spec, name if interactive else None, automatic=automatic)
         row = dict(id=spec['id'], version=spec['version'], sha256=spec['sha256'], passed=[],
                    checks=dict.fromkeys(expected, 'untested'), ok=False, current='setup')
         report['apps'][name] = row
         with tempfile.TemporaryDirectory(prefix='transom-lab-') as root:
             try:
-                dependencies(name)
+                dependencies(name, interactive=interactive, automatic=automatic)
                 installer = fixture(cache, spec)
                 with display() as screen:
                     row['passed'].append('setup')
@@ -449,6 +464,8 @@ def main():
                         help='require matched baseline and five samples, fail on median increases over 15%%')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/compatibility.json')
     parser.add_argument('--repeat', type=int, default=1, help='number of fresh sandbox restarts after the first launch')
+    parser.add_argument('--desktop-launch', action='store_true',
+                        help='open a Linux document using the installed desktop entry and automatic display selection')
     parser.add_argument('--native-workflows', action='store_true',
                         help='exercise workflows inside a private nested compositor (default Weston)')
     parser.add_argument('--wayland', action='store_true', help='also test native Wayland with headless Weston')
@@ -464,6 +481,15 @@ def main():
         parser.error('--fail-on-slowdown requires --baseline and --repeat of at least 5')
     if args.app and (args.matrix or args.extended or args.expanded):
         parser.error('use --app alone to select individual applications')
+    if args.desktop_launch:
+        if args.matrix or args.extended or args.expanded or args.wayland or args.native_workflows:
+            parser.error('--desktop-launch selects its own profiles, use --compositor or --app to customize')
+        args.app = args.app or lab_desktop.reviewed()
+        if not args.app:
+            parser.error('no reviewed desktop launch profiles')
+        if not set(args.app) <= set(DESKTOP_WORKFLOWS):
+            parser.error('supported desktop launch workflows: ' + ', '.join(DESKTOP_WORKFLOWS))
+        args.compositor = (args.compositor or 'weston') + '-desktop'
     if args.native_workflows:
         if args.matrix or args.extended or args.expanded or args.wayland:
             parser.error('--native-workflows selects its own profiles, use --compositor or --app to customize')
@@ -488,6 +514,9 @@ def main():
             print('Performance failures', report['performance_failures'])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + '\n')
+    # Every report, including a failed run, must survive the same validation
+    # used by the launcher's local compatibility database.
+    list(rows(report))
     return int(bool(report.get('performance_failures')) or any(not row['ok'] for row in report['apps'].values()) or
                any(row['regression'] for row in report.get('comparison', {}).values()))
 

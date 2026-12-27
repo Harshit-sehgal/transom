@@ -1,5 +1,6 @@
 """Round-trip Linux selections through a real Win32 window on a private KWin seat."""
 import base64
+import struct
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -21,6 +22,8 @@ class Clipboard(unittest.TestCase):
         (app.prefix / 'system.reg').unlink()
         downloads = world.home / 'Downloads'
         shared = downloads / "Renée's #1.txt"
+        second = downloads / '東京 + space.txt'
+        second.touch()
         private = world.home / 'private'
         shared.touch()
         private.touch()
@@ -31,9 +34,14 @@ class Clipboard(unittest.TestCase):
             ('text/html', b'<strong>Transom</strong>'),
             ('image/png', base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')),
             ('text/uri-list', ('# selection\r\n' + shared.as_uri().replace('file:///', 'file://localhost/') +
-                               '\r\n' + private.as_uri() + '\r\n' +
+                               '\r\n' + private.as_uri() + '\r\n' + second.as_uri() + '\r\n' +
                                shared.as_uri().replace('file:///', 'file://remote/') + '\r\n').encode()),
         ]
+        for height, depth in ((1, 24), (-1, 32)):
+            bitmap = struct.pack('<2sIHHIIiiHHIIiiII', b'BM', 58, 0, 0, 54, 40, 1, height, 1, depth, 0,
+                                 4, 0, 0, 0, 0) + bytes((10, 30, 90, 0))
+            samples.append(('image/bmp', bitmap))
+        samples.append(('text/rtf', br'{\rtf1\ansi Transom \b bold\b0}'))
         with (compositor(world.run, 'kwin') as socket,
               patch.dict(os.environ, WAYLAND_DISPLAY=socket), patch.object(T, 'RUNTIME', runtime),
               ThreadPoolExecutor(1) as executor):
@@ -60,7 +68,7 @@ class Clipboard(unittest.TestCase):
                     self.assertIn(b'wine', types.lower())
                     actual = subprocess.check_output(['wl-paste', '--type', mime, '--no-newline'], env=env, timeout=5)
                     if mime == 'text/uri-list':
-                        self.assertEqual([T.documents.local_path(uri) for uri in actual.decode().splitlines()], [shared])
+                        self.assertEqual([T.documents.local_path(uri) for uri in actual.decode().splitlines()], [shared, second])
                     elif mime.startswith('text/plain'):
                         self.assertEqual(actual, data.replace(b'\r\n', b'\n'))
                     else:

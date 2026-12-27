@@ -88,6 +88,21 @@ if enabled.is_file() and tool.is_file() and os.access(tool, os.X_OK):
         pass  # Preserve entries from other installations or user edits.
 elif not entry.is_symlink() and entry.is_file() and entry.read_bytes() == text.encode():
     entry.unlink()
+# Only this version's optional Open With handler belongs to us. It is created
+# by GTK after a separate opt-in and may outlive the helper during uninstall.
+if not enabled.is_file() or not (tool.parents[1] / 'lib/installer.py').is_file():
+    entry = menu / 'org.transom.Installer.desktop'
+    expected = ('[Desktop Entry]\nType=Application\nName=Install with Transom\n'
+                f'Exec="{command}" --open-installer %f\nIcon=system-software-install\n'
+                'Terminal=false\nNoDisplay=true\nMimeType=application/vnd.microsoft.portable-executable;'
+                'application/x-dosexec;application/x-msi;application/msix;application/msixbundle;'
+                'application/appx;application/appxbundle;application/zip;\n').encode()
+    if (not entry.is_symlink() and entry.is_file() and entry.stat().st_size == len(expected)
+            and entry.read_bytes() == expected):
+        entry.unlink()
+        import shutil, subprocess
+        if shutil.which('update-desktop-database'):
+            subprocess.run(['update-desktop-database', str(menu)], capture_output=True, timeout=10)
 PYTHON
 }
 

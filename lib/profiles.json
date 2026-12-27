@@ -377,5 +377,321 @@
     "mode": "zip",
     "matrix": true,
     "steps": []
+  },
+  "notepad3": {
+    "id": "Rizonesoft.Notepad3",
+    "version": "7.26.602.1",
+    "url": "https://github.com/rizonesoft/Notepad3/releases/download/RELEASE_7.26.602.1/Notepad3_7.26.602.1_x64_Portable.zip",
+    "sha256": "4f8d02c5c1d5943cd0495c4322ee2e3d07c4734f15d29e2e24ae6f5fcbc1a9eb",
+    "mode": "zip",
+    "matrix": true,
+    "window": "Notepad3",
+    "steps": [
+      "document"
+    ]
+  },
+  "textadept": {
+    "id": "orbitalquark.Textadept",
+    "version": "13.1",
+    "url": "https://github.com/orbitalquark/textadept/releases/download/textadept_13.1/textadept_13.1.win.zip",
+    "sha256": "e0d516ad21499650cc967cbfa253c01560a709571983d42ca7c8f07d3be99a08",
+    "mode": "zip",
+    "matrix": true,
+    "window": "Textadept",
+    "steps": [
+      "document"
+    ]
+  },
+  "coreutils": {
+    "id": "uutils.coreutils",
+    "version": "0.13.0",
+    "url": "https://github.com/uutils/coreutils/releases/download/0.13.0/coreutils-0.13.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "a91c36e1abc911d47a835877f58bac9ac5ad00f01a1fb076d1012a2f39b4c8d0",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "coreutils-0.13.0-x86_64-pc-windows-msvc/sha256sum.exe"
+  },
+  "gojq": {
+    "id": "itchyny.gojq",
+    "version": "0.12.21",
+    "url": "https://github.com/itchyny/gojq/releases/download/v0.12.21/gojq_v0.12.21_windows_amd64.zip",
+    "sha256": "14526e40c8f35bef513b314c5c48caef855dd968ca835c768e1bbdfb21d7a305",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "gojq_v0.12.21_windows_amd64/gojq.exe"
+  },
+  "ruff": {
+    "id": "astral-sh.ruff",
+    "version": "0.17.8",
+    "url": "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-pc-windows-msvc.zip",
+    "sha256": "ed862f3aa59beac013c20006dc283b2b8db9ffe2eae04d2fbe36e2ada9c2bed0",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "ruff.exe"
+  },
+  "pastel": {
+    "id": "sharkdp.pastel",
+    "version": "0.12.0",
+    "url": "https://github.com/sharkdp/pastel/releases/download/v0.12.0/pastel-v0.12.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "51e914b0308b089f032c481e786d67a9f11d8857f4ffe99405f3452e77582393",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "pastel-v0.12.0-x86_64-pc-windows-msvc/pastel.exe"
+  },
+  "numbat": {
+    "id": "sharkdp.numbat",
+    "version": "1.24.0",
+    "url": "https://github.com/sharkdp/numbat/releases/download/v1.24.0/numbat-v1.24.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "450027111a5df0dd3ee4ce97a557c4847fc76b05851fccb9e26e875433084049",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "numbat-v1.24.0-x86_64-pc-windows-msvc/numbat.exe"
+  },
+  "hexyl": {
+    "id": "sharkdp.hexyl",
+    "version": "0.17.0",
+    "url": "https://github.com/sharkdp/hexyl/releases/download/v0.17.0/hexyl-v0.17.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "ab5c3442cff63f585553d4fce330eaa1ef1bd2584643f1a0e29ab7c13fc9566d",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "hexyl-v0.17.0-x86_64-pc-windows-msvc/hexyl.exe"
+  },
+  "diskus": {
+    "id": "sharkdp.diskus",
+    "version": "0.9.0",
+    "url": "https://github.com/sharkdp/diskus/releases/download/v0.9.0/diskus-v0.9.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "61f595b5b360e6689eee3a1913ecd1e7d266afceed0a6ad792d7df75c8bf3fde",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "diskus-v0.9.0-x86_64-pc-windows-msvc/diskus.exe"
+  },
+  "typos": {
+    "id": "crate-ci.typos",
+    "version": "1.53.0",
+    "url": "https://github.com/crate-ci/typos/releases/download/v1.53.0/typos-v1.53.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "275d91f4f695cd26a1f296154e4073ff1efbbe7ebbdd6d041ed5cd5dd96ebf1b",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "typos.exe"
+  },
+  "typst": {
+    "id": "Typst.Typst",
+    "version": "0.15.1",
+    "url": "https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-pc-windows-msvc.zip",
+    "sha256": "19ce3551153c2fe7ee9fa2f95208310c8f4d3209fedb699e0333faf8913f6736",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "typst-x86_64-pc-windows-msvc/typst.exe"
+  },
+  "pandoc": {
+    "id": "JohnMacFarlane.Pandoc",
+    "version": "3.15",
+    "url": "https://github.com/jgm/pandoc/releases/download/3.15/pandoc-3.15-windows-x86_64.zip",
+    "sha256": "e2a4ef90759932b574f4e4afcf624b7f8b9b14cbba8744e86266a9096d351247",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "pandoc-3.15/pandoc.exe"
+  },
+  "glow": {
+    "id": "charmbracelet.glow",
+    "version": "3.1.0",
+    "url": "https://github.com/charmbracelet/glow/releases/download/v3.1.0/glow_3.1.0_Windows_x86_64.zip",
+    "sha256": "343b25c1d1942b42713822a5fcfdfe39fba2eb9059e190729c5d45e0307990ff",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "glow_3.1.0_Windows_x86_64/glow.exe"
+  },
+  "mdbook": {
+    "id": "Rustlang.mdBook",
+    "version": "0.5.4",
+    "url": "https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-pc-windows-msvc.zip",
+    "sha256": "8a6b2421aa522de06d746871d2b8fff9c8d71773467e310a4516d2566e7f2de4",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "mdbook.exe"
+  },
+  "dust": {
+    "id": "bootandy.dust",
+    "version": "1.2.8",
+    "url": "https://github.com/bootandy/dust/releases/download/v1.2.8/dust-v1.2.8-x86_64-pc-windows-msvc.zip",
+    "sha256": "adfbdab0765c72e5e3a8c43ae9e92f4076cdb30c6364b68817301fb85fe44ecd",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "dust-v1.2.8-x86_64-pc-windows-msvc/dust.exe"
+  },
+  "dua": {
+    "id": "Byron.dua-cli",
+    "version": "3.2.0",
+    "url": "https://github.com/Byron/dua-cli/releases/download/v3.2.0/dua-v3.2.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "08db5438aafa1fff8cf73eaf67cfb89ce4a164d3b7d0e8357dccd57489bf65db",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "dua-v3.2.0-x86_64-pc-windows-msvc/dua.exe"
+  },
+  "task": {
+    "id": "Task.Task",
+    "version": "3.55.0",
+    "url": "https://github.com/go-task/task/releases/download/v3.55.0/task_windows_amd64.zip",
+    "sha256": "f2f584bb9707daddd351c60e95f18ccee0d9215e95153364a09d78a08a9e5a4c",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "task.exe"
+  },
+  "zoxide": {
+    "id": "ajeetdsouza.zoxide",
+    "version": "0.11.0",
+    "url": "https://github.com/ajeetdsouza/zoxide/releases/download/v0.11.0/zoxide-0.11.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "cfc6e70f4daa794502023f90eb810756e678e90c7c98d8b95e55c26daa25c6e8",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "zoxide.exe"
+  },
+  "xh": {
+    "id": "ducaale.xh",
+    "version": "0.26.3",
+    "url": "https://github.com/ducaale/xh/releases/download/v0.26.3/xh-v0.26.3-x86_64-pc-windows-msvc.zip",
+    "sha256": "23d92fd78ff6a93c4e1c4de3a6b614bb8a31999acb441793630bcc37f9cd6c45",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "xh-v0.26.3-x86_64-pc-windows-msvc/xh.exe"
+  },
+  "vivid": {
+    "id": "sharkdp.vivid",
+    "version": "0.11.1",
+    "url": "https://github.com/sharkdp/vivid/releases/download/v0.11.1/vivid-v0.11.1-x86_64-pc-windows-msvc.zip",
+    "sha256": "2bc2700c9cae57c43c6abbb1063e755977972b81e8eb34f266750aabd02a9cf1",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "vivid-v0.11.1-x86_64-pc-windows-msvc/vivid.exe"
+  },
+  "gdu": {
+    "id": "dundee.gdu",
+    "version": "6.0.0",
+    "url": "https://github.com/dundee/gdu/releases/download/v6.0.0/gdu_windows_amd64.exe.zip",
+    "sha256": "832cf6301fd61fdfabdb363c44bc6c4abd18f44d1a333c9e7620bfe459a79eb5",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "gdu_windows_amd64.exe"
+  },
+  "nomacs": {
+    "id": "nomacs.nomacs",
+    "version": "3.22.6",
+    "url": "https://github.com/nomacs/nomacs/releases/download/3.22.6/nomacs-portable-win.zip",
+    "sha256": "d40b355da246c1bbf99e62fc4f9a91bfee5bb562cede9a7b31fcd869fd5f9ae0",
+    "mode": "zip",
+    "matrix": true,
+    "window": "nomacs",
+    "steps": []
+  },
+  "melonds": {
+    "id": "melonDS.melonDS",
+    "version": "1.1",
+    "url": "https://github.com/melonDS-emu/melonDS/releases/download/1.1/melonDS-1.1-windows-x86_64.zip",
+    "sha256": "9f3f8a244103be20b5b657af5b0ed1b2a66bb20a7181476a6d294c9a53d4f8c8",
+    "mode": "zip",
+    "matrix": true,
+    "window": "melonDS",
+    "steps": []
+  },
+  "keepassxc": {
+    "id": "KeePassXCTeam.KeePassXC",
+    "version": "2.8.0",
+    "url": "https://github.com/keepassxreboot/keepassxc/releases/download/2.8.0/KeePassXC-2.8.0-x64.zip",
+    "sha256": "48ff4f088e9ce70e241da1270e5081528dba77c38b17dae4aa6690ffc50fc828",
+    "mode": "zip",
+    "matrix": true,
+    "window": "KeePassXC",
+    "steps": []
+  },
+  "qalculate-qt": {
+    "id": "Qalculate.Qalculate",
+    "version": "5.13.2",
+    "url": "https://github.com/Qalculate/qalculate-qt/releases/download/v5.13.0/qalculate-5.13.2-x64.zip",
+    "sha256": "6e8a39df926d6eae4e9139472b550a8e72a359888fd2f5ab6f060acc73fa677a",
+    "mode": "zip",
+    "matrix": true,
+    "window": "Qalculate!",
+    "steps": []
+  },
+  "hyperfine": {
+    "id": "sharkdp.hyperfine",
+    "version": "2.0.0",
+    "url": "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "3dec51acee1060908e67948838d6bc0a7aacde0774acebfa4afb220dcf0bc078",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "hyperfine-v2.0.0-x86_64-pc-windows-msvc/hyperfine.exe"
+  },
+  "nushell": {
+    "id": "Nushell.Nushell",
+    "version": "0.118.0",
+    "url": "https://github.com/nushell/nushell/releases/download/0.118.0/nu-0.118.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "6ba22579b3c2c9a4a7754b195f83469b2dc2106642f5cc9d880d26300a8978b0",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "nu.exe"
   }
 }

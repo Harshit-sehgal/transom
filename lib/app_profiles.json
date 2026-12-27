@@ -4,16 +4,20 @@
     "version": "0.83",
     "sha256": "16cbe40fb24ce2d422afddb5a90a5801ced32ef52c22c2fc77b25a90837f28ad",
     "desktop": {
-      "file_picker": "wine"
-    }
+      "file_picker": "wine",
+      "display": "wayland"
+    },
+    "size": 1709672
   },
   {
     "id": "7zip.7zip",
     "version": "26.06",
     "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
     "desktop": {
-      "file_picker": "wine"
-    }
+      "file_picker": "wine",
+      "display": "wayland"
+    },
+    "size": 2003456
   },
   {
     "id": "Notepad++.Notepad++",
@@ -22,7 +26,8 @@
     "desktop": {
       "display": "wayland",
       "file_picker": "native"
-    }
+    },
+    "size": 8215670
   },
   {
     "id": "zufuliu.notepad4",
@@ -31,14 +36,190 @@
     "desktop": {
       "display": "wayland",
       "file_picker": "native"
-    }
+    },
+    "size": 1208715
   },
   {
     "id": "SumatraPDF.SumatraPDF",
     "version": "3.6.1",
     "sha256": "98b33a518d42986856d225064b0cd2d3643ecf78cbf84ab873d26cc51877a544",
     "desktop": {
+      "display": "wayland",
+      "file_picker": "native"
+    },
+    "size": 10031830
+  },
+  {
+    "id": "WinMerge.WinMerge",
+    "version": "2.16.60.2",
+    "sha256": "efffb5e08fa0e4fa8035ea57dac811a2d23927063baa6e63998fa8b621b27934",
+    "desktop": {
       "display": "wayland"
-    }
+    },
+    "size": 26450682
+  },
+  {
+    "id": "VideoLAN.VLC",
+    "version": "3.0.24",
+    "sha256": "fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 82765861
+  },
+  {
+    "id": "TheDocumentFoundation.LibreOffice",
+    "version": "26.8.4",
+    "sha256": "ee44cbdb322e78eb730ccc4f6a3363443f71918b8ac7970dd3297a44da4588db",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 376360960
+  },
+  {
+    "id": "StefansTools.BowPad",
+    "version": "2.9.6",
+    "sha256": "69705615176366cfdb6df45c75733b9c69abde67b7f44c40e12c274cb3db9465",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 2451477
+  },
+  {
+    "id": "lite-xl.lite-xl",
+    "version": "2.1.8",
+    "sha256": "de4983f8f537e3876d0c326423537914b576b6970e35b9c9cc62eafe72719ec2",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 2303776
+  },
+  {
+    "id": "vim.vim",
+    "version": "9.2.1600",
+    "sha256": "0e478f35349cf40d55eda9f5e44722aab89af6dc65b99ec796ed343ab8337bd9",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 21819165
+  },
+  {
+    "id": "AutoHotkey.AutoHotkey",
+    "version": "2.0.35",
+    "sha256": "d7f5b40cfadcdab20cf3f1534d0a27bc7cc1a269731e4c4dad8525ca018f1e45",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 3012585
+  },
+  {
+    "id": "LibreSprite.LibreSprite",
+    "version": "1.3",
+    "sha256": "8408d2f962121948e9fbee053756b5e1e7e88d6d645120574d13fca66d475874",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 43595037
+  },
+  {
+    "id": "Rizonesoft.Notepad3",
+    "sha256": "4f8d02c5c1d5943cd0495c4322ee2e3d07c4734f15d29e2e24ae6f5fcbc1a9eb",
+    "version": "7.26.602.1",
+    "desktop": {
+      "display": "wayland",
+      "file_picker": "native"
+    },
+    "size": 6868273
+  },
+  {
+    "id": "orbitalquark.Textadept",
+    "sha256": "e0d516ad21499650cc967cbfa253c01560a709571983d42ca7c8f07d3be99a08",
+    "version": "13.1",
+    "desktop": {
+      "display": "wayland",
+      "file_picker": "native"
+    },
+    "size": 22257319
+  },
+  {
+    "id": "nomacs.nomacs",
+    "sha256": "d40b355da246c1bbf99e62fc4f9a91bfee5bb562cede9a7b31fcd869fd5f9ae0",
+    "version": "3.22.6",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 48813553
+  },
+  {
+    "id": "Giorgiotani.Peazip",
+    "sha256": "b9e438e3c1b252a57407fce4abc08d3b398b25c4ad8825fd09867ba9967d5c20",
+    "version": "11.5.0",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 16808637
+  },
+  {
+    "id": "StefansTools.grepWin",
+    "sha256": "55f0352144d67ae03c6f24db642d080c895833593b25b900339bc92a5b4d7234",
+    "version": "2.1.12",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 691960
+  },
+  {
+    "id": "DoubleCommander.DoubleCommander",
+    "sha256": "821734f192078c4cb0c65fc08bf2b40d5fa2dfc7d0ae256b6f127f1eada01be1",
+    "version": "1.2.13",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 16648885
+  },
+  {
+    "id": "DBBrowserForSQLite.DBBrowserForSQLite",
+    "sha256": "22375e275ec42d96de1d3b8e9ea4ed86d2a3505c4d0ffcbd1af67aa4003e5e4d",
+    "version": "3.13.1",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 21720951
+  },
+  {
+    "id": "Qalculate.Qalculate",
+    "sha256": "6e8a39df926d6eae4e9139472b550a8e72a359888fd2f5ab6f060acc73fa677a",
+    "version": "5.13.2",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 64556496
+  },
+  {
+    "id": "WinDirStat.WinDirStat",
+    "sha256": "c980fee14389eb3a160415b0a07361900f3630f232501884863fec40f369a4a4",
+    "version": "2.9.3",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 3784535
+  },
+  {
+    "id": "SaeraSoft.CaesiumImageCompressor",
+    "sha256": "44417dfe07725e84ad8b173185d56e66def50a653e6c05216c47f7b6f6493839",
+    "version": "2.8.5",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 30106368
+  },
+  {
+    "id": "melonDS.melonDS",
+    "sha256": "9f3f8a244103be20b5b657af5b0ed1b2a66bb20a7181476a6d294c9a53d4f8c8",
+    "version": "1.1",
+    "desktop": {
+      "display": "wayland"
+    },
+    "size": 19484283
   }
 ]

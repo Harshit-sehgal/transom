@@ -13,7 +13,12 @@ on:
       - 'tests/clipboard.*'
       - 'tests/drop.*'
       - 'tests/frame.*'
+      - 'tests/framework.*'
       - 'tests/lab_native.py'
+      - 'tests/lab_desktop.py'
+      - 'tests/warm.py'
+      - 'tests/release_evidence.py'
+      - 'lib/app_profiles.json'
       - 'tests/picker.*'
       - 'tests/graphics.*'
       - 'tests/hotplug.py'
@@ -55,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
-      VERSION: ${{ inputs.version || format('0.4.0-preview.{0}', github.run_id) }}
+      VERSION: ${{ inputs.version || format('0.5.0-preview.{0}', github.run_id) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -97,6 +102,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/installed/base/lib"
           out="$RUNNER_TEMP/evidence"
+          python3 -IB tests/warm.py ../runtime 2>&1 | tee "$out/warm.log"
           python3 -IB tests/recovery.py ../runtime "$HOME/.cache/transom/lab" 2>&1 | tee "$out/recovery.log"
           python3 -IB tests/tray.py ../runtime 2>&1 | tee "$out/tray.log"
           python3 -IB tests/drop.py ../runtime 2>&1 | tee "$out/drop.log"
@@ -106,6 +112,7 @@ jobs:
           cd "$RUNNER_TEMP/installed/base/lib"
           out="$RUNNER_TEMP/evidence"
           python3 -IB tests/frame.py ../runtime 2>&1 | tee "$out/frame.log"
+          python3 -IB tests/framework.py ../runtime --output "$out/framework.json" 2>&1 | tee "$out/framework.log"
           python3 -IB tests/graphics.py ../runtime x86_64 i686 2>&1 | tee "$out/graphics.log"
           python3 -IB tests/hotplug.py ../runtime 2>&1 | tee "$out/hotplug.log"
       - name: Compare matched X11 profiles and test stable to candidate migration and rollback
@@ -132,6 +139,17 @@ jobs:
           if [ "${{ inputs.interactive }}" = true ]; then cases=(); fi
           tests/e2e.sh --runtime ../runtime --native-workflows "${cases[@]}" \
             --output "$RUNNER_TEMP/evidence/native.json"
+      - name: Launch installed desktop entries using automatic selection
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          tests/e2e.sh --runtime ../runtime --desktop-launch --app notepadpp --app notepad4 --app sumatrapdf \
+            --output "$RUNNER_TEMP/evidence/automatic.json"
+      - name: Exercise native portal Open, cancellation and document edits in reviewed apps
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          python3 -IB tests/editor_picker.py ../runtime "$HOME/.cache/transom/lab" 2>&1 | tee "$RUNNER_TEMP/evidence/editor-picker.log"
       - name: Verify desktop compositors and clipboard
         if: github.event_name == 'workflow_dispatch' && inputs.compositors
         shell: bash
@@ -155,6 +173,10 @@ jobs:
           tests/e2e.sh --runtime "$RUNNER_TEMP/stable" --"$suite" --repeat 5 --output "$out/$suite-stable.json"
           tests/e2e.sh --runtime ../runtime --"$suite" --repeat 5 --baseline "$out/$suite-stable.json" \
             --output "$out/$suite.json"
+      - name: Verify complete reports for this extracted build
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          python3 -IB tests/release_evidence.py "$RUNNER_TEMP/evidence" ../runtime > "$RUNNER_TEMP/evidence/checks.json"
       - name: Include compatibility evidence and check final package
         run: |
           cd "$RUNNER_TEMP/dist"

@@ -103,7 +103,9 @@ for switching, recovery and importing local results with `transom compatibility`
 **Desktop integration.** Run `transom doctor --desktop` to inspect your session. Try
 `transom run putty --display wayland` for one launch. [Desktop integration](docs/DESKTOP.md)
 covers automatic Wayland selection, native file dialogs, Open With, scaling and autostart.
-[Remembered documents](docs/DOCUMENTS.md) explains how to grant and revoke access to individual files.
+[Remembered documents](docs/DOCUMENTS.md) covers one-time access, remembered files and recovering staged edits.
+Use `transom test desktop NAME --guided` to record local observations on your desktop.
+See [framework checks](docs/FRAMEWORKS.md) for Win32, WinForms and WPF coverage.
 
 **Your files.** An app normally sees Downloads. Use `transom permissions deny NAME downloads` to hide it.
 Open a file with `transom run NAME -- FILE` or register an editor with `transom desktop associate NAME text/plain`.

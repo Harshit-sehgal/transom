@@ -33,7 +33,7 @@ class Profiles(Base):
         for name in ('putty', '7zip'):
             src = self.fixtures[name]
             conf = {'winget': src}
-            self.assertEqual(profiles.defaults(conf), {'file_picker': 'wine'})
+            self.assertEqual(profiles.defaults(conf), {'display': 'wayland', 'file_picker': 'wine'})
             for field in self.source:
                 other = src.copy()
                 del other[field]

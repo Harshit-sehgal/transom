@@ -15,17 +15,20 @@ Use `transom desktop show APP` to inspect configured settings and the capabiliti
     transom desktop set putty window-identity on
     transom desktop set putty scaling 125
     transom desktop set putty theme dark
+    transom desktop set putty warm-start on
+    transom desktop set putty wpf-rendering software
 
 The diagnostic reports session sockets, the default runtime's drivers, portal interfaces and device
 availability. Check `wayland_missing` for missing system libraries. If any are missing,
 `wayland_install` suggests a command for apt, dnf or pacman where available. Transom never
 runs that command. For other systems see [packages](PACKAGES.md).
 
-* `auto` uses native Wayland for reviewed builds of Notepad++ 8.8.8, Notepad4
-  26.12r6496 and SumatraPDF 3.6.1, or after a successful Wayland session.
+* `auto` uses native Wayland for the [reviewed installer hashes](../lib/app_profiles.json)
+  or after a successful Wayland session.
   This requires a compatible runtime, driver, libraries and a compositor advertising
   wl_compositor, wl_shm and xdg_wm_base. Otherwise it uses X11 or XWayland.
-  A failed Wayland exit selects X11 on the next automatic launch. Transom never
+  A failed Wayland session with a lost compositor socket selects X11 on the next automatic launch.
+  An ordinary application error leaves the display choice alone. Transom never
   replays a failed command. Try an explicit Wayland run to clear that decision.
   Local history keeps up to 32 choices keyed by prefix, entry,
   package, runtime and desktop session type. The compositor controls focus,
@@ -77,7 +80,7 @@ The supported MIME list is in lib/desktop.py. Protocol handlers are separate.
     transom doctor --desktop
     transom desktop set editor file-picker native
 
-The reviewed Notepad++ and Notepad4 packages above use the Linux picker in
+The reviewed Notepad++, Notepad3, Notepad4, Textadept and SumatraPDF packages use the Linux picker in
 `auto` with a capable runtime, portal and Python GObject bindings. Other apps
 keep Wine dialogs. Package identity includes the exact installer SHA-256.
 Use `wine` to opt out or `native` to require host FileChooser support.
@@ -143,7 +146,12 @@ icon. Host activation and context clicks go back to Wine. Wine's own tray remain
 Desktop shells vary in tray support. Notification balloons are plain text, deduplicated and limited
 to one every two seconds. The existing D-Bus notification permission still applies.
 
-The native Wayland driver supports plain text, HTML fragments, PNG and shared file lists. File
+A default notification action is relayed to the app only for a matching notification ID from
+the notification service. Availability and presentation depend on the desktop shell.
+
+The native Wayland driver supports plain text, HTML fragments, PNG and shared file lists.
+Patch 0162 adds the application/rtf alias, packed uncompressed 24/32-bit bitmap conversion
+and a 64 MiB transfer limit. Unsupported bitmap layouts and incomplete data are rejected. File
 translation uses Downloads and explicit shares. Dragging an unshared file grants no access. Use Open
 With for that file. Receiving a copy drop uses the core Wayland data device.
 
@@ -233,3 +241,27 @@ display and available services. Portal discovery cannot confirm a usable Documen
 until launch. The diagnostic command checks the prefix, program, runtime and menu entries.
 Repair only regenerates menu launchers and icons. It refuses busy or incomplete apps and
 pending updates or migrations. It leaves the Windows prefix, user documents and grants alone.
+
+
+## Appearance, startup and diagnostics
+
+With an appearance-capable runtime, the launcher reads the portal accent and color scheme.
+Programs using Windows colorization can pick up the accent. Custom toolkits can ignore it.
+If a WPF window stays black, try `desktop set APP wpf-rendering software` and restart it.
+Use `system` to remove Transom's override. See [framework testing](FRAMEWORKS.md).
+
+Warm start is off by default. Enabling it allows the Wine server to stay alive for five seconds
+after close, so reopening can reuse the sandbox. This can delay maintenance and use extra memory.
+Work processes, transient mounts, document sessions, the native picker, camera and microphone
+access prevent reuse. Use `desktop set APP warm-start off` to restore normal teardown.
+
+    transom doctor --hardware
+    transom test desktop APP --output inventory.json
+    transom test desktop APP --guided --output review.json
+
+Use a fresh output path for each report. The first two commands describe detected capabilities.
+Only the guided review asks for observed results. Use disposable files on the actual desktop.
+Enter y, n or skip for each check. Quit leaves remaining checks untested. A failed observation
+returns exit code 1 after writing the report. Reports stay local and do not change app defaults.
+Review them before sharing. They include the runtime, recognized package, kernel and desktop
+details. Repeat separately on each target shell and GPU.
