@@ -56,8 +56,11 @@ def check(folder, runtime):
     require(frameworks['build'] == build and len(frameworks['results']) == len(required), 'wrong framework suite')
     for result in frameworks['results']:
         key = result['framework'], result['backend']
+        steps = ['compile', 'window', 'paint']
+        if key[0] == 'wpf':
+            steps.append('keyboard_focus')
         require(key in required and result['status'] == 'passed' and
-                result['passed'] == ['compile', 'window', 'paint', 'edit_repaint', 'close'], 'incomplete framework check')
+                result['passed'] == steps + ['edit_repaint', 'close'], 'incomplete framework check')
         required.remove(key)
     return dict(build=build, suite=suite, passed=counts, framework_cases=len(frameworks['results']),
                 physical_desktop='untested')

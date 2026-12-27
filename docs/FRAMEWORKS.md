@@ -22,7 +22,9 @@ Win32 uses the system EDIT control. WinForms and WPF use their respective
 TextBox controls. All three run in a test prefix without network access.
 No user application or document is opened.
 
-For each program and backend the lab requires all five stages.
+Each program and backend must pass the following stages. WPF also has a
+keyboard focus check between the first paint and the edit. The text box
+reports focus through the window title and clears that signal on focus loss.
 
 1. Compile the application.
 2. Observe its window. Native Wayland requires the application ID, title and

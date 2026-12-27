@@ -83,16 +83,21 @@ def exercise(world, app, kind, backend, row):
                 print(sorted(image.getcolors(image.width * image.height), reverse=True)[:10], file=sys.stderr)
             raise RuntimeError('timed out waiting for ' + step)
 
-        def visible():
+        def visible(expected=title):
             if not native:
-                return title in window_tree(env)
+                return expected in window_tree(env)
             trace = T.read_log(app) if log.is_file() else ''
             return ('.set_app_id("transom-demo.demo")' in trace and '.attach(wl_buffer' in trace
-                    and lab_native.title_matches(trace, title) and title not in window_tree(env))
+                    and lab_native.title_matches(trace, expected) and title not in window_tree(env))
 
         try:
             wait(visible, 'window', 45)
             wait(lambda: lab_documents.rendered(env, (25, 165, 143)), 'paint', 12)
+            if kind == 'wpf':
+                # Both input helpers focus the private display target. Wait for
+                # the actual WPF edit control to acknowledge keyboard focus.
+                send(env, title, 'getwindowfocus')
+                wait(lambda: visible(title + ' ready'), 'keyboard_focus', 12)
             send(env, title, 'type', '--delay', '75', 'transom42')
             wait(lambda: lab_documents.rendered(env, (191, 70, 64)), 'edit_repaint', 12)
             send(env, title, 'key', 'Escape')

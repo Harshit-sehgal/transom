@@ -23,6 +23,11 @@ class FrameworkProbe
             Title = "Transom WPF", Width = 720, Height = 500,
             Background = new SolidColorBrush(Color.FromRgb(25, 165, 143)), Content = input
         };
+        // The first frame can be visible before WPF dispatches focus events.
+        // Publish readiness through the real window title, including focus loss.
+        input.GotKeyboardFocus += delegate { window.Title = "Transom WPF ready"; };
+        input.LostKeyboardFocus += delegate { window.Title = "Transom WPF"; };
+        window.Activated += delegate { input.Focus(); };
         window.ContentRendered += delegate { window.Activate(); input.Focus(); };
         input.TextChanged += delegate {
             if (input.Text != "transom42") return;

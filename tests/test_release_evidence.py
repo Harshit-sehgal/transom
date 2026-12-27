@@ -33,7 +33,8 @@ class Evidence(unittest.TestCase):
             self.data[name] = report
         self.data['framework'] = dict(build='b' * 64, results=[
             dict(framework=app, backend=backend, status='passed',
-                 passed=['compile', 'window', 'paint', 'edit_repaint', 'close'])
+                 passed=['compile', 'window', 'paint'] + (['keyboard_focus'] if app == 'wpf' else []) +
+                        ['edit_repaint', 'close'])
             for app in ('win32', 'winforms', 'wpf') for backend in ('x11', 'wayland')])
 
     def check(self):
@@ -44,6 +45,11 @@ class Evidence(unittest.TestCase):
 
     def test_complete(self):
         self.assertEqual(self.check()['physical_desktop'], 'untested')
+
+    def test_wpf_requires_focus(self):
+        self.data['framework']['results'][-1]['passed'].remove('keyboard_focus')
+        with self.assertRaises(ValueError):
+            self.check()
 
     def test_no_partial_or_mixed_runs(self):
         for name, change in [('automatic', {'apps': {}}), ('native', {'suite': 'other'}),
