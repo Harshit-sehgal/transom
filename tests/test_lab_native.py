@@ -74,6 +74,13 @@ class Native(unittest.TestCase):
         trace += '{100} -> xdg_toplevel#7.destroy()\n'
         self.assertFalse(lab_native.title_matches(trace, 'owner'))
 
+    def test_control_characters_in_save_prompt(self):
+        trace = ('{app} xdg_toplevel#9.set_title("letter.txt - BowPad")\n'
+                 '{app} xdg_toplevel#3.set_title("BowPad\x0bSave\nCancel")\n')
+        self.assertTrue(lab_native.title_matches(trace, 'BowPad'))
+        self.assertFalse(lab_native.title_matches(trace, 'letter.txt'))
+        self.assertTrue(lab_native.title_matches(trace + '{app} xdg_toplevel#3.destroy()', 'letter.txt'))
+
     def test_dialog_must_reopen_after_cancel(self):
         def verify(predicate, failure):
             if not predicate():

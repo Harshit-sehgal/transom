@@ -60,17 +60,20 @@ def title_matches(trace, title):
     # A cancelled modal must stop matching. Object numbers are connection-local
     # and Wine can reuse them after a destroy, including in helper processes.
     visible = {}
-    for line in trace.splitlines():
+    # A title can contain control characters (BowPad's save prompt even
+    # contains embedded line breaks). Match the event and its title prefix
+    # without requiring the closing delimiter on the same physical line.
+    for line in trace.split('\n'):
         if 'xdg_toplevel' not in line:
             continue
-        event = re.search(r'xdg_toplevel[#@](\d+)\.(set_title|destroy)\((.*)\)', line)
+        event = re.search(r'xdg_toplevel[#@](\d+)\.(set_title|destroy)\((.*)', line)
         if not event:
             continue
         pid = re.search(r'\{([^}]+)\}', line)
         key = (pid[1] if pid else '', event[1])
         visible.pop(key, None)
         if event[2] == 'set_title':
-            visible[key] = event[3].strip('"')
+            visible[key] = event[3].removesuffix(')').strip('"')
     return bool(visible) and title in next(reversed(visible.values()))
 
 
