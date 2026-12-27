@@ -3,6 +3,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import struct
+import time
 import subprocess
 
 OPTIONS = {
@@ -24,7 +27,7 @@ MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'app
 
 def features(metadata):
     return {key: metadata.get('desktop_api') == '2' and metadata.get(key) == '1'
-            for key in ('graphics', 'wayland', 'wayland_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'clipboard', 'desktop_tray')}
+            for key in ('graphics', 'wayland', 'wayland_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'picker_parent', 'picker_multi', 'custom_frame', 'activation', 'clipboard', 'desktop_tray')}
 
 
 def wayland_socket(run):
@@ -41,6 +44,54 @@ def wayland_socket(run):
     except OSError:
         pass
     return None
+
+
+def wayland_protocols(run):
+    """Read registry globals on a private connection, without binding any device.
+
+    Send wl_display.get_registry(new_id=2) and sync(new_id=3). Wayland headers
+    are native-endian object id and (byte count << 16 | opcode). Bound both
+    time and bytes so a stalled compositor cannot block an automatic launch.
+    """
+    path = wayland_socket(run)
+    if not path:
+        return {}
+    names = {}
+    deadline = time.monotonic() + 0.5
+    try:
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(0.5)
+            conn.connect(str(path))
+            conn.sendall(struct.pack('=6I', 1, 12 << 16 | 1, 2, 1, 12 << 16, 3))
+            data = b''
+            total = 0
+            while total < 256 * 1024 and time.monotonic() < deadline:
+                conn.settimeout(max(0.001, deadline - time.monotonic()))
+                chunk = conn.recv(8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                data += chunk
+                while len(data) >= 8:
+                    obj, word = struct.unpack_from('=II', data)
+                    size, opcode = word >> 16, word & 0xffff
+                    if size < 8 or size % 4:
+                        return {}
+                    if size > len(data):
+                        break
+                    msg, data = data[:size], data[size:]
+                    if obj == 3 and opcode == 0 and size == 12:
+                        return names
+                    if obj == 2 and opcode == 0 and size >= 24:
+                        length, = struct.unpack_from('=I', msg, 12)
+                        if not 2 <= length <= size - 20 or msg[15 + length]:
+                            return {}
+                        name = msg[16:15 + length].decode('ascii')
+                        version, = struct.unpack_from('=I', msg, size - 4)
+                        names[name] = max(names.get(name, 0), version)
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def drivers(root):
@@ -89,7 +140,8 @@ def capabilities(root, run):
     return dict(desktop=os.getenv('XDG_CURRENT_DESKTOP') or 'unknown',
                 session=os.getenv('XDG_SESSION_TYPE') or ('wayland' if wayland_socket(run) else 'x11' if x else 'headless'),
                 x11=bool(x and Path('/tmp/.X11-unix/X' + x[1]).is_socket()),
-                wayland=bool(wayland_socket(run)), drivers=drivers(root), wayland_missing=wayland_missing(root),
+                wayland=bool(wayland_socket(run)), wayland_protocols=wayland_protocols(run),
+                drivers=drivers(root), wayland_missing=wayland_missing(root),
                 dbus=(run / 'bus').is_socket() or bool(portal),
                 portals=[k for k in ('FileChooser', 'OpenURI', 'Settings', 'Notification', 'Print', 'ScreenCast', 'Screenshot')
                          if 'org.freedesktop.portal.' + k in portal],

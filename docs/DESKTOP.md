@@ -21,7 +21,16 @@ availability. Check `wayland_missing` for missing system libraries. If any are m
 `wayland_install` suggests a command for apt, dnf or pacman where available. Transom never
 runs that command. For other systems see [packages](PACKAGES.md).
 
-* `auto` keeps X11 or XWayland. An explicit `wayland` request requires a local, user-owned Wayland socket
+* `auto` uses native Wayland for reviewed builds of Notepad++ 8.8.8, Notepad4
+  26.12r6496 and SumatraPDF 3.6.1, or after a successful Wayland session.
+  This requires a compatible runtime, driver, libraries and a compositor advertising
+  wl_compositor, wl_shm and xdg_wm_base. Otherwise it uses X11 or XWayland.
+  A failed Wayland exit selects X11 on the next automatic launch. Transom never
+  replays a failed command. Try an explicit Wayland run to clear that decision.
+  Local history keeps up to 32 choices keyed by prefix, entry,
+  package, runtime and desktop session type. The compositor controls focus,
+  placement and workspaces. Transom passes a launch activation token when available.
+* An explicit `wayland` request requires a local, user-owned Wayland socket
   and a compatible runtime with winewayland. Native Wayland uses the Transom app ID. X11 grouping by
   that ID is opt-in with `window-identity on`.
   Native mode mounts the compositor socket without the X socket or Xauthority cookie. This grants
@@ -34,6 +43,9 @@ runs that command. For other systems see [packages](PACKAGES.md).
   when the compositor supplies consistent physical and logical output sizes. Fixed overrides
   keep the same DPI on every output. The compositor may apply additional scaling.
   Theme accepts system, light, dark and off. Windows apps decide whether to follow the Windows theme.
+  On runtimes advertising `custom_frame`, custom title bars can request a DWM
+  border colour. Dark frames use a dark resize edge by default. Applications
+  that draw their own pixels may still display a different border.
 * `transom desktop reset putty` clears the desktop overrides and MIME registrations. It leaves permissions,
   autostart and older top-level app.json settings in place.
 
@@ -65,10 +77,21 @@ The supported MIME list is in lib/desktop.py. Protocol handlers are separate.
     transom doctor --desktop
     transom desktop set editor file-picker native
 
-Both `auto` and `wine` keep Wine dialogs. Choose `native` to require the host's XDG FileChooser,
-gdbus and Python GObject bindings with a compatible Wine build. Custom controls, hooks and classic multi-select use Wine. Modern file dialogs can
-request multiple files or a folder. Complex filters fall back to Wine. The chooser has no parent
-window token and times out after two minutes. Cancellation leaves the dialog cancelled.
+The reviewed Notepad++ and Notepad4 packages above use the Linux picker in
+`auto` with a capable runtime, portal and Python GObject bindings. Other apps
+keep Wine dialogs. Package identity includes the exact installer SHA-256.
+Use `wine` to opt out or `native` to require host FileChooser support.
+Transom supplies an X11 or exported Wayland parent when supported and remembers
+the last Linux folder for the session. The chooser times out after two minutes.
+Cancellation leaves the dialog cancelled.
+
+Modern dialogs support multiple files or a folder. Explorer-style classic
+multi-select requires files in one guest directory. Supported Open dialogs
+forward the active filter. Custom controls, unsupported hooks and incompatible
+filter combinations can still require Wine dialogs.
+
+See [remembered documents](DOCUMENTS.md) for persistent read-only and editable
+access to individual files, revocation and replacement-save requirements.
 
 | Available services | Opening and saving |
 |---|---|
