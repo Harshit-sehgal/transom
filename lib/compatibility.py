@@ -11,6 +11,8 @@ PROFILES = json.loads(Path(__file__).with_name('profiles.json').read_text())
 
 
 def workflow_steps(profile):
+    if 'tool' in profile:
+        return ['setup', 'doctor', 'install', 'command', 'remove']
     return ['setup', 'doctor', 'install', 'first', 'reopen', 'stop', 'wayland', *profile['steps'], 'remove']
 
 
@@ -21,14 +23,15 @@ def evidence(row, profile, desktop):
             sorted(row['passed']) != sorted(k for k, v in checks.items() if v == 'passed')):
         raise ValueError('invalid workflow checks')
     required = checks.copy()
-    if desktop == ['xvfb'] and required.pop('wayland') != 'untested':
+    if 'wayland' in required and desktop == ['xvfb'] and required.pop('wayland') != 'untested':
         raise ValueError('unexpected Wayland result')
     if (row['ok'] != all(v == 'passed' for v in required.values()) or
             not row['ok'] and not any(v in ('failed', 'blocked') for v in required.values())):
         raise ValueError('inconsistent test outcome')
     metrics = {}
     for key in ('first_ms', 'reopen_ms', 'join_ms', 'page_ready_ms', 'compare_ms', 'frame_ms',
-                'database_ms', 'writer_ms', 'wayland_ms'):
+                'database_ms', 'writer_ms', 'wayland_ms', 'command_ms', 'first_command_ms',
+                'install_ms', 'reopen_stop_ms', 'reopen_rss_kib', 'first_stop_ms', 'first_rss_kib'):
         if key in row:
             value = row[key]
             if type(value) not in (int, float) or not 0 <= value < 10**10:
