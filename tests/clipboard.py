@@ -1,0 +1,70 @@
+"""Round-trip Linux selections through a real Win32 window on a private KWin seat."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_transom import T, World
+from virtual_display import compositor
+
+
+class Clipboard(unittest.TestCase):
+    def test_roundtrip(self):
+        world = World(self)
+        app = world.app(desktop={'display': 'wayland'})
+        (app.prefix / 'system.reg').unlink()
+        downloads = world.home / 'Downloads'
+        shared = downloads / "Renée's #1.txt"
+        private = world.home / 'private'
+        shared.touch()
+        private.touch()
+        subprocess.run(['x86_64-w64-mingw32-gcc', Path(__file__).with_suffix('.c'), '-o',
+                        app.home / 'clipboard.exe', '-lshell32'], check=True)
+        samples = [
+            ('text/plain;charset=utf-8', 'Héllo 世界'.encode()),
+            ('text/html', b'<strong>Transom</strong>'),
+            ('image/png', base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')),
+            ('text/uri-list', (shared.as_uri() + '\r\n' + private.as_uri() + '\r\n').encode()),
+        ]
+        with (compositor(world.run, 'kwin') as socket,
+              patch.dict(os.environ, WAYLAND_DISPLAY=socket), patch.object(T, 'RUNTIME', runtime),
+              ThreadPoolExecutor(1) as executor):
+            env = dict(os.environ, WAYLAND_DISPLAY=socket, XDG_RUNTIME_DIR=str(world.run))
+            task = executor.submit(T.sandbox, app, 'timeout 100 wine "$HOME/clipboard.exe"', work=False)
+
+            def ready(i):
+                until = time.monotonic() + 45
+                while not (downloads / f'ready-{i}').exists():
+                    if task.done() or time.monotonic() > until:
+                        self.fail(f'clipboard stage {i} failed: {T.read_log(app)[-1000:]}')
+                    time.sleep(.05)
+
+            ready(0)
+            for i, (mime, data) in enumerate(samples):
+                with self.subTest(mime=mime):
+                    subprocess.run(['wl-copy', '--type', mime], input=data, env=env, check=True, timeout=5)
+                    ready(i + 1)
+                    for _ in range(30):
+                        types = subprocess.check_output(['wl-paste', '--list-types'], env=env, timeout=5)
+                        if b'wine' in types.lower():
+                            break
+                        time.sleep(.1)
+                    self.assertIn(b'wine', types.lower())
+                    actual = subprocess.check_output(['wl-paste', '--type', mime, '--no-newline'], env=env, timeout=5)
+                    if mime == 'text/uri-list':
+                        self.assertEqual([T.documents.local_path(uri) for uri in actual.decode().splitlines()], [shared])
+                    else:
+                        self.assertEqual(actual, data)
+            (downloads / 'done').touch()
+            self.assertEqual(task.result(timeout=30), 0)
+
+
+if __name__ == '__main__':
+    runtime = Path(sys.argv.pop(1)).resolve()
+    unittest.main()

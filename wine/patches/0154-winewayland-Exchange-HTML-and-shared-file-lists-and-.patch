@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Transom contributors <transom@example.invalid>
+Date: Sat, 26 Dec 2026 15:21:59 +0000
+Subject: [PATCH] winewayland: Exchange HTML and shared file lists and receive
+ copy drops
+
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+index 4683025c550d513d8ed394cb52039b84412a5a67..c2fcff489dd729eee3f44256e164c164fce39551 100644
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -24,12 +24,16 @@
+ 
+ #include "config.h"
+ 
++#include <stdio.h>
++#include <poll.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ 
+ #include "waylanddrv.h"
++#include "shellapi.h"
++#include "shlobj.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(clipboard);
+@@ -127,6 +131,12 @@ static void *read_all(int fd, size_t *size_out)
+ 
+     do
+     {
++        struct pollfd pollfd = { fd, POLLIN };
++        if (poll(&pollfd, 1, 5000) <= 0 || total >= 64*1024*1024)
++        {
++            total = 0;
++            goto out;
++        }
+         nread = read(fd, buffer + total, buffer_size - total);
+         if (nread == -1 && errno != EINTR)
+         {
+@@ -210,11 +220,172 @@ static void *import_data(void *data, size_t size, size_t *ret_size)
+     return data;
+ }
+ 
++static const WCHAR htmlW[] = {'H','T','M','L',' ','F','o','r','m','a','t',0};
++
++static void *import_html(void *data, size_t size, size_t *ret_size)
++{
++    static const char fmt[] = "Version:1.0\r\nStartHTML:%010u\r\nEndHTML:%010u\r\n"
++                              "StartFragment:%010u\r\nEndFragment:%010u\r\n";
++    static const char start[] = "<html><body><!--StartFragment-->";
++    static const char end[] = "<!--EndFragment--></body></html>";
++    unsigned int header = snprintf(NULL, 0, fmt, 0, 0, 0, 0);
++    unsigned int first = header + strlen(start), last;
++    char *ret;
++
++    if (size && !((char *)data)[size - 1]) size--;
++    last = first + size;
++    *ret_size = last + sizeof(end);
++    if (!(ret = malloc(*ret_size))) return NULL;
++    snprintf(ret, header + 1, fmt, header, (unsigned)*ret_size - 1, first, last);
++    memcpy(ret + header, start, strlen(start));
++    memcpy(ret + first, data, size);
++    memcpy(ret + last, end, sizeof(end));
++    return ret;
++}
++
++static void *export_html(void *data, size_t size, size_t *ret_size)
++{
++    char header[512], *first, *last, *ret;
++    unsigned long a, b;
++    size_t len = min(sizeof(header) - 1, size);
++    memcpy(header, data, len);
++    header[len] = 0;
++    if (!(first = strstr(header, "StartFragment:")) || !(last = strstr(header, "EndFragment:"))) return NULL;
++    a = strtoul(first + strlen("StartFragment:"), NULL, 10);
++    b = strtoul(last + strlen("EndFragment:"), NULL, 10);
++    if (!a || b <= a || b > size || !(ret = malloc(b - a))) return NULL;
++    memcpy(ret, (char *)data + a, b - a);
++    *ret_size = b - a;
++    return ret;
++}
++
++/* Host and guest path pairs come from the launcher. No requests for new
++ * grants are made on clipboard reads or drops. */
++static char *translate_file(const char *path, BOOL exporting)
++{
++    const char *pairs = getenv("TRANSOM_SHARED");
++    char *copy, *next, *host, *guest, *result = NULL;
++    if (!pairs || !path || *path != '/' || strstr(path, "/../") || strstr(path, "/./") ||
++        strchr(path, '\\') || strchr(path, '\n') || strchr(path, '\r')) return NULL;
++    if (!(copy = strdup(pairs))) return NULL;
++    next = copy;
++    while ((host = strsep(&next, "\n")) && (guest = strsep(&next, "\n")))
++    {
++        const char *from = exporting ? guest : host;
++        const char *to = exporting ? host : guest;
++        size_t n = strlen(from);
++        if (n && !strncmp(path, from, n) && (!path[n] || path[n] == '/'))
++        {
++            if (asprintf(&result, "%s%s", to, path + n) < 0) result = NULL;
++            break;
++        }
++    }
++    free(copy);
++    return result;
++}
++
++static void *import_files(void *data, size_t size, size_t *ret_size)
++{
++    char *copy, *line, *next;
++    DROPFILES *drop = NULL;
++    size_t len = sizeof(*drop);
++
++    if (size > 1024*1024 || memchr(data, 0, size) || !(copy = strndup(data, size))) return NULL;
++    next = copy;
++    while ((line = strsep(&next, "\r\n")))
++    {
++        char *src, *dst, *local;
++        WCHAR *dos = NULL;
++        DROPFILES *tmp;
++        size_t bytes;
++        if (strncmp(line, "file:///", 8)) continue;
++        for (src = dst = line + 7; *src; src++)
++        {
++            if (*src == '%')
++            {
++                char hex[3];
++                if (!isxdigit(src[1]) || !isxdigit(src[2])) break;
++                memcpy(hex, src+1, 2);
++                hex[2] = 0;
++                if (!(*dst++ = strtol(hex, NULL, 16))) break;
++                src += 2;
++            }
++            else *dst++ = *src;
++        }
++        if (*src) continue;
++        *dst = 0;
++        if (!(local = translate_file(line + 7, FALSE))) continue;
++        if (!ntdll_get_dos_file_name(local, &dos, FILE_OPEN))
++        {
++            bytes = (wcslen(dos) + 1) * sizeof(WCHAR);
++            if (len + bytes <= 8*1024*1024 && (tmp = realloc(drop, len + bytes + sizeof(WCHAR))))
++            {
++                drop = tmp;
++                memcpy((char *)drop + len, dos, bytes);
++                len += bytes;
++            }
++        }
++        free(dos);
++        free(local);
++    }
++    free(copy);
++    if (!drop) return NULL;
++    memset(drop, 0, sizeof(*drop));
++    drop->pFiles = sizeof(*drop);
++    drop->fWide = TRUE;
++    memset((char *)drop + len, 0, sizeof(WCHAR));
++    *ret_size = len + sizeof(WCHAR);
++    return drop;
++}
++
++static void *export_files(void *data, size_t size, size_t *ret_size)
++{
++    const DROPFILES *drop = data;
++    WCHAR *name, *end;
++    char *ret = NULL;
++    size_t len = 0;
++    if (size < sizeof(*drop) || !drop->fWide || drop->pFiles < sizeof(*drop) ||
++        drop->pFiles >= size || drop->pFiles % 2) return NULL;
++    name = (WCHAR *)((char *)data + drop->pFiles);
++    end = (WCHAR *)data + size/2;
++    while (name < end && *name)
++    {
++        char *host, *tmp, *local = NULL;
++        WCHAR *nul = name;
++        const unsigned char *p;
++        while (nul < end && *nul) nul++;
++        if (nul == end) break;
++        if (!ntdll_get_unix_file_name(name, &local, FILE_OPEN) && (host = translate_file(local, TRUE)))
++        {
++            if (len + 10 + 3*strlen(host) <= 8*1024*1024 &&
++                (tmp = realloc(ret, len + 10 + 3*strlen(host))))
++            {
++                ret = tmp;
++                memcpy(ret + len, "file://", 7);
++                len += 7;
++                for (p = (unsigned char *)host; *p; p++)
++                    if (isalnum(*p) || strchr("/-_.~", *p)) ret[len++] = *p;
++                    else len += sprintf(ret+len, "%%%02X", *p);
++                memcpy(ret+len, "\r\n", 2);
++                len += 2;
++            }
++            free(host);
++        }
++        free(local);
++        name = nul + 1;
++    }
++    *ret_size = len;
++    return ret;
++}
++
+ /* Order is important. When selecting a mime-type for a clipboard format we
+  * will choose the first entry that matches the specified clipboard format. */
+ static struct data_device_format supported_formats[] =
+ {
+     {"text/plain;charset=utf-8", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
++    {"text/plain", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
++    {"text/html", 0, htmlW, export_html, import_html},
++    {"text/uri-list", CF_HDROP, NULL, export_files, import_files},
+     {"text/rtf", 0, rich_text_formatW, export_data, import_data},
+     {"image/tiff", CF_TIFF, NULL, export_data, import_data},
+     {"image/png", 0, pngW, export_data, import_data},
+@@ -660,24 +831,122 @@ static void data_device_data_offer(void *data, struct wl_data_device *wl_data_de
+     wayland_data_offer_create(wl_data_offer);
+ }
+ 
+-static void data_device_enter(void *data, struct wl_data_device *wl_data_device,
+-                              uint32_t serial, struct wl_surface *wl_surface,
+-                              wl_fixed_t x_w, wl_fixed_t y_w,
+-                              struct wl_data_offer *wl_data_offer)
++/* The core data-device protocol is bound at v2. Accept copies only.
++ * Move the pipe to the target window thread so the compositor dispatch
++ * thread can keep servicing offers, input and window configuration. */
++static struct
++{
++    struct wayland_data_offer *offer;
++    struct data_device_format *format;
++    HWND hwnd;
++    POINT pt;
++} drag;
++
++static pthread_mutex_t drop_lock = PTHREAD_MUTEX_INITIALIZER;
++static int drop_fd = -1;
++static HWND drop_target;
++static POINT drop_pt;
++static struct data_device_format *drop_format;
++
++static void data_device_leave(void *data, struct wl_data_device *device)
++{
++    if (drag.offer) wayland_data_offer_destroy(drag.offer);
++    memset(&drag, 0, sizeof(drag));
++}
++
++static void data_device_motion(void *data, struct wl_data_device *device,
++                               uint32_t time, wl_fixed_t x, wl_fixed_t y)
+ {
++    drag.pt.x = wl_fixed_to_int(x);
++    drag.pt.y = wl_fixed_to_int(y);
+ }
+ 
+-static void data_device_leave(void *data, struct wl_data_device *wl_data_device)
++static void data_device_enter(void *data, struct wl_data_device *device, uint32_t serial,
++                              struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y,
++                              struct wl_data_offer *offer)
+ {
++    static const char *types[] = {"text/uri-list", "text/plain;charset=utf-8", "text/plain", "text/html", "image/png"};
++    unsigned int i;
++
++    data_device_leave(data, device);
++    if (!offer || !(drag.offer = wl_data_offer_get_user_data(offer))) return;
++    if (surface && (drag.hwnd = wl_surface_get_user_data(surface)))
++    {
++        for (i = 0; i < ARRAY_SIZE(types); ++i)
++            if (string_array_contains(&drag.offer->types, types[i]))
++            {
++                drag.format = data_device_format_for_mime_type(types[i]);
++                break;
++            }
++    }
++    wl_data_offer_accept(offer, serial, drag.format ? drag.format->mime_type : NULL);
++    data_device_motion(data, device, 0, x, y);
+ }
+ 
+-static void data_device_motion(void *data, struct wl_data_device *wl_data_device,
+-                               uint32_t time, wl_fixed_t x_w, wl_fixed_t y_w)
++static void data_device_drop(void *data, struct wl_data_device *device)
+ {
++    if (drag.format)
++    {
++        pthread_mutex_lock(&drop_lock);
++        if (drop_fd >= 0) close(drop_fd);
++        drop_fd = wayland_data_offer_get_import_fd(drag.offer, drag.format->mime_type);
++        drop_target = drag.hwnd;
++        drop_pt = drag.pt;
++        drop_format = drag.format;
++        if (drop_fd >= 0 && !NtUserPostMessage(drop_target, WM_WAYLAND_DROP, 0, 0))
++        {
++            close(drop_fd);
++            drop_fd = -1;
++        }
++        pthread_mutex_unlock(&drop_lock);
++    }
++    data_device_leave(data, device);
+ }
+ 
+-static void data_device_drop(void *data, struct wl_data_device *wl_data_device)
++void wayland_receive_drop(HWND hwnd)
+ {
++    struct wayland_win_data *data;
++    struct data_device_format *format;
++    struct format_entry *entry;
++    size_t size, total;
++    int fd;
++    POINT pt;
++    void *payload;
++
++    pthread_mutex_lock(&drop_lock);
++    fd = drop_target == hwnd ? drop_fd : -1;
++    if (fd >= 0) drop_fd = -1;
++    pt = drop_pt;
++    format = drop_format;
++    pthread_mutex_unlock(&drop_lock);
++    if (fd < 0) return;
++    payload = import_format(fd, format, &size);
++    close(fd);
++    if (!payload) return;
++    if (!(data = wayland_win_data_get(hwnd))) goto done;
++    if (!data->wayland_surface)
++    {
++        wayland_win_data_release(data);
++        goto done;
++    }
++    pt = map_point_from_surface(data->wayland_surface, pt);
++    pt.x += data->wayland_surface->window.rect.left;
++    pt.y += data->wayland_surface->window.rect.top;
++    wayland_win_data_release(data);
++
++    total = (FIELD_OFFSET(struct format_entry, data[size]) + 7) & ~7;
++    if (!(entry = calloc(1, total))) goto done;
++    entry->format = format->clipboard_format;
++    entry->size = size;
++    memcpy(entry->data, payload, size);
++    NtUserMessageCall(0, WINE_DRAG_DROP_ENTER, total, (LPARAM)entry, NULL, NtUserDragDropCall, FALSE);
++    if (NtUserMessageCall(hwnd, WINE_DRAG_DROP_DRAG, MAKELONG(pt.x,pt.y), DROPEFFECT_COPY, NULL, NtUserDragDropCall, FALSE))
++        NtUserMessageCall(hwnd, WINE_DRAG_DROP_DROP, 0, 0, NULL, NtUserDragDropCall, FALSE);
++    else
++        NtUserMessageCall(0, WINE_DRAG_DROP_LEAVE, 0, 0, NULL, NtUserDragDropCall, FALSE);
++    free(entry);
++done:
++    free(payload);
+ }
+ 
+ static void data_device_selection(void *data, struct wl_data_device *wl_data_device,
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1cb525b213eacc7cb9ea7b98d97ca86a3e6e51d0..1925beeb32cd8289ab5bdaa91da8fcc84a9ae969 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -59,6 +59,7 @@
+  *          Globals
+  */
+ 
++void wayland_receive_drop(HWND hwnd);
+ extern char *process_name;
+ extern struct wayland process_wayland;
+ 
+@@ -70,6 +71,7 @@ enum wayland_window_message
+ {
+     WM_WAYLAND_INIT_DISPLAY_DEVICES = WM_WINE_FIRST_DRIVER_MSG,
+     WM_WAYLAND_CONFIGURE,
++    WM_WAYLAND_DROP,
+     WM_WAYLAND_SET_FOREGROUND,
+ };
+ 
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 270fdfb40e6d75418ee19ed6a608cadbccd40abc..a88364c49a91925cbbc4dc7623df65c3e01fa270 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -620,6 +620,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_INIT_DISPLAY_DEVICES:
+         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
+         return 0;
++    case WM_WAYLAND_DROP:
++        wayland_receive_drop(hwnd);
++        return 0;
+     case WM_WAYLAND_CONFIGURE:
+         wayland_configure_window(hwnd);
+         return 0;

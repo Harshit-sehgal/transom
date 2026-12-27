@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# fetch-stable DEST. Pin the reference build independently of the candidate.
+# An offline copy must match exactly the same published SHA256SUMS entry.
+set -euo pipefail
+dest=${1:?usage: fetch-stable DEST}
+version=0.2.2
+name=transom-runtime-$version-x86_64.tar.zst
+sha=415bb3a1fc7081897d4c614101432befb5bfa92e2259d09dd528c7a5a9ad6936
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if [ -n "${TRANSOM_STABLE_ARCHIVE:-}" ]; then
+  cp "$TRANSOM_STABLE_ARCHIVE" "$tmp/$name"
+else
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 600 \
+    "https://github.com/Harshit-sehgal/transom/releases/download/v$version/$name" -o "$tmp/$name"
+fi
+(cd "$tmp" && printf '%s  %s\n' "$sha" "$name" | sha256sum -c -)
+mkdir "$dest"
+zstd -dc --long=27 "$tmp/$name" | tar -x -C "$dest" --no-same-owner

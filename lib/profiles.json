@@ -5,7 +5,11 @@
     "url": "https://the.earth.li/~sgtatham/putty/0.83/w64/putty.exe",
     "sha256": "16cbe40fb24ce2d422afddb5a90a5801ced32ef52c22c2fc77b25a90837f28ad",
     "window": "PuTTY Configuration",
-    "portable": true
+    "mode": "portable",
+    "steps": [
+      "isolation",
+      "migration"
+    ]
   },
   "7zip": {
     "id": "7zip.7zip",
@@ -13,6 +17,365 @@
     "url": "https://www.7-zip.org/a/7z2606-x64.msi",
     "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
     "window": "7-Zip",
-    "portable": false
+    "mode": "msi",
+    "steps": [
+      "archive"
+    ]
+  },
+  "notepadpp": {
+    "id": "Notepad++.Notepad++",
+    "version": "8.8.8",
+    "url": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.8.8/npp.8.8.8.portable.x64.zip",
+    "sha256": "b8bc370b76653c194caf32450056030be580b9fa97348fb31b2e2e61ee8d2393",
+    "window": "Notepad++",
+    "mode": "zip",
+    "extended": true,
+    "steps": [
+      "edit_reopen"
+    ]
+  },
+  "sumatrapdf": {
+    "id": "SumatraPDF.SumatraPDF",
+    "version": "3.6.1",
+    "url": "https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip",
+    "sha256": "98b33a518d42986856d225064b0cd2d3643ecf78cbf84ab873d26cc51877a544",
+    "window": "SumatraPDF",
+    "mode": "zip",
+    "extended": true,
+    "steps": [
+      "pdf_render"
+    ]
+  },
+  "winmerge": {
+    "id": "WinMerge.WinMerge",
+    "version": "2.16.60.2",
+    "url": "https://github.com/WinMerge/winmerge/releases/download/v2.16.60.2/winmerge-2.16.60.2-x64-exe.zip",
+    "sha256": "efffb5e08fa0e4fa8035ea57dac811a2d23927063baa6e63998fa8b621b27934",
+    "window": "WinMerge",
+    "mode": "zip",
+    "expanded": true,
+    "steps": [
+      "compare"
+    ]
+  },
+  "vlc": {
+    "id": "VideoLAN.VLC",
+    "version": "3.0.24",
+    "url": "https://download.videolan.org/pub/vlc/3.0.24/win64/vlc-3.0.24-win64.zip",
+    "sha256": "fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323",
+    "window": "VLC media player",
+    "mode": "zip",
+    "expanded": true,
+    "steps": [
+      "playback"
+    ]
+  },
+  "keepass": {
+    "id": "DominikReichl.KeePass",
+    "version": "2.62",
+    "url": "https://downloads.sourceforge.net/project/keepass/KeePass%202.x/2.62/KeePass-2.62.zip",
+    "sha256": "49b008e4ca9e9db9cb22e1173ec0f7676235b5309d7b47213cf81010cd1bbeed",
+    "window": "KeePass",
+    "mode": "zip",
+    "expanded": true,
+    "steps": [
+      "database"
+    ]
+  },
+  "libreoffice": {
+    "id": "TheDocumentFoundation.LibreOffice",
+    "version": "26.8.4",
+    "url": "https://download.documentfoundation.org/libreoffice/stable/26.8.4/win/x86_64/LibreOffice_26.8.4_Win_x86-64.msi",
+    "sha256": "ee44cbdb322e78eb730ccc4f6a3363443f71918b8ac7970dd3297a44da4588db",
+    "window": "LibreOffice",
+    "mode": "msi",
+    "expanded": true,
+    "steps": [
+      "writer"
+    ]
+  },
+  "sd": {
+    "id": "chmln.sd",
+    "version": "1.1.0",
+    "url": "https://github.com/chmln/sd/releases/download/v1.1.0/sd-v1.1.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "59837c2e7c911099aca1cc46b663bcdc5a949fd3e9fbbaf34fc73e5d5d71007c",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "sd-v1.1.0-x86_64-pc-windows-msvc/sd.exe"
+  },
+  "eza": {
+    "id": "eza-community.eza",
+    "version": "0.23.5",
+    "url": "https://github.com/eza-community/eza/releases/download/v0.23.5/eza.exe_x86_64-pc-windows-gnu.zip",
+    "sha256": "c830638c844a5b89d39ba662b5549903a71fa539018e813880f5b8afa77bac2e",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "eza.exe"
+  },
+  "shellcheck": {
+    "id": "koalaman.shellcheck",
+    "version": "0.12.0",
+    "url": "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.zip",
+    "sha256": "42c9b96f4fe8a066c2895af28eb6ddfc95cc90ec17d0b7ddb8ced40237418507",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "shellcheck.exe"
+  },
+  "difftastic": {
+    "id": "Wilfred.difftastic",
+    "version": "0.72.0",
+    "url": "https://github.com/Wilfred/difftastic/releases/download/0.72.0/difft-0.72.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "7b6295a9a433ba79978b02ad4b4b27f955423b8eb379927409b9ff4e5156379e",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "difft.exe"
+  },
+  "just": {
+    "id": "Casey.Just",
+    "version": "1.60.0",
+    "url": "https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "a23fd42ff359286f4e5144c95d577c5dcda5f8ad4087c0c57ed03178c71adec0",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "just.exe"
+  },
+  "bat": {
+    "id": "sharkdp.bat",
+    "version": "0.27.0",
+    "url": "https://github.com/sharkdp/bat/releases/download/v0.27.0/bat-v0.27.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "3c0b0a9765bd4679de82a1f2772c522025eea5a1de5f7b97c6fa119c25721b1b",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "bat-v0.27.0-x86_64-pc-windows-msvc/bat.exe"
+  },
+  "ripgrep": {
+    "id": "BurntSushi.ripgrep.MSVC",
+    "version": "16.0.0",
+    "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip",
+    "sha256": "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "ripgrep-16.0.0-x86_64-pc-windows-msvc/rg.exe"
+  },
+  "fd": {
+    "id": "sharkdp.fd",
+    "version": "10.5.2",
+    "url": "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-pc-windows-msvc.zip",
+    "sha256": "7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "fd-v10.5.2-x86_64-pc-windows-msvc/fd.exe"
+  },
+  "lz4": {
+    "id": "LZ4.LZ4",
+    "version": "1.12.0",
+    "url": "https://github.com/lz4/lz4/releases/download/v1.12.0/lz4_win64_v1_12_0.zip",
+    "sha256": "afd1c07c5ee0affedcd5b5e91f77b896797daaaac259480205bdbb7199179496",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "lz4.exe"
+  },
+  "zstd": {
+    "id": "Meta.Zstandard",
+    "version": "1.6.0",
+    "url": "https://github.com/meta/zstd/releases/download/v1.6.0/zstd-v1.6.0-win64.zip",
+    "sha256": "d1b4337932739f4dca65c9e98517d1dc6724d6f378dfff2ebb0ead81b9e6d4f2",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "zstd-v1.6.0-win64/zstd.exe"
+  },
+  "jq": {
+    "id": "jqlang.jq",
+    "version": "1.8.2",
+    "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-windows-amd64.exe",
+    "sha256": "a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627",
+    "mode": "portable",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "jq.exe"
+  },
+  "yq": {
+    "id": "MikeFarah.yq",
+    "version": "4.55.1",
+    "url": "https://github.com/mikefarah/yq/releases/download/v4.55.1/yq_windows_amd64.exe",
+    "sha256": "a9d709afb70d6ac5dc1a4e710560158c856b62041ca2759aa7fdb2b1f8929878",
+    "mode": "portable",
+    "matrix": true,
+    "steps": [
+      "command"
+    ],
+    "tool": "yq.exe"
+  },
+  "heidisql": {
+    "id": "HeidiSQL.HeidiSQL",
+    "version": "12.23",
+    "url": "https://github.com/HeidiSQL/HeidiSQL/releases/download/v12.23/HeidiSQL_12.23_64_Portable.zip",
+    "sha256": "15f4967e4db2bfdc35542fb60e65b9766e588097b800776476755752363f413e",
+    "window": "HeidiSQL",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
+  },
+  "libresprite": {
+    "id": "LibreSprite.LibreSprite",
+    "version": "1.3",
+    "url": "https://github.com/LibreSprite/LibreSprite/releases/download/v1.3/libresprite-v1.3-windows-x86_64.zip",
+    "sha256": "8408d2f962121948e9fbee053756b5e1e7e88d6d645120574d13fca66d475874",
+    "window": "LibreSprite",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "document"
+    ]
+  },
+  "caesium": {
+    "id": "SaeraSoft.CaesiumImageCompressor",
+    "version": "2.8.5",
+    "url": "https://github.com/Lymphatus/caesium-image-compressor/releases/download/v2.8.5/caesium-image-compressor-2.8.5-win-portable.zip",
+    "sha256": "44417dfe07725e84ad8b173185d56e66def50a653e6c05216c47f7b6f6493839",
+    "window": "Caesium",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
+  },
+  "litexl": {
+    "id": "lite-xl.lite-xl",
+    "version": "2.1.8",
+    "url": "https://github.com/lite-xl/lite-xl/releases/download/v2.1.8/lite-xl-v2.1.8-windows-x86_64.zip",
+    "sha256": "de4983f8f537e3876d0c326423537914b576b6970e35b9c9cc62eafe72719ec2",
+    "window": "Lite XL",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "document"
+    ]
+  },
+  "notepad4": {
+    "id": "zufuliu.notepad4",
+    "version": "26.12r6496",
+    "url": "https://github.com/zufuliu/notepad4/releases/download/v26.12r6496/Notepad4_en_x64_v26.12r6496.zip",
+    "sha256": "05985dc64976094218c95cfe34f416e9024e998a7e2fbb069204ac75f46d11a7",
+    "window": "Notepad4",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
+  },
+  "bowpad": {
+    "id": "StefansTools.BowPad",
+    "version": "2.9.6",
+    "url": "https://github.com/stefankueng/BowPad/releases/download/2.9.6/BowPad64-2.9.6-portable.zip",
+    "sha256": "69705615176366cfdb6df45c75733b9c69abde67b7f44c40e12c274cb3db9465",
+    "window": "BowPad",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "document"
+    ]
+  },
+  "gvim": {
+    "id": "vim.vim",
+    "version": "9.2.1600",
+    "url": "https://github.com/vim/vim-win32-installer/releases/download/v9.2.1600/gvim_9.2.1600_x64.zip",
+    "sha256": "0e478f35349cf40d55eda9f5e44722aab89af6dc65b99ec796ed343ab8337bd9",
+    "window": "GVIM",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "document"
+    ]
+  },
+  "grepwin": {
+    "id": "StefansTools.grepWin",
+    "version": "2.1.12",
+    "url": "https://github.com/stefankueng/grepWin/releases/download/2.1.12/grepWin-x64-2.1.12_portable.zip",
+    "sha256": "55f0352144d67ae03c6f24db642d080c895833593b25b900339bc92a5b4d7234",
+    "window": "grepWin",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
+  },
+  "windirstat": {
+    "id": "WinDirStat.WinDirStat",
+    "version": "2.9.3",
+    "url": "https://github.com/windirstat/windirstat/releases/download/release/v2.9.3/WinDirStat.zip",
+    "sha256": "c980fee14389eb3a160415b0a07361900f3630f232501884863fec40f369a4a4",
+    "window": "WinDirStat",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
+  },
+  "doublecmd": {
+    "id": "DoubleCommander.DoubleCommander",
+    "version": "1.2.13",
+    "url": "https://github.com/doublecmd/doublecmd/releases/download/v1.2.13/doublecmd-1.2.13.x86_64-win64.zip",
+    "sha256": "821734f192078c4cb0c65fc08bf2b40d5fa2dfc7d0ae256b6f127f1eada01be1",
+    "window": "Double Commander",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
+  },
+  "peazip": {
+    "id": "Giorgiotani.Peazip",
+    "version": "11.5.0",
+    "url": "https://github.com/peazip/PeaZip/releases/download/11.5.0/peazip_portable-11.5.0.WIN64.zip",
+    "sha256": "b9e438e3c1b252a57407fce4abc08d3b398b25c4ad8825fd09867ba9967d5c20",
+    "window": "PeaZip",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
+  },
+  "sqlitebrowser": {
+    "id": "DBBrowserForSQLite.DBBrowserForSQLite",
+    "version": "3.13.1",
+    "url": "https://github.com/sqlitebrowser/sqlitebrowser/releases/download/v3.13.1/DB.Browser.for.SQLite-v3.13.1-win64.zip",
+    "sha256": "22375e275ec42d96de1d3b8e9ea4ed86d2a3505c4d0ffcbd1af67aa4003e5e4d",
+    "window": "DB Browser for SQLite",
+    "mode": "zip",
+    "matrix": true,
+    "steps": [
+      "document"
+    ]
+  },
+  "autohotkey": {
+    "id": "AutoHotkey.AutoHotkey",
+    "version": "2.0.35",
+    "url": "https://github.com/AutoHotkey/AutoHotkey/releases/download/v2.0.35/AutoHotkey_2.0.35.zip",
+    "sha256": "d7f5b40cfadcdab20cf3f1534d0a27bc7cc1a269731e4c4dad8525ca018f1e45",
+    "window": "Transom dialog",
+    "mode": "zip",
+    "matrix": true,
+    "steps": []
   }
 }

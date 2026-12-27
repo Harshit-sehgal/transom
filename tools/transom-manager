@@ -1,0 +1,847 @@
+#!/usr/bin/python3 -I
+"""Optional GTK4 manager. All operations go through the packaged Transom CLI."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+
+INSTALLERS = ('.exe', '.msi', '.zip', '.msix', '.appx', '.msixbundle', '.appxbundle')
+ARCHIVE = '.transom.tar.gz'
+APP_NAME = re.compile('[a-z0-9][a-z0-9_-]{0,39}')
+RUNTIME_ID = re.compile('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}')
+LAUNCHER = Path(__file__).resolve().parents[1] / 'transom'
+SECTIONS = {'Desktop': ('desktop', 'show'), 'Permissions': ('permissions', 'show'),
+            'Compatibility profile': ('profile', 'show'), 'Diagnostics': ('diagnose',)}
+DESKTOP = {
+    'display': ('Display', ('auto', 'x11', 'wayland')),
+    'file_picker': ('File picker', ('auto', 'wine', 'native')),
+    'theme': ('Theme', ('system', 'light', 'dark', 'off')),
+    'scaling': ('Scale', ('system', '100', '125', '150', '175', '200')),
+    'window_identity': ('Window grouping', ('off', 'on')),
+    'tray': ('Tray integration', ('off', 'on')),
+}
+PERMISSIONS = {
+    'downloads': ('Downloads', (False, 'ro', 'rw')),
+    'network': ('Network', (False, True)),
+    'notifications': ('Notifications', (False, True)),
+    'camera': ('Camera', (False, True)),
+    'microphone': ('Microphone', (False, True)),
+    'printers': ('Printers', (False, True)),
+}
+LABELS = {False: 'Denied', True: 'Allowed', 'ro': 'Read only', 'rw': 'Read and write',
+          'auto': 'Automatic', 'x11': 'X11', 'wine': 'Wine', 'native': 'Linux portal',
+          'system': 'System default', None: 'Unavailable'}
+
+
+def label(value):
+    return LABELS.get(value, str(value) + '%' if str(value).isdigit() else str(value).capitalize())
+
+
+def check_name(name):
+    if not isinstance(name, str) or not APP_NAME.fullmatch(name):
+        raise RuntimeError('Unexpected app identifier from Transom.')
+
+
+def invoke(*args, timeout=20):
+    try:
+        p = subprocess.run([LAUNCHER, *args], capture_output=True, text=True, errors='replace', timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('Transom timed out. Refresh to check the current state.') from exc
+    except OSError as exc:
+        raise RuntimeError(f'Could not start Transom. {exc}') from exc
+    if args == ('doctor',) and p.returncode == 1 and any(line.startswith('FAIL ') for line in p.stdout.splitlines()):
+        return p.stdout
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip()[-500:] or 'Transom could not complete the request.')
+    return p.stdout
+
+
+def query(*args):
+    try:
+        return json.loads(invoke(*args))
+    except ValueError as exc:
+        raise RuntimeError('Unexpected response from Transom.') from exc
+
+
+def apps():
+    items = query('list', '--json')
+    if not isinstance(items, list):
+        raise RuntimeError('Unexpected app list from Transom.')
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get('title'), str):
+            raise RuntimeError('Unexpected app list from Transom.')
+        check_name(item.get('name'))
+    return sorted(items, key=lambda item: item['title'].casefold())
+
+
+def read(name, section):
+    return checked(name, section, query(*SECTIONS[section], name))
+
+
+def checked(name, section, info):
+    if not isinstance(info, dict):
+        raise RuntimeError('Unexpected response from Transom.')
+    if section == 'Permissions' and (not isinstance(info.get('share', []), list)
+                                     or not all(isinstance(p, str) for p in info.get('share', []))):
+        raise RuntimeError('Transom returned invalid shared folders.')
+    if section == 'Desktop' and not isinstance(info.get('effective', {}), dict):
+        raise RuntimeError('Transom returned invalid desktop settings.')
+    if section == 'Desktop':
+        for field in ('mime', 'supported_mime'):
+            if not isinstance(info.get(field, []), list) or not all(isinstance(t, str) for t in info.get(field, [])):
+                raise RuntimeError('Transom returned invalid file associations.')
+    if section == 'Compatibility profile' and info.get('match'):
+        if (not isinstance(info['match'], dict) or not {'id', 'version'} <= info['match'].keys()
+                or not isinstance(info.get('enabled'), bool) or not isinstance(info.get('defaults'), dict)
+                or not isinstance(info.get('overridden'), list)):
+            raise RuntimeError('Transom returned invalid profile settings.')
+    if section == 'Diagnostics':
+        if info.get('app') != name or not isinstance(info.get('issues'), list):
+            raise RuntimeError('App identity changed. Refresh the app list.')
+        info.pop('profile', None)
+        info.pop('app')
+    return info
+
+
+def describe(name):
+    check_name(name)
+    snapshot = query('inspect', name)
+    if not isinstance(snapshot, dict):
+        raise RuntimeError('Unexpected app inspection response.')
+    sections = {}
+    for title, field in [('Desktop', 'desktop'), ('Permissions', 'permissions'),
+                         ('Compatibility profile', 'profile'), ('Diagnostics', 'diagnostics')]:
+        try:
+            sections[title] = checked(name, title, snapshot.get(field))
+        except RuntimeError as exc:
+            sections[title] = {'unavailable': str(exc)}
+    runtime = snapshot.get('runtime')
+    if (isinstance(runtime, dict) and isinstance(runtime.get('selection'), str)
+            and RUNTIME_ID.fullmatch(runtime['selection'])
+            and all(isinstance(runtime.get(key), bool) for key in ('rollback', 'pending'))):
+        sections['Runtime'] = runtime
+    return sections
+
+
+def transfer(action, name, path, portable=False):
+    """Always pass a local path and explicit app identifier. The CLI owns the files."""
+    check_name(name)
+    if not isinstance(path, str) or not Path(path).is_absolute() or not path.isprintable():
+        raise RuntimeError('Choose a local file with a printable path.')
+    suffix = Path(path).suffix.lower()
+    if portable and (action != 'install' or suffix != '.exe'):
+        raise RuntimeError('Portable mode requires an EXE file.')
+    if action == 'install' and suffix in INSTALLERS:
+        options = ['--portable'] if portable else []
+        args = ['install', '--name', name, *options, path]
+    elif action in ('backup', 'restore'):
+        args = [action, name, path]
+    else:
+        raise RuntimeError('Unsupported file or action.')
+    # Installers can wait for user input. Never kill a file transfer on the short query timeout.
+    output = invoke(*args, timeout=None)
+    if action != 'install':
+        try:
+            data = json.loads(output)
+        except ValueError as exc:
+            raise RuntimeError('Transfer could not be confirmed. Check the app and archive.') from exc
+        if data != {'app': name, 'path': str(Path(path)), 'action': action}:
+            raise RuntimeError('Transfer could not be confirmed. Check the app and archive.')
+    if action != 'backup' and not any(item['name'] == name for item in apps()):
+        raise RuntimeError('App could not be confirmed. Refresh to check the result.')
+
+
+def runtime_results(health):
+    """Ignore malformed reports. Evidence is advisory and never drives the runtime picker."""
+    rows = health.get('tested_runtimes')
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ident, desktop, tested, build = (row.get(key) for key in ('id', 'desktop', 'tested', 'build'))
+        if (not isinstance(ident, str) or not RUNTIME_ID.fullmatch(ident)
+                or not isinstance(desktop, str) or not desktop.isprintable()
+                or type(tested) is not int or not 0 < tested < 10**10
+                or not isinstance(build, str) or not re.fullmatch('[a-f0-9]{64}', build)):
+            continue
+        date = time.strftime('%Y-%m-%d', time.gmtime(tested))
+        yield f'{ident} · {desktop} · {date} · build {build[:12]}'
+
+
+def runtime_choices():
+    entries = query('runtime', 'list', '--json')
+    if not isinstance(entries, list):
+        raise RuntimeError('Unexpected runtime list.')
+    choices = []
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get('id'), str)
+                or not RUNTIME_ID.fullmatch(entry['id']) or 'build' not in entry):
+            raise RuntimeError('Unexpected runtime details.')
+        if entry['build']:
+            choices.append(entry['id'])
+    return choices
+
+
+def switch_runtime(name, previous, action, target=None):
+    check_name(name)
+    current = describe(name).get('Runtime')
+    if not current or current != previous:
+        raise RuntimeError('Runtime settings changed. Refresh and review them again.')
+    if action == 'use' and not current['pending'] and not current['rollback']:
+        if target not in runtime_choices() or target == current['selection']:
+            raise RuntimeError('Choose an available replacement runtime.')
+        args = [action, name, target]
+    elif action == 'rollback' and current['rollback'] and not current['pending']:
+        args = [action, name]
+    elif action == 'recover' and current['pending']:
+        args = [action, name]
+    else:
+        raise RuntimeError('Unsupported runtime action.')
+    invoke('runtime', *args, timeout=None)
+    updated = describe(name).get('Runtime')
+    if not updated or updated['pending'] or (action == 'use' and updated['selection'] != target):
+        raise RuntimeError('Runtime change could not be confirmed. Review Health.')
+
+
+def change(name, section, key, old, value):
+    """Construct one allowlisted command. Recheck the target after confirmation."""
+    check_name(name)
+    if section == 'Desktop' and key in DESKTOP and value in DESKTOP[key][1]:
+        args = ('desktop', 'set', name, key, value)
+    elif section == 'Desktop' and key == 'autostart' and isinstance(value, bool):
+        args = ('autostart', 'enable' if value else 'disable', name)
+    elif section == 'Desktop' and key == 'mime' and isinstance(value, str) and isinstance(old, list):
+        args = ('desktop', 'dissociate' if value in old else 'associate', name, value)
+    elif section == 'Permissions' and key in PERMISSIONS and value in PERMISSIONS[key][1]:
+        action = {False: 'deny', True: 'allow', 'rw': 'allow', 'ro': 'read-only'}[value]
+        args = ('permissions', action, name, key)
+    elif section == 'Permissions' and key == 'share' and isinstance(value, str) and Path(value).is_absolute():
+        args = ('permissions', 'revoke' if value in old else 'grant', name, value)
+    elif section == 'Compatibility profile' and key == 'enabled' and isinstance(value, bool):
+        args = ('profile', 'apply' if value else 'disable', name)
+    elif section == 'Diagnostics' and key == 'missing_launchers' and value == 0:
+        args = ('repair', name)
+    else:
+        raise RuntimeError('Unsupported setting.')
+    health = read(name, 'Diagnostics')
+    if health['issues']:
+        raise RuntimeError('Close the app and resolve the issues under Health first.')
+    current = health if section == 'Diagnostics' else read(name, section)
+    if key not in current or current[key] != old:
+        raise RuntimeError('This setting changed elsewhere. Refresh before trying again.')
+    if key == 'mime' and value not in current.get('supported_mime', []):
+        raise RuntimeError('Transom does not support this file type.')
+    invoke(*args)
+    updated = read(name, section)
+    if key in ('share', 'mime'):
+        matched = (value in updated.get(key, [])) != (value in old)
+    else:
+        matched = updated.get(key) == value
+    if not matched:
+        raise RuntimeError('Transom could not verify this change. Refresh and check the setting.')
+
+
+def launch(name, finished=None):
+    check_name(name)
+    process = subprocess.Popen([LAUNCHER, 'run', name], start_new_session=True)
+
+    def monitor():
+        status = process.wait()
+        if finished:
+            finished(status)
+    threading.Thread(target=monitor, daemon=True).start()
+
+
+def activate(application, Gtk, GLib):
+    if application.get_active_window():
+        application.get_active_window().present()
+        return
+    vertical = Gtk.Orientation.VERTICAL
+    window = Gtk.ApplicationWindow(application=application, title='Transom', default_width=890, default_height=660)
+    header = Gtk.HeaderBar()
+    refresh = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Refresh apps and settings', name='refresh')
+    run = Gtk.Button(label='Run', sensitive=False)
+    run.add_css_class('suggested-action')
+    spinner = Gtk.Spinner()
+    header.pack_start(refresh)
+    header.pack_end(run)
+    header.pack_end(spinner)
+    window.set_titlebar(header)
+
+    def text(value, style=None, **kwargs):
+        widget = Gtk.Label(label=value, xalign=0, wrap=True, wrap_mode=2, **kwargs)
+        if style:
+            widget.add_css_class(style)
+        return widget
+
+    def column(margin):
+        return Gtk.Box(orientation=vertical, spacing=12, margin_start=margin, margin_end=margin,
+                       margin_top=margin, margin_bottom=margin)
+
+    layout = Gtk.Box()
+    sidebar = column(12)
+    search = Gtk.SearchEntry(placeholder_text='Search apps', width_chars=18)
+    listing = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+    listing.add_css_class('navigation-sidebar')
+    listing.set_placeholder(text('No matching apps', 'dim-label'))
+    install = Gtk.Button(label='Install from file…', name='install')
+    restore = Gtk.Button(label='Restore backup…', name='restore')
+    checks = Gtk.Button(label='System checks', name='doctor')
+    sidebar.append(install)
+    sidebar.append(restore)
+    sidebar.append(search)
+    sidebar.append(Gtk.ScrolledWindow(child=listing, vexpand=True, min_content_width=205,
+                                     hscrollbar_policy=Gtk.PolicyType.NEVER))
+    sidebar.append(checks)
+    main = column(18)
+    main.set_hexpand(True)
+    title = text('Windows apps', 'title-1')
+    status = text('Loading apps…', name='status')
+    stack = Gtk.Stack(vexpand=True)
+    switcher = Gtk.StackSwitcher(stack=stack, halign=Gtk.Align.CENTER)
+    pages = {}
+    for page in ('Desktop', 'Open With', 'Permissions', 'Health'):
+        pages[page] = column(6)
+        stack.add_titled(Gtk.ScrolledWindow(child=pages[page], hscrollbar_policy=Gtk.PolicyType.NEVER), page, page)
+    welcome = column(8)
+    welcome.set_visible(False)
+    welcome.append(Gtk.Image(icon_name='application-x-executable-symbolic', pixel_size=56))
+    welcome.append(text('Add your first Windows app', 'title-2'))
+    welcome.append(text('Choose Install from file to run a trusted Windows installer or add a portable app. '
+                        'Use Restore backup if you already have a Transom backup.'))
+    welcome.append(text('After installation, review Permissions, choose file types under Open With '
+                        'and click Run. System checks can help if setup fails.'))
+    for child in (title, status, welcome, switcher, stack):
+        main.append(child)
+    for child in (sidebar, Gtk.Separator(orientation=vertical), main):
+        layout.append(child)
+    window.set_child(layout)
+    generation = 0
+    writing = False
+    selected = None
+    serial = threading.Lock()
+    loaded = False
+    notice = None
+
+    def feedback(message, error=False):
+        status.set_text(message)
+        if error:
+            status.add_css_class('error')
+        else:
+            status.remove_css_class('error')
+
+    def clear():
+        nonlocal loaded
+        loaded = False
+        welcome.set_visible(False)
+        stack.set_visible(False)
+        switcher.set_visible(False)
+        for page in pages.values():
+            while page.get_first_child():
+                page.remove(page.get_first_child())
+
+    def load(message, fetch, display, write=False):
+        nonlocal generation, writing
+        if writing:
+            return
+        generation += 1
+        token = generation
+        writing = write
+        feedback(message)
+        spinner.start()
+        sidebar.set_sensitive(not write)
+        refresh.set_sensitive(not write)
+        for control in (install, restore, checks):
+            control.set_sensitive(False)
+        stack.set_sensitive(False)
+        run.set_sensitive(False)
+
+        def done(data, error):
+            nonlocal writing
+            if token != generation:
+                return
+            writing = False
+            spinner.stop()
+            sidebar.set_sensitive(True)
+            refresh.set_sensitive(True)
+            for control in (install, restore, checks):
+                control.set_sensitive(True)
+            stack.set_sensitive(loaded)
+            run.set_sensitive(loaded)
+            if error:
+                feedback(error, True)
+            else:
+                display(data)
+
+        def worker():
+            with serial:
+                if token != generation:
+                    return
+                try:
+                    GLib.idle_add(done, fetch(), None)
+                except RuntimeError as exc:
+                    GLib.idle_add(done, None, str(exc))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def ask(title, message, action, accepted, controls=()):
+        token = generation
+        dialog = Gtk.MessageDialog(transient_for=window, modal=True, text=title,
+                                   secondary_text=message, destroy_with_parent=True)
+        dialog.add_button('Cancel', Gtk.ResponseType.CANCEL)
+        button = dialog.add_button(action, Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        for control in controls:
+            dialog.get_message_area().append(control)
+
+        def response(widget, result):
+            widget.destroy()
+            if result == Gtk.ResponseType.ACCEPT and token == generation:
+                accepted()
+
+        dialog.connect('response', response)
+        dialog.present()
+        return button
+
+    def confirm(section, key, old, value, description):
+        name = selected
+
+        def apply():
+            def save():
+                try:
+                    change(name, section, key, old, value)
+                    message = 'Launchers rebuilt.' if section == 'Diagnostics' else 'Saved. Changes apply on the next launch.'
+                    return describe(name), message, False
+                except RuntimeError as exc:
+                    return describe(name), str(exc), True
+            load('Applying change…', save, lambda result: render(*result), write=True)
+
+        ask(f'Change {name}?', description, 'Apply', apply)
+
+    def choose_path(title, action, callback, filename=None, installer=False):
+        token = generation
+        chooser = Gtk.FileChooserNative(title=title, transient_for=window, modal=True,
+                                        action=action, accept_label='Choose')
+        if filename:
+            chooser.set_current_name(filename)
+        if installer:
+            supported = Gtk.FileFilter()
+            supported.set_name('Windows installers and apps')
+            for suffix in INSTALLERS:
+                supported.add_suffix(suffix[1:])
+            chooser.add_filter(supported)
+        # Native dialogs aren't child windows and must stay alive until response.
+        window.file_dialog = chooser
+
+        def chosen(widget, result):
+            file = widget.get_file()
+            widget.destroy()
+            window.file_dialog = None
+            if result != Gtk.ResponseType.ACCEPT or token != generation:
+                return
+            path = file.get_path() if file else None
+            if not path or not path.isprintable():
+                feedback('Choose a local path without control characters.', True)
+                return
+            callback(path)
+        chooser.connect('response', chosen)
+        chooser.show()
+
+    def folder(old):
+        def selected_folder(path):
+            if path in old:
+                feedback('That folder is already shared.')
+                return
+            confirm('Permissions', 'share', old, path,
+                    f'Allow this app to read, change and delete files throughout this folder?\n\n{path}')
+        choose_path('Share a folder', Gtk.FileChooserAction.SELECT_FOLDER, selected_folder)
+
+    def file_action(action):
+        name = selected
+        backup = action == 'backup'
+        title, progress, finished = {
+            'backup': ('Back up', 'Writing backup…', 'Backup saved.'),
+            'restore': ('Restore', 'Restoring backup…', 'App restored.'),
+            'install': ('Install', 'Installing… Finish setup and close any windows the installer opens.', 'App installed.'),
+        }[action]
+
+        def review(path):
+            file = Path(path)
+            if backup:
+                message = (f'Back up {name} to a new file? Keep it private. It may contain sign-ins and '
+                           'personal data. Shared folders and previous runtime snapshots are excluded.')
+            elif action == 'restore':
+                message = ('Restore only your own trusted backups from this Transom installation. '
+                           'They contain executable code, data and permissions. Enter the original app name. '
+                           'Existing apps cannot be overwritten.')
+            else:
+                message = ('Only install software you trust. Review access under Permissions before running the app. '
+                           'If setup opens the app, close it to finish the installation.')
+            controls = []
+            portable = Gtk.CheckButton(label='Portable app (skip setup)')
+            if not backup:
+                suggestion = (re.sub('[^a-z0-9]+', '-', file.stem.lower())[:40].strip('-') if action == 'install'
+                              else file.name.removesuffix(ARCHIVE) if file.name.endswith(ARCHIVE) else '')
+                entry = Gtk.Entry(text=suggestion, placeholder_text='App name')
+                controls.extend([text('App name · 1–40 lowercase letters, digits, underscores or dashes. Start with a letter or digit.'),
+                                 entry])
+                if action == 'install' and file.suffix.lower() == '.exe':
+                    controls.append(portable)
+
+            def accept():
+                app_id = name if backup else entry.get_text()
+                is_portable = portable.get_active()
+
+                def execute():
+                    try:
+                        transfer(action, app_id, path, is_portable)
+                        return finished, False
+                    except RuntimeError as exc:
+                        return str(exc), True
+
+                def complete(result):
+                    message, error = result
+                    if not error and not backup:
+                        search.set_text('')
+                    reload(preferred=name if error else app_id, message=message, error=error)
+                load(progress, execute, complete, write=True)
+
+            button = ask(f'{title} app?', f'{message}\n\n{path}', title, accept, controls)
+            if not backup:
+                def validate(*_):
+                    button.set_sensitive(bool(APP_NAME.fullmatch(entry.get_text())))
+                entry.connect('changed', validate)
+                validate()
+
+        choose_path(f'{title} app', Gtk.FileChooserAction.SAVE if backup else Gtk.FileChooserAction.OPEN,
+                    review, name + ARCHIVE if backup else None, installer=action == 'install')
+
+    def report(caption, *args):
+        def show(result):
+            dialog = Gtk.Window(title=caption, transient_for=window, modal=True, destroy_with_parent=True,
+                                default_width=660, default_height=480)
+            body = column(18)
+            body.append(text(caption, 'title-3'))
+            if args[0] == 'logs':
+                body.append(text('This log may contain private paths or app data. Review it before sharing.'))
+            area = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            area.get_buffer().set_text(result[-32000:])
+            body.append(Gtk.ScrolledWindow(child=area, vexpand=True))
+            close = Gtk.Button(label='Close', halign=Gtk.Align.END)
+            close.connect('clicked', lambda *_: dialog.destroy())
+            body.append(close)
+            dialog.set_child(body)
+            dialog.present()
+            feedback('Report loaded.')
+        load('Reading report…', lambda: invoke(*args), show)
+
+    def runtime_controls(page, runtime, editable):
+        name = selected
+        page.append(text('Wine runtime', 'title-3'))
+        page.append(text(f'Current runtime · {runtime["selection"]}'))
+
+        def review(action, target=None):
+            button, explanation = {
+                'recover': ('Recover', 'Finish the interrupted runtime change. Close the app first.'),
+                'rollback': ('Roll back', 'Swap the current and previous Windows environments. Files saved inside '
+                             'the current Windows drive stay in the other snapshot until you swap back.'),
+                'use': ('Switch', f'Migrate a copy of the Windows environment to {target}. '
+                        'Keep enough space for both copies and back up your app first.'),
+            }[action]
+
+            def accept():
+                def apply():
+                    try:
+                        switch_runtime(name, runtime, action, target)
+                        return describe(name), 'Runtime settings updated.', False
+                    except RuntimeError as exc:
+                        return describe(name), str(exc), True
+                load('Updating runtime…', apply, lambda data: render(*data), write=True)
+            ask(f'{button} runtime for {name}?', explanation, button, accept)
+
+        if runtime['pending']:
+            recover = Gtk.Button(label='Recover…', name='recover')
+            recover.connect('clicked', lambda *_: review('recover'))
+            row(page, 'Interrupted runtime change', recover)
+        elif runtime['rollback']:
+            rollback = Gtk.Button(label='Roll back…', sensitive=editable, name='rollback')
+            rollback.connect('clicked', lambda *_: review('rollback'))
+            row(page, 'Previous environment available', rollback)
+        else:
+            def populate(choices):
+                available = [item for item in choices if item != runtime['selection']]
+                if not available:
+                    feedback('No other runtime is installed. Add a trusted build with transom runtime add ID DIRECTORY.')
+                    return
+                feedback('Choose a runtime to review migration.')
+                choose.set_visible(False)
+                picker = Gtk.DropDown.new_from_strings(available)
+                apply = Gtk.Button(label='Review…')
+                apply.connect('clicked', lambda *_: review('use', picker.get_selected_item().get_string()))
+                line = Gtk.Box(spacing=8)
+                line.append(picker)
+                line.append(apply)
+                page.append(line)
+
+            choose = Gtk.Button(label='Choose runtime…', sensitive=editable, name='runtimes')
+            choose.connect('clicked', lambda *_: load('Reading installed runtimes…', runtime_choices, populate))
+            page.append(choose)
+
+    def row(page, title, control):
+        box = Gtk.Box(spacing=10)
+        box.append(text(title, hexpand=True))
+        box.append(control)
+        page.append(box)
+
+    def choice(section, key, old, options, editable):
+        caption, values = options
+        if old not in values:
+            pages[section].append(text(f'{caption} has an unsupported value.'))
+            return
+        picker = Gtk.DropDown.new_from_strings([label(v) for v in values])
+        picker.set_name(key)
+        picker.set_selected(values.index(old))
+        picker.set_sensitive(editable)
+        picker.set_tooltip_text(caption)
+
+        def choose(widget, *_):
+            index = widget.get_selected()
+            if index >= len(values) or values[index] == old:
+                return
+            widget.set_selected(values.index(old))
+            value = values[index]
+            message = f'{caption} will change from {label(old)} to {label(value)}.'
+            if section == 'Permissions' and value and not (old == 'rw' and value == 'ro'):
+                message += ' This grants access to the app on future launches.'
+            if key == 'display' and value == 'wayland':
+                message += ' This gives the app direct access to the Wayland compositor.'
+            confirm(section, key, old, value, message)
+        picker.connect('notify::selected', choose)
+        row(pages[section], caption, picker)
+
+    def render(data, message='', error=False):
+        nonlocal loaded
+        clear()
+        loaded = True
+        stack.set_visible(True)
+        switcher.set_visible(True)
+        health = data['Diagnostics']
+        problems = health.get('issues', [health.get('unavailable')])
+        editable = not problems
+        feedback(message or ('Review Health before making changes.' if problems else 'Choose a setting to review a change.'), error)
+        run.set_sensitive(True)
+        stack.set_sensitive(True)
+        for section, settings in [('Desktop', DESKTOP), ('Permissions', PERMISSIONS)]:
+            page, info = pages[section], data[section]
+            if 'unavailable' in info:
+                page.append(text(info['unavailable'], 'error'))
+                continue
+            for key, options in settings.items():
+                if key in info:
+                    choice(section, key, info[key], options, editable)
+        desktop = pages['Desktop']
+        startup = data['Desktop'].get('autostart')
+        if isinstance(startup, bool):
+            button = Gtk.Button(label='Disable…' if startup else 'Enable…', sensitive=editable, name='autostart')
+            prompt = ('Remove the Transom login entry for this app?' if startup else
+                      'Start this app automatically every time you sign in to your Linux desktop?')
+            button.connect('clicked', lambda *_: confirm('Desktop', 'autostart', startup, not startup, prompt))
+            row(desktop, 'Run at login · ' + ('On' if startup else 'Off'), button)
+        associations = pages['Open With']
+        types = data['Desktop'].get('supported_mime')
+        active = data['Desktop'].get('mime')
+        if types and active is not None:
+            associations.append(text('Offer this app in your file manager for the selected file types. '
+                                     'Your default apps stay the same.'))
+            for mime in types:
+                enabled = mime in active
+                action = Gtk.Button(label='Remove…' if enabled else 'Add…', sensitive=editable, name=mime)
+                question = (f'Remove this app from Open With for {mime}?' if enabled else
+                            f'Offer this app in Open With for {mime}? Your default app will stay the same.')
+                action.connect('clicked', lambda _, m=mime, q=question: confirm('Desktop', 'mime', active, m, q))
+                row(associations, mime, action)
+        else:
+            associations.append(text('File associations are unavailable. Check the desktop settings.'))
+        effective = data['Desktop'].get('effective', {})
+        if effective:
+            desktop.append(text('Effective settings', 'title-3'))
+            for key, caption in [('display', 'Display'), ('file_picker', 'File picker'), ('file_scope', 'File access'),
+                                 ('window_identity', 'Window grouping'), ('tray', 'Tray integration'),
+                                 ('active_display', 'Running session')]:
+                if key not in effective or (key == 'active_display' and not effective[key]):
+                    continue
+                value = effective[key]
+                if isinstance(value, bool):
+                    formatted = 'On' if value else 'Off'
+                else:
+                    formatted = value if key == 'file_scope' and value else label(value)
+                row(desktop, caption, text(formatted, 'dim-label', max_width_chars=36))
+            for reason in effective.get('reasons', []):
+                desktop.append(text(reason, 'warning'))
+        permissions = pages['Permissions']
+        shared = data['Permissions'].get('share')
+        if isinstance(shared, list):
+            add = Gtk.Button(label='Share folder…', sensitive=editable)
+            add.connect('clicked', lambda *_: folder(shared))
+            row(permissions, 'Shared folders', add)
+            for path in shared:
+                revoke = Gtk.Button(label='Revoke', sensitive=editable)
+                revoke.connect('clicked', lambda _, p=path: confirm('Permissions', 'share', shared, p,
+                               f'Remove this folder from the app’s shared folders?\n\n{p}'))
+                row(permissions, path, revoke)
+        page = pages['Health']
+        page.append(text('Diagnostics', 'title-3'))
+        for problem in problems:
+            page.append(text(str(problem), 'warning'))
+        if not problems:
+            page.append(text('No blocking issues found.'))
+        hints = health.get('hints')
+        if isinstance(hints, list):
+            for hint in hints:
+                if isinstance(hint, str) and hint:
+                    page.append(text(hint, selectable=True))
+        logs = Gtk.Button(label='View log…', name='logs')
+        logs.connect('clicked', lambda *_: report(f'Last run · {selected}', 'logs', selected))
+        backup = Gtk.Button(label='Back up…', name='backup', sensitive=editable)
+        backup.connect('clicked', lambda *_: file_action('backup'))
+        row(page, 'Last launch', logs)
+        row(page, 'App data and settings', backup)
+        if 'Runtime' in data:
+            runtime_controls(page, data['Runtime'], editable)
+        results = list(runtime_results(health))
+        if results:
+            page.append(text('Tested runtimes', 'title-3'))
+            page.append(text('Local reports are for reference. Choose a runtime yourself to switch.', 'dim-label'))
+            for result in results:
+                page.append(text(result, selectable=True))
+        if 'missing_launchers' in health:
+            repair = Gtk.Button(label='Rebuild launchers…', sensitive=editable)
+            repair.connect('clicked', lambda *_: confirm('Diagnostics', 'missing_launchers', health['missing_launchers'],
+                           0, 'Regenerate this app’s desktop entries. This replaces any manual edits to those entries.'))
+            row(page, f'Missing launchers · {health["missing_launchers"]}', repair)
+        profile = data['Compatibility profile']
+        page.append(text('Compatibility profile', 'title-3'))
+        match = profile.get('match')
+        if match:
+            enabled = profile['enabled']
+            toggle = Gtk.Button(label='Disable…' if enabled else 'Apply…', sensitive=editable)
+            toggle.connect('clicked', lambda *_: confirm('Compatibility profile', 'enabled', enabled, not enabled,
+                           'Disable reviewed defaults?' if enabled else 'Apply reviewed defaults? Explicit settings are kept.'))
+            row(page, f'{match["id"]} {match["version"]}', toggle)
+            for key, value in profile['defaults'].items():
+                suffix = ' (overridden)' if key in profile['overridden'] else ''
+                page.append(text(f'{key.replace("_", " ").capitalize()} · {label(value)}{suffix}'))
+        else:
+            page.append(text(profile.get('unavailable') or ('Profile catalogue unavailable.' if
+                             profile.get('catalogue') == 'unavailable' else 'No reviewed profile matches this installer.')))
+
+    def select(_, entry):
+        nonlocal selected, generation, notice
+        if writing:
+            return
+        clear()
+        if entry is None:
+            selected = None
+            generation += 1
+            spinner.stop()
+            for control in (install, restore, checks):
+                control.set_sensitive(True)
+            run.set_sensitive(False)
+            title.set_text('Windows apps')
+            feedback('No matching apps. Try another search.' if search.get_text() else 'Choose an app to view its settings.')
+            return
+        selected = name = entry.item['name']
+        title.set_text(entry.item['title'])
+        message, error = notice or ('', False)
+        notice = None
+        load(f'Reading {name}…', lambda: describe(name), lambda data: render(data, message, error))
+
+    def filter_apps(*_):
+        if writing:
+            return
+        listing.invalidate_filter()
+        current = listing.get_selected_row()
+        if current and current.get_child_visible():
+            return
+        entry = listing.get_first_child()
+        while entry and (not isinstance(entry, Gtk.ListBoxRow) or not entry.get_child_visible()):
+            entry = entry.get_next_sibling()
+        listing.select_row(entry)
+
+    def reload(*_, preferred=None, message='', error=False):
+        nonlocal notice
+        previous = preferred or selected
+        notice = (message, error)
+        clear()
+        while listing.get_row_at_index(0):
+            listing.remove(listing.get_row_at_index(0))
+
+        def populate(items):
+            nonlocal notice
+            for item in items:
+                entry = Gtk.ListBoxRow()
+                entry.item = item
+                card = column(8)
+                card.set_spacing(3)
+                card.append(text(item['title'], 'heading', max_width_chars=23))
+                card.append(text(item['name'], 'dim-label', max_width_chars=23))
+                entry.set_child(card)
+                listing.append(entry)
+                if item['name'] == previous and entry.get_child_visible():
+                    listing.select_row(entry)
+            filter_apps()
+            if not listing.get_selected_row():
+                notice = None
+                welcome.set_visible(not items)
+                feedback(message or ('No matching apps. Try another search.' if items else 'No apps installed.'), error)
+        load('Refreshing apps…', apps, populate)
+
+    def start(*_):
+        token, name = generation, selected
+
+        def finished(code):
+            if generation == token:
+                if code:
+                    feedback(f'Launch exited with status {code}. Check transom logs {name}.', True)
+                else:
+                    feedback(f'Launch request completed for {name}. Refresh to check its status.')
+
+        try:
+            launch(name, lambda code: GLib.idle_add(finished, code))
+            feedback(f'Starting {name}…')
+        except (OSError, RuntimeError) as exc:
+            feedback(f'Could not start Transom. {exc}', True)
+
+    window.connect('close-request', lambda *_: writing)
+    refresh.connect('clicked', reload)
+    run.connect('clicked', start)
+    checks.connect('clicked', lambda *_: report('System checks', 'doctor'))
+    install.connect('clicked', lambda *_: file_action('install'))
+    restore.connect('clicked', lambda *_: file_action('restore'))
+    listing.set_filter_func(lambda entry: search.get_text().casefold() in
+                            f'{entry.item["title"]} {entry.item["name"]}'.casefold())
+    search.connect('search-changed', filter_apps)
+    listing.connect('row-selected', select)
+    window.present()
+    reload()
+
+
+def main():
+    try:
+        import gi
+        gi.require_version('Gtk', '4.0')
+        from gi.repository import GLib, Gtk
+    except (ImportError, ValueError):
+        sys.exit('Transom Manager requires GTK 4 and PyGObject for Python 3.')
+    application = Gtk.Application(application_id='org.transom.Manager')
+    application.connect('activate', activate, Gtk, GLib)
+    return application.run(sys.argv)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

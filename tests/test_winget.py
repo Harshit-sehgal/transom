@@ -326,12 +326,14 @@ class Catalogue(base.Base):
         self.assertNotEqual(r.returncode, 0)
         app = self.install('tool', '--yes')
         self.assertEqual(app.conf['winget'], {'id': 'Acme.Tool', 'version': '1.0', 'kind': 'nullsoft', 'scope': '', 'arch': 'x64',
-                                              'key': 'tool_is1', 'shown': '1.0'})
+                                              'key': 'tool_is1', 'shown': '1.0',
+                                              'sha256': hashlib.sha256(installer('1.0')).hexdigest()})
         self.assertEqual([e['exe'] for e in app.conf['entries'].values()], ['C:\\Program Files\\Tool\\Tool.exe'])
         self.assertEqual(self.log(app), '1.0: /S\n')
         self.assertEqual(self.update(app)[0], 'current')
         self.s.add('Acme.Tool', '1.1', installer('1.1'))
         self.assertEqual(self.update(app), ('updated', '1.0 -> 1.1'))
+        self.assertEqual(app.conf['winget']['sha256'], hashlib.sha256(installer('1.1')).hexdigest())
         self.assertEqual(self.log(app), '1.0: /S\n1.1: /S\n')
         self.assertEqual(list(app.updates.iterdir()), [])
         self.assertEqual(self.update(app)[0], 'current')
@@ -355,6 +357,7 @@ class Catalogue(base.Base):
         reg = app.prefix / 'system.reg'
         reg.write_text(reg.read_text().replace('1.0', '1.2'))
         self.assertEqual(self.update(app)[0], 'current')
+        self.assertNotIn('sha256', app.conf['winget'])
         self.assertEqual(self.log(app), '1.0: /S\n')
 
     @needs_bwrap
