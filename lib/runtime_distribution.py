@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -18,6 +19,7 @@ import runtimes
 
 REPO = 'Harshit-sehgal/transom'
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z]+(?:[.+-][0-9A-Za-z]+)*)?')
+MAX_BUNDLE = 4 << 20
 MAX_ARCHIVE = 2 << 30
 MAX_RUNTIME = 8 << 30
 
@@ -44,13 +46,30 @@ def _download(folder, tag, name, limit, digest=None):
     return path
 
 
-def _manifest(folder, version, runtime):
+def _copy_bundle(bundle, folder):
+    # Open nonblocking so an accidental FIFO cannot stall the install.
+    try:
+        with os.fdopen(os.open(bundle, os.O_RDONLY | os.O_NONBLOCK), 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError('attestation bundle must be a regular file')
+            data = source.read(MAX_BUNDLE + 1)
+    except OSError as error:
+        raise ValueError(f'could not read attestation bundle: {error.strerror}') from error
+    if not 0 < len(data) <= MAX_BUNDLE:
+        raise ValueError('attestation bundle must be nonempty and at most 4 MiB')
+    path = folder / 'SHA256SUMS.jsonl'
+    path.write_bytes(data)
+    return path
+
+
+def _manifest(folder, version, runtime, bundle):
     tag = 'v' + version
     ref = 'refs/tags/' + tag
     manifest = _download(folder, tag, 'SHA256SUMS', 1 << 20)
+    bundle_args = ['--bundle', bundle] if bundle is not None else []
     _gh(['attestation', 'verify', manifest, '--repo', REPO,
          '--cert-identity', f'https://github.com/{REPO}/.github/workflows/release.yml@{ref}',
-         '--source-ref', ref, '--deny-self-hosted-runners'],
+         '--source-ref', ref, '--deny-self-hosted-runners', *bundle_args],
         f'GitHub provenance verification failed for {REPO} {ref}')
     checksums = {}
     for line in manifest.read_text(encoding='utf-8').splitlines():
@@ -150,7 +169,7 @@ def _available(dest, apps):
         raise ValueError('runtime ID already referenced by ' + ', '.join(apps_using))
 
 
-def install(base, name, version, apps):
+def install(base, name, version, apps, *, bundle=None):
     """Caller owns the base lock used by runtime add, use, remove and rollback."""
     dest = runtimes.local(base, name)
     if len(version) > 96 or not VERSION.fullmatch(version):
@@ -162,7 +181,8 @@ def install(base, name, version, apps):
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.download-') as work:
         folder = Path(work)
         archive = f'transom-runtime-{version}-x86_64.tar.zst'
-        hashes = _manifest(folder, version, archive)
+        cached = _copy_bundle(bundle, folder) if bundle is not None else None
+        hashes = _manifest(folder, version, archive, cached)
         info = _download(folder, 'v' + version, 'BUILD-INFO', 64 << 10, hashes['BUILD-INFO'])
         _info(info)
         payload = _download(folder, 'v' + version, archive, MAX_ARCHIVE, hashes[archive])

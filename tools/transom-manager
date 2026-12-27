@@ -319,6 +319,22 @@ def runtime_choices():
     return list(runtime_builds())
 
 
+def ranked_runtimes(name):
+    """A recommendation is optional and never authorizes a migration."""
+    check_name(name)
+    builds = runtime_builds()
+    try:
+        result = query('runtime', 'recommend', name)
+    except RuntimeError:
+        return list(builds), None
+    if isinstance(result, dict):
+        choice = result.get('recommended')
+        if (isinstance(choice, str) and choice in builds and builds[choice] == result.get('build')
+                and re.fullmatch('[0-9a-f]{64}', str(builds[choice]))):
+            return [choice, *(item for item in builds if item != choice)], choice
+    return list(builds), None
+
+
 def valid_release(slot, version):
     import runtime_distribution
     return bool(RUNTIME_ID.fullmatch(slot) and slot != 'default' and len(version) <= 96
@@ -873,12 +889,18 @@ def activate(application, Gtk, GLib, initial=None):
                 version.connect('changed', validate)
                 validate()
 
-            def populate(choices):
+            def populate(ranked):
+                choices, recommended = ranked
                 available = [item for item in choices if item != runtime['selection']]
                 if not available:
                     feedback('No other runtime is installed. Download an official release or use transom runtime add ID DIRECTORY.')
                     return
-                feedback('Choose a runtime to review migration.')
+                if recommended == runtime['selection']:
+                    feedback('Your current runtime passed the matching local workflow.')
+                elif recommended:
+                    feedback(f'{recommended} passed the matching local workflow. Review before switching.')
+                else:
+                    feedback('Choose a runtime to review migration.')
                 choose.set_visible(False)
                 picker = Gtk.DropDown.new_from_strings(available)
                 apply = Gtk.Button(label='Review…')
@@ -889,7 +911,7 @@ def activate(application, Gtk, GLib, initial=None):
                 page.append(line)
 
             choose = Gtk.Button(label='Choose runtime…', sensitive=editable, name='runtimes')
-            choose.connect('clicked', lambda *_: load('Reading installed runtimes…', runtime_choices, populate))
+            choose.connect('clicked', lambda *_: load('Reading installed runtimes…', lambda: ranked_runtimes(name), populate))
             page.append(choose)
             download = Gtk.Button(label='Download runtime…', name='download-runtime', sensitive=editable)
             download.connect('clicked', prompt_download)

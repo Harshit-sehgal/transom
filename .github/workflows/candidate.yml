@@ -21,6 +21,7 @@ on:
       - 'lib/app_profiles.json'
       - 'tests/picker.*'
       - 'tests/graphics.*'
+      - 'tests/input_probe.*'
       - 'tests/hotplug.py'
       - 'tests/recovery.py'
   workflow_dispatch:
@@ -70,7 +71,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract \
             weston sway libgl1-mesa-dri libegl-mesa0 libxkbregistry0 libwayland-egl1 python3-gi gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
-            libglib2.0-bin desktop-file-utils xdotool python3-pil gir1.2-gtk-3.0
+            libglib2.0-bin desktop-file-utils xdotool x11-xkb-utils xkb-data libxtst6 python3-pil gir1.2-gtk-3.0
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Fetch and verify pinned stable runtime
         run: scripts/fetch-stable "$RUNNER_TEMP/stable"
@@ -106,6 +107,12 @@ jobs:
           python3 -IB tests/recovery.py ../runtime "$HOME/.cache/transom/lab" 2>&1 | tee "$out/recovery.log"
           python3 -IB tests/tray.py ../runtime 2>&1 | tee "$out/tray.log"
           python3 -IB tests/drop.py ../runtime 2>&1 | tee "$out/drop.log"
+      - name: Check US and German keyboard layouts and focus
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          out="$RUNNER_TEMP/evidence"
+          python3 -IB tests/input_probe.py ../runtime --output "$out/input.json" 2>&1 | tee "$out/input.log"
       - name: Verify live monitor changes and Windows graphics
         shell: bash
         run: |

@@ -458,6 +458,18 @@ assert stage == 6, (stage, last)
                 with self.assertRaisesRegex(RuntimeError, 'confirm'):
                     manager.download_runtime('alt', '1.2.3')
 
+    def test_runtime_order_requires_matching_build(self):
+        builds = {'default': 'a' * 64, 'trial': 'b' * 64}
+        with patch.object(manager, 'runtime_builds', return_value=builds), patch.object(manager, 'query') as query:
+            query.return_value = {'recommended': 'trial', 'build': 'b' * 64}
+            self.assertEqual(manager.ranked_runtimes('demo'), (['trial', 'default'], 'trial'))
+            query.assert_called_once_with('runtime', 'recommend', 'demo')
+            for result in (None, {}, {'recommended': 'trial', 'build': 'c' * 64}, {'recommended': '../bad'}):
+                query.return_value = result
+                self.assertEqual(manager.ranked_runtimes('demo'), (list(builds), None))
+            query.side_effect = RuntimeError('timeout')
+            self.assertEqual(manager.ranked_runtimes('demo'), (list(builds), None))
+
     def test_runtime_guards(self):
         app = self.installed()
         missing = self.w.base / 'runtimes/broken'

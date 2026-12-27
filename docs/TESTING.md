@@ -78,6 +78,26 @@ If a case fails, check its `checks` and `error` fields. A blocked setup indicate
 unavailable dependency or unverified download. Preserve the JSON report for diagnosis,
 remove personal information before sharing, and retry just that app with `--app`.
 
+## Verify runtime migration and rollback
+
+    tests/e2e.sh --runtime /path/to/stable --switch-runtime /path/to/preview \
+        --app putty --output dist/migration.json
+
+The PuTTY workflow installs on the default runtime, switches to a local runtime
+named `candidate`, and rolls back to `default`. It validates the selected build
+at each step and runs a Windows command after both the switch and rollback.
+The report records the selected and previous runtime IDs and build digests under
+`apps.putty.migration`. It also records matching SHA-256 fingerprints of the
+original prefix, the migration snapshot and the restored prefix before Wine
+starts again. The fingerprints cover paths, file permissions, regular file
+contents and symlink targets. A synthetic file changed inside the candidate prefix
+also checks that rollback preserves the candidate copy.
+
+Without `--switch-runtime`, the lab copies the default build under the candidate
+ID and exercises the same sequence. The preview release gate requires distinct
+build digests for the stable-to-preview run and matches them to the release
+comparison reports.
+
 ## Exercise real applications on native Wayland
 
 Use a runtime with the Wayland driver and install its [host libraries](PACKAGES.md).
@@ -163,3 +183,23 @@ five samples. With `--fail-on-slowdown`, the lab also exits unsuccessfully for a
 missing baseline evidence, unmatched conditions or insufficient samples. See
 `performance_failures` in the candidate report. Recheck noisy results on a quiet machine
 before attributing a change to Wine.
+
+## Summarize a benchmark or repeated-run soak
+
+    tests/e2e.sh --runtime /path/to/runtime --app putty --repeat 20 --output dist/soak.json
+    python3 -IB tests/benchmark_report.py dist/soak.json --output dist/soak.md
+    python3 -IB tests/benchmark_report.py dist/candidate.json \
+        --baseline dist/reference.json --output dist/benchmark.md
+
+The summary uses schema 3 lab reports. It shows sample counts and medians for
+reopen, shutdown, process-tree RSS and any recorded app-specific workloads.
+Nearest-rank p95 needs at least 20 samples. With at least 10 samples, the soak
+summary compares the medians of the first and last five measurements. This drift
+describes the sampled restarts in one run. Identifying a leak requires further
+measurement.
+
+The optional baseline comparison requires matching desktop, architecture, kernel,
+boot and suite. Each compared app must pass in both runs. Median changes and the
+lab's warnings for increases above 15% require at least five samples per metric
+in each run. Keep the source reports with the summary so others can check the
+individual samples and workflow results.

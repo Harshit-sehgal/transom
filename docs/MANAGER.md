@@ -123,7 +123,9 @@ are separate.
 
 ## Resolve runtime issues
 
-Follow the diagnostic suggestions under **Health**. For a detected display
+Follow the diagnostic suggestions under **Health**. Transom checks the final
+64 KiB of the launch log for symptoms of missing .NET, WebView2, DirectX and
+Visual C++ components. Suggestions contain fixed text and install nothing. For a detected display
 or graphics failure, **Open once with X11** starts the application with a
 one-time display override. This requires X11 or XWayland. Transom never
 replays the failed command or resubmits document arguments. When local compatibility reports
@@ -136,7 +138,9 @@ milliseconds. These timings exclude the time the app needs to draw its window.
 
 Use **View log** in **Health** for the end of the last launch log. Logs may contain
 sensitive data. Review them before sharing. **Choose runtime** shows available
-alternatives already installed on this machine. **Download runtime** takes an
+alternatives already installed on this machine. A recommended build appears
+first when the installer, desktop workflow and verified runtime contents
+match passing local evidence. Review the selection before applying it. **Download runtime** takes an
 unused ID and a specific release version such as `1.2.3` without the `v` prefix.
 Close running apps first. Transom uses an authenticated GitHub CLI and `zstd`
 to verify the official release provenance and contents. It leaves current app

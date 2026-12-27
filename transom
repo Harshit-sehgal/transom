@@ -25,8 +25,8 @@
   transom compatibility APP | import REPORT.json          show or import local test results
   transom prepare                                        prebuild a clean Wine environment for future installations
   transom backup APP PATH | restore APP PATH            closed apps only, restore only trusted backups
-  transom runtime list [--json] | add ID DIRECTORY | install ID VERSION | remove ID
-  transom runtime use APP ID|default | rollback APP | recover APP | forget APP --yes
+  transom runtime list [--json] | add ID DIRECTORY | install ID VERSION [--bundle FILE] | remove ID
+  transom runtime recommend APP | use APP ID|default|--recommended | rollback APP | recover APP | forget APP --yes
   transom import-winapp NAME                             copies an app of the older tool "winapp"
 
 An app sees its own folder, your Downloads folder, the display, sound, graphics and the network: not the rest of
@@ -1300,6 +1300,11 @@ def cmd_compatibility(args):
 
 
 def cmd_runtime(args):
+    if len(args) == 2 and args[0] == 'recommend':
+        import runtime_choice
+        app, _ = get(args[1:])
+        print(json.dumps(runtime_choice.recommend(BASE, RUNTIME, app.conf, RUN), indent=2))
+        return
     BASE.mkdir(parents=True, exist_ok=True)
     with runtime_lock(BASE, exclusive=True):
         try:
@@ -1331,9 +1336,10 @@ def manage_runtime(args):
             print(json.dumps(rows))
     elif len(args) == 3 and args[0] == 'add':
         print(args[1], runtimes.add(BASE, args[1], Path(args[2])))
-    elif len(args) == 3 and args[0] == 'install':
+    elif (len(args) == 3 or len(args) == 5 and args[3] == '--bundle' and args[4]) and args[0] == 'install':
         import runtime_distribution
-        print(args[1], runtime_distribution.install(BASE, args[1], args[2], all_apps))
+        print(args[1], runtime_distribution.install(BASE, args[1], args[2], all_apps,
+                                                    bundle=Path(args[4]) if len(args) == 5 else None))
     elif len(args) == 2 and args[0] == 'remove':
         path = runtimes.local(BASE, args[1])
         used = runtimes.users(all_apps()).get(args[1])
@@ -1350,13 +1356,20 @@ def manage_runtime(args):
             elif args[0] == 'recover':
                 runtimes.recover(app)
             else:
-                runtimes.switch(app, args[-1], RUNTIME, BASE, lambda stage, target: migrate(app, stage, target),
+                selection = args[-1]
+                if args[0] == 'use' and selection == '--recommended':
+                    import runtime_choice
+                    choice = runtime_choice.recommend(BASE, RUNTIME, app.conf, RUN)
+                    selection = choice['recommended']
+                    if not selection:
+                        die(choice['reason'])
+                runtimes.switch(app, selection, RUNTIME, BASE, lambda stage, target: migrate(app, stage, target),
                                 rollback=args[0] == 'rollback')
             if args[0] != 'forget' and app.conf.get('entries'):
                 write_menu(app, app.conf)
             print(app.name, app.conf.get('runtime_selection', 'default'))
     else:
-        die('runtime list | add ID DIRECTORY | install ID VERSION | remove ID | use APP ID | rollback APP | recover APP | forget APP --yes')
+        die('runtime list | add ID DIRECTORY | install ID VERSION [--bundle FILE] | remove ID | recommend APP | use APP ID|--recommended | rollback APP | recover APP | forget APP --yes')
 
 
 def refresh_prefix(app):
@@ -2492,6 +2505,7 @@ def update_winget(app, state, quiet):
     if not row:
         return 'skipped', f'{src["id"]} is no longer in the winget catalogue'
     if not conf.get('winget'):
+        src = app_profiles.link_catalogue(conf, src)
         conf['winget'] = src
         app.save(conf)
     old = src.get('version')
@@ -2884,7 +2898,7 @@ def cmd_install(args):
             import winget
             with contextlib.suppress(winget.CatalogueError, OSError):      # no network: "transom update" looks again
                 if src := match_catalogue(app, catalogue()):
-                    conf['winget'] = src
+                    conf['winget'] = app_profiles.link_catalogue(conf, src)
                     print(plain(f'Updates come from the winget catalogue ({src["id"]}).'))
         # the app or a framework it brings (app.data/windows) has the WinUI compositor
         if wants_d3dcompiler(app.data if package else app.prefix / 'drive_c'):

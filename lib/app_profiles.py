@@ -76,6 +76,15 @@ def _match(conf):
         return key
 
 
+def link_catalogue(conf, source):
+    """Carry a reviewed local hash through the first independent WinGet match."""
+    key = _match(conf)
+    if ('winget' not in conf and key and 'sha256' not in source and
+            key[:2] == (source.get('id'), source.get('version'))):
+        return dict(source, sha256=key[2])
+    return source
+
+
 def defaults(conf):
     """Re-evaluate on every launch. The launcher overlays explicit desktop preferences."""
     key = _match(conf)
@@ -303,7 +312,10 @@ def hints(T, app, conf):
         (b'err:virtual:virtual_setup_exception', 'Memory allocation failed. Check available memory and the app architecture.'),
         (b'unhandled exception', 'The last run reported a crash. Review logs and compare tested runtimes before switching.'),
     ]
-    return [message for pattern, message in rules if pattern in tail]
+    from dependency_hints import hints as dependency_hints
+    specific = dependency_hints(tail)
+    return specific + [message for pattern, message in rules
+                       if pattern in tail and not (specific and pattern == b'err:module:import_dll')]
 
 
 def categories(conf):

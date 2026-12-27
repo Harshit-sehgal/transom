@@ -30,12 +30,42 @@ class Evidence(unittest.TestCase):
                     checks['wayland'] = 'untested'
                 report['apps'][app] = dict(id=spec['id'], version=spec['version'], sha256=spec['sha256'],
                                            ok=True, checks=checks, passed=[k for k in checks if checks[k] == 'passed'])
+                if app == 'putty':
+                    build, switch_build = report['build'], report['switch_build']
+                    report['apps'][app]['migration'] = dict(
+                        before=dict(runtime_selection='default', build=build, runtime_previous=None,
+                                    previous_build=None, prefix_sha256='c' * 64),
+                        switched=dict(runtime_selection='candidate', build=switch_build, runtime_previous='default',
+                                      previous_build=build, snapshot_sha256='c' * 64),
+                        restored=dict(runtime_selection='default', build=build, runtime_previous='candidate',
+                                      previous_build=switch_build, prefix_sha256='c' * 64),
+                    )
             self.data[name] = report
         self.data['framework'] = dict(build='b' * 64, results=[
             dict(framework=app, backend=backend, status='passed',
                  passed=['compile', 'window', 'paint'] + (['keyboard_focus'] if app == 'wpf' else []) +
                         ['edit_repaint', 'close'])
             for app in ('win32', 'winforms', 'wpf') for backend in ('x11', 'wayland')])
+
+        self.data['input'] = dict(build='b' * 64, results=[])
+        for backend in ('x11', 'wayland'):
+            for layout, a, b in [('us', 'y[', 'Y'), ('de', 'zü', 'Z')]:
+                observed = dict(focus_first=dict(focus='A', first='', second=''),
+                                layout_text=dict(focus='A', first=a, second=''),
+                                focus_second=dict(focus='B', first=a, second=''),
+                                shifted_text=dict(focus='B', first=a, second=b),
+                                focus_return=dict(focus='A', first=a, second=b),
+                                resumed_text=dict(focus='A', first=a + 'a', second=b))
+                self.data['input']['results'].append(dict(backend=backend, layout=layout, status='passed',
+                    observed=observed, passed=['compile', 'windows', *observed, 'close']))
+
+    def test_input_requires_layout_and_resumed_typing(self):
+        cases = self.data['input']['results']
+        with patch.dict(cases[-1], layout='us'), self.assertRaisesRegex(ValueError, 'repeated input'):
+            self.check()
+        for stage, field, value in [('layout_text', 'first', 'yß'), ('resumed_text', 'focus', 'B')]:
+            with patch.dict(cases[-1]['observed'][stage], {field: value}), self.assertRaisesRegex(ValueError, 'keyboard'):
+                self.check()
 
     def check(self):
         for name, data in self.data.items():
@@ -50,6 +80,24 @@ class Evidence(unittest.TestCase):
         self.data['framework']['results'][-1]['passed'].remove('keyboard_focus')
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_requires_observed_migration_and_rollback(self):
+        row = self.data['stable']['apps']['putty']
+        migration = row['migration']
+        with patch.dict(row, migration=None), self.assertRaisesRegex(ValueError, 'missing PuTTY migration'):
+            self.check()
+        for phase, change in [('before', {'build': 'b' * 64}),
+                              ('before', {'prefix_sha256': ''}),
+                              ('switched', {'runtime_selection': 'default'}),
+                              ('switched', {'build': 'a' * 64}),
+                              ('switched', {'runtime_previous': 'candidate'}),
+                              ('switched', {'snapshot_sha256': 'd' * 64}),
+                              ('restored', {'runtime_selection': 'candidate'}),
+                              ('restored', {'previous_build': 'a' * 64}),
+                              ('restored', {'prefix_sha256': 'd' * 64})]:
+            with self.subTest(phase=phase, change=change), patch.dict(migration[phase], change):
+                with self.assertRaisesRegex(ValueError, 'PuTTY'):
+                    self.check()
 
     def test_no_partial_or_mixed_runs(self):
         for name, change in [('automatic', {'apps': {}}), ('native', {'suite': 'other'}),

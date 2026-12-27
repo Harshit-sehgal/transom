@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -75,7 +76,71 @@ def rss(pid):
     return total * os.sysconf('SC_PAGE_SIZE') // 1024
 
 
-def workflow(runtime, root, screen, name, spec, installer, result, switch_runtime, repeat, wayland, backend='weston'):
+def prefix_digest(root):
+    """Hash prefix contents and modes without following links or including timestamps."""
+    require(root.is_dir() and not root.is_symlink(), f'missing prefix directory: {root.name}')
+    digest = hashlib.sha256()
+    for path in [root, *sorted(root.rglob('*'))]:
+        mode = path.lstat().st_mode
+        digest.update(os.fsencode(path.relative_to(root)) + b'\0' + str(mode).encode() + b'\0')
+        if stat.S_ISREG(mode):
+            with path.open('rb') as file:
+                digest.update(hashlib.file_digest(file, 'sha256').digest())
+        elif stat.S_ISLNK(mode):
+            digest.update(os.fsencode(os.readlink(path)) + b'\0')
+    return digest.hexdigest()
+
+
+def migrate_putty(base, app, name, cli, switch_runtime, build, switch_build):
+    default = base / 'runtime'
+    prefix, snapshot = app / 'prefix', app / 'prefix.previous'
+    marker = 'transom-lab-migration.txt'
+    original_data = b'before migration\n'
+    candidate_data = b'after migration\n'
+
+    def selection(expected, expected_build, previous=None, previous_build=None):
+        conf = json.loads((app / 'app.json').read_bytes())
+        require(isinstance(conf, dict) and 'runtime_pending' not in conf, 'runtime change did not finish')
+        selected = conf.get('runtime_selection', 'default')
+        require(selected == expected, f'expected runtime {expected}, found {selected}')
+        observed_previous = conf.get('runtime_previous')
+        observed_previous_build = conf.get('previous_build')
+        require((observed_previous, observed_previous_build) == (previous, previous_build),
+                f'wrong previous runtime or build after selecting {expected}')
+        root = runtimes.resolve(base, default, conf)
+        observed_build = runtimes.validate(root)
+        require(observed_build == expected_build and conf.get('runtime') == runtimes.identity(root),
+                f'wrong runtime build for {expected}')
+        return dict(runtime_selection=selected, build=observed_build, runtime_previous=observed_previous,
+                    previous_build=observed_previous_build)
+
+    cli('runtime', 'add', 'candidate', str(switch_runtime))
+    before = selection('default', build)
+    with (prefix / marker).open('xb') as handle:
+        handle.write(original_data)
+    before['prefix_sha256'] = prefix_digest(prefix)
+
+    cli('runtime', 'use', name, 'candidate')
+    switched = selection('candidate', switch_build, 'default', build)
+    switched['snapshot_sha256'] = prefix_digest(snapshot)
+    require(switched['snapshot_sha256'] == before['prefix_sha256'], 'migration changed the original snapshot')
+    require((prefix / marker).read_bytes() == original_data, 'migration lost prefix data')
+    require('Directory of Z:' in cli('exec', name, 'cmd', '/c', 'dir Z:\\usr'), 'pinned Wine failed')
+    (prefix / marker).unlink()
+    with (prefix / marker).open('xb') as handle:
+        handle.write(candidate_data)
+
+    cli('runtime', 'rollback', name)
+    restored = selection('default', build, 'candidate', switch_build)
+    restored['prefix_sha256'] = prefix_digest(prefix)
+    require(restored['prefix_sha256'] == before['prefix_sha256'], 'rollback did not restore the original prefix')
+    require((snapshot / marker).read_bytes() == candidate_data, 'rollback lost the candidate prefix')
+    require('Directory of Z:' in cli('exec', name, 'cmd', '/c', 'dir Z:\\usr'), 'restored Wine failed')
+    return dict(before=before, switched=switched, restored=restored)
+
+
+def workflow(runtime, root, screen, name, spec, installer, result, switch_runtime, repeat, wayland, backend,
+             *, build, switch_build):
     home, base, menu, run = (root / d for d in ('home', 'base', 'menu', 'run'))
     for d in (home / 'Downloads', base, menu, run):
         d.mkdir(parents=True)
@@ -148,11 +213,7 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
         steps.append('archive')
     if spec['id'] == 'PuTTY.PuTTY':
         result['current'] = 'migration'
-        cli('runtime', 'add', 'candidate', str(switch_runtime))
-        cli('runtime', 'use', name, 'candidate')
-        require('Directory of Z:' in cli('exec', name, 'cmd', '/c', 'dir Z:\\usr'), 'pinned Wine failed')
-        cli('runtime', 'rollback', name)
-        require('Directory of Z:' in cli('exec', name, 'cmd', '/c', 'dir Z:\\usr'), 'restored Wine failed')
+        result['migration'] = migrate_putty(base, app, name, cli, switch_runtime, build, switch_build)
         steps.append('migration')
     result['current'] = 'remove'
     cli('logs', name)
@@ -358,12 +419,13 @@ def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extend
     if backend.endswith('-interactive') and not apps:
         apps = list(NATIVE_WORKFLOWS)
     build = runtimes.validate(runtime)
+    switch_build = build if switch_runtime == runtime else runtimes.validate(switch_runtime)
     # A reboot invalidates timing comparisons. Avoid publishing a persistent host identifier.
     boot = Path('/proc/sys/kernel/random/boot_id')
     report = dict(schema=3, desktop=['xvfb', backend] if wayland else ['xvfb'], build=build,
                   metadata=runtimes.metadata(runtime), suite=suite_id(),
                   boot=hashlib.sha256(boot.read_bytes()).hexdigest() if boot.is_file() else None,
-                  switch_build=build if switch_runtime == runtime else runtimes.validate(switch_runtime),
+                  switch_build=switch_build,
                   kernel=platform.release(), machine=platform.machine(), timestamp=int(time.time()), apps={})
     for name, spec in profiles(extended, expanded, matrix, apps).items():
         interactive = automatic or backend.endswith('-interactive')
@@ -377,7 +439,8 @@ def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extend
                 installer = fixture(cache, spec)
                 with display() as screen:
                     row['passed'].append('setup')
-                    workflow(runtime, Path(root), screen, name, spec, installer, row, switch_runtime, repeat, wayland, backend)
+                    workflow(runtime, Path(root), screen, name, spec, installer, row, switch_runtime, repeat, wayland,
+                             backend, build=build, switch_build=switch_build)
                 row['ok'] = True
             except (RuntimeError, ValueError, OSError, ImportError, BadZipFile, subprocess.SubprocessError) as e:
                 step = row['current']

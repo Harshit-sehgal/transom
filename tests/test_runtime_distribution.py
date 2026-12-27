@@ -41,9 +41,17 @@ if args[:2] == ['release', 'download']:
 elif args[:2] == ['attestation', 'verify']:
     manifest = Path(args[2])
     assert manifest.name == 'SHA256SUMS'
-    assert args[3:] == ['--repo', repo, '--cert-identity',
-                       'https://github.com/' + repo + '/.github/workflows/release.yml@' + ref,
-                       '--source-ref', ref, '--deny-self-hosted-runners']
+    assert args[3:10] == ['--repo', repo, '--cert-identity',
+                         'https://github.com/' + repo + '/.github/workflows/release.yml@' + ref,
+                         '--source-ref', ref, '--deny-self-hosted-runners']
+    if args[10:]:
+        assert len(args) == 12 and args[10] == '--bundle'
+        bundle = Path(args[11])
+        assert bundle.parent == manifest.parent
+        if bundle.read_bytes() != os.environ['SIGNED'].encode():
+            sys.exit(1)
+    elif os.environ.get('REQUIRE_BUNDLE'):
+        sys.exit(1)
     if hashlib.sha256(manifest.read_bytes()).hexdigest() != os.environ['SIGNED']:
         sys.exit(1)
     (manifest.parent / 'verified').touch()
@@ -99,8 +107,9 @@ class InstallRuntime(Base):
         self.manifest.write_text(text)
         self.w.env['SIGNED'] = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
 
-    def install(self, name='new', version='1.2.3', error=None):
-        result = self.w.cli('runtime', 'install', name, version)
+    def install(self, name='new', version='1.2.3', error=None, *, bundle=None):
+        options = ('--bundle', str(bundle)) if bundle is not None else ()
+        result = self.w.cli('runtime', 'install', name, version, *options)
         self.assertFalse((self.w.home / 'should-never-run').exists())
         self.assertFalse(list(self.dest.parent.glob('.download-*')))
         if error:
@@ -172,6 +181,39 @@ class InstallRuntime(Base):
         with patch.object(release.shutil, 'which', return_value=None):
             with self.assertRaisesRegex(ValueError, 'attestation verify'):
                 release.install(self.w.base, 'new', '1.2.3', lambda: ())
+
+    def test_install_with_cached_attestation(self):
+        self.w.env['REQUIRE_BUNDLE'] = '1'
+        bundle = self.w.root / 'cached attestation.jsonl'
+        bundle.write_text(self.w.env['SIGNED'])
+        self.install(bundle=bundle)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(len(calls), 4)
+        self.assertIn(' --bundle ', calls[1])
+        self.assertEqual(bundle.read_text(), self.w.env['SIGNED'])
+
+    def test_invalid_bundle_stops_without_fallback(self):
+        bundle = self.w.root / 'bundle.jsonl'
+        bundle.write_text('wrong manifest')
+        self.install(bundle=bundle, error='provenance verification failed')
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(' --bundle ', calls[1])
+        self.assertFalse(self.dest.exists())
+
+    def test_unusable_bundle_stops_before_download(self):
+        bundle = self.w.root / 'bundle.jsonl'
+        self.install(bundle=bundle, error='could not read attestation bundle')
+        os.mkfifo(bundle)
+        self.install(bundle=bundle, error='attestation bundle must be a regular file')
+        bundle.unlink()
+        bundle.touch()
+        self.install(bundle=bundle, error='attestation bundle must be nonempty')
+        with bundle.open('wb') as file:
+            file.truncate(release.MAX_BUNDLE + 1)
+        self.install(bundle=bundle, error='at most 4 MiB')
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.dest.exists())
 
     def test_partial_download_stops_and_cleans_up(self):
         for asset in (self.manifest, self.info, self.archive):

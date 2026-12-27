@@ -54,7 +54,9 @@ through the release signing and publication workflow.
 The extracted candidate runs the [framework checks](FRAMEWORKS.md), a warm reopen,
 automatic menu launches through GIO and portal file selection in real applications.
 `tests/release_evidence.py` checks the expected workflows, stable migration and rollback,
-suite identity, build identity and all six framework results before archiving checks.json.
+the original and restored prefix digests, suite and build identities, all six framework
+results and four [keyboard layout and focus cases](INPUT.md) before archiving checks.json.
+The keyboard checks record the text typed after switching back to the first window.
 Inspect timing warnings in compatibility.json separately. Hardware remains untested in CI.
 Before promoting a preview, review the [guided desktop results](DESKTOP.md) for each supported
 GPU and desktop combination and record unresolved failures in the release notes.
