@@ -139,11 +139,11 @@ def document(path):
     </office:document-content>''')
 
 
-def writer(env, home, attempt, start, window):
+def writer(env, home, attempt, start, window, send=keys):
     path = home / 'Downloads/letter.odt'
     wait_for(lambda: window('letter.odt'), 'Writer did not open document')
     time.sleep(1)
-    keys(env, 'letter.odt', 'key', '--delay', '100', 'ctrl+End', 't', 'e', 's', 't', 'ctrl+s')
+    send(env, 'letter.odt', 'key', '--delay', '100', 'ctrl+End', 't', 'e', 's', 't', 'ctrl+s')
 
     def saved():
         try:

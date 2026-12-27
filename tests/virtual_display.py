@@ -3,6 +3,19 @@ import contextlib
 import os
 import select
 import subprocess
+import time
+
+
+def window_tree(env):
+    """A transient window can vanish between XQueryTree and XGetGeometry."""
+    for attempt in range(4):
+        try:
+            return subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, timeout=5,
+                                           stderr=subprocess.PIPE, text=True, errors='replace')
+        except subprocess.CalledProcessError as error:
+            if attempt == 3 or not any(reason in (error.stderr or '') for reason in ('Bad Drawable', 'Bad Window')):
+                raise
+            time.sleep(.05)
 
 
 @contextlib.contextmanager
@@ -31,7 +44,6 @@ def display():
 @contextlib.contextmanager
 def weston(run):
     """Start a private compositor. Tests never talk to an existing Wayland desktop."""
-    import time
     run.chmod(0o700)
     name = 'transom-test'
     proc = subprocess.Popen(['weston', '--backend=headless-backend.so', '--shell=kiosk-shell.so',
@@ -53,20 +65,20 @@ def weston(run):
 
 
 @contextlib.contextmanager
-def compositor(run, name='weston'):
+def compositor(run, name='weston', *, screen=None):
     """A disposable compositor with a private session bus and settings."""
     import tempfile
-    import time
     if name == 'weston':
         with weston(run) as socket:
             yield socket
         return
     socket = 'transom-' + name
     if name == 'kwin':
-        command = ['kwin_wayland', '--virtual', '--no-lockscreen', '--socket', socket]
+        mode = ['--x11-display', screen, '--width', '1280', '--height', '800'] if screen else ['--virtual']
+        command = ['kwin_wayland', *mode, '--no-lockscreen', '--socket', socket]
     elif name == 'mutter':
-        command = ['mutter', '--headless', '--wayland', '--no-x11', '--virtual-monitor',
-                   '1280x800', '--wayland-display', socket]
+        mode = ['--nested'] if screen else ['--headless', '--virtual-monitor', '1280x800']
+        command = ['mutter', *mode, '--wayland', '--no-x11', '--wayland-display', socket]
         if plugin := os.getenv('TRANSOM_TEST_MUTTER_PLUGIN'):
             command += ['--mutter-plugin', plugin]
     else:
@@ -79,6 +91,9 @@ def compositor(run, name='weston'):
         for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'DBUS_SESSION_BUS_ADDRESS',
                     'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'):
             env.pop(key, None)
+        if screen:
+            env['DISPLAY'] = screen
+            env.pop('XAUTHORITY', None)
         # Own both child processes so the test can reap them even without
         # a system init in the container. The bus lives outside the app mounts.
         bus = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--print-address=1'],

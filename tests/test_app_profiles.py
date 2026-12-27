@@ -28,7 +28,8 @@ class Profiles(Base):
         return json.loads(out.getvalue())
 
     def test_reviewed_installers_only(self):
-        self.assertEqual(len(profiles._PROFILES), 2)
+        for name in ('notepadpp', 'notepad4', 'sumatrapdf'):
+            self.assertEqual(profiles.defaults({'portable_source': self.fixtures[name]})['display'], 'wayland')
         for name in ('putty', '7zip'):
             src = self.fixtures[name]
             conf = {'winget': src}

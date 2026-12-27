@@ -9,11 +9,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_transom import T, World
+from virtual_display import compositor
 
 
 class DialogTest(unittest.TestCase):
     def test_client(self):
         address = os.environ.get('DBUS_SESSION_BUS_ADDRESS')
+        data_dirs = os.environ.get('XDG_DATA_DIRS', '/usr/local/share:/usr/share')
         w = World(self)
         app = w.app()
         (app.prefix / 'system.reg').unlink()
@@ -42,6 +44,8 @@ class DialogTest(unittest.TestCase):
             if len(calls) == 3:
                 self.assertEqual(suggestion, 'draft.txt')
             calls.append((flags, patterns))
+            parents.append(stopped.parent)
+            folders.append(stopped.folder_hint)
             targets = next(results)
             if screen:
                 return gtk_chooser.select(real_choose, screen, targets, bus, name, flags, suggestion, patterns, stopped)
@@ -52,6 +56,12 @@ class DialogTest(unittest.TestCase):
         from gi.repository import Gio
         with ExitStack() as stack:
             stack.enter_context(patch.object(T, 'RUNTIME', runtime))
+            backend = os.getenv('TRANSOM_TEST_PICKER_COMPOSITOR')
+            if backend:
+                stack.enter_context(patch.dict(os.environ, XDG_DATA_DIRS=data_dirs))
+                socket = stack.enter_context(compositor(w.run, backend))
+                stack.enter_context(patch.dict(os.environ, WAYLAND_DISPLAY=socket))
+                app.save(dict(app.conf, desktop=dict(file_picker='native', display='wayland')))
             if not screen:
                 stack.enter_context(patch.object(T.desktop, 'introspect', return_value='org.freedesktop.portal.FileChooser'))
             else:
@@ -66,23 +76,33 @@ class DialogTest(unittest.TestCase):
                 stack.enter_context(patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent'))
                 stack.enter_context(patch.object(Gio, 'bus_get_sync', return_value=None))
                 stack.enter_context(patch.object(T.documents.Documents, 'call', side_effect=OSError('no Documents mount')))
+            features = T.desktop.features(T.runtimes.metadata(runtime))
+            classic = features['picker_multi'] and not private
             for arch in arches:
                 original.write_bytes(b'original')
                 saved.unlink(missing_ok=True)
-                results = iter([[original], [], multiple, [saved]])
-                calls = []
+                results = iter([[original], [], multiple, [saved], [another, saved], [another, saved]])
+                calls, parents, folders = [], [], []
                 exe = app.home / (arch + '.exe')
                 subprocess.run([arch + '-w64-mingw32-gcc', Path(__file__).with_suffix('.c'), '-o', exe,
                                 '-lcomdlg32', '-lole32', '-luuid'], check=True)
-                rc = T.sandbox(app, f'timeout 90 wine "$HOME/{arch}.exe"', work=False)
+                prefix = 'TRANSOM_TEST_CLASSIC=1 ' if classic else ''
+                rc = T.sandbox(app, prefix + f'timeout 90 wine "$HOME/{arch}.exe"', work=False)
                 log = T.read_log(app)
                 self.assertEqual(rc, 0, arch + log)
                 self.assertIn('picker passed', log)
+                if features['picker_parent']:
+                    for parent in parents:
+                        self.assertRegex(parent, r'^wayland:[ -~]+$' if backend else r'^x11:[0-9a-f]+$')
+                self.assertEqual(folders[1:3], [downloads, downloads])
                 self.assertEqual(original.read_bytes(), b'edited')
                 self.assertEqual(another.read_bytes(), b'unchanged')
                 self.assertEqual(saved.read_bytes(), b'saved as')
                 self.assertFalse((downloads / 'example.txt.tmp').exists())
-                self.assertEqual(calls, [(0, '*.txt'), (1, '*.txt'), (2, ''), (1, '')])
+                expected = [(0, '*.txt'), (1, '*.txt'), (2, '*.txt' if classic else ''), (1, '')]
+                if classic:
+                    expected.extend([(18, '*.txt')] * 2)
+                self.assertEqual(calls, expected)
 
 
 

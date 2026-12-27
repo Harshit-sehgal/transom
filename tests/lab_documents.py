@@ -61,7 +61,7 @@ def inputs(name, home, attempt):
     return ['--', path.as_uri()]
 
 
-def edit(env, home, attempt, launch, window):
+def edit(env, home, attempt, launch, window, send=keys):
     first = home / 'Downloads' / f'first-{attempt}.txt'
     second = home / 'Downloads' / f"Renée's file #{attempt} - second.txt"
     expected = 'café'.encode('utf-8')
@@ -75,23 +75,23 @@ def edit(env, home, attempt, launch, window):
             elapsed = round(1000 * (time.monotonic() - start))
         # The visible title changes before the edit control takes keyboard focus.
         time.sleep(.3)
-        keys(env, 'second.txt', 'key', '--delay', '60', 'ctrl+End', 't', 'e', 's', 't', 'ctrl+s')
+        send(env, 'second.txt', 'key', '--delay', '60', 'ctrl+End', 't', 'e', 's', 't', 'ctrl+s')
         expected += b'test'
         wait_for(lambda: second.read_bytes() == expected, 'edited bytes do not match')
-        keys(env, 'second.txt', 'key', 'ctrl+w')
+        send(env, 'second.txt', 'key', 'ctrl+w')
         wait_for(lambda: window(first.name), 'editor did not return to first file')
     if first.read_bytes() != b'unchanged':
         raise RuntimeError('first file was changed')
     return elapsed
 
 
-def render(env, home, attempt, start, window):
+def render(env, home, attempt, start, window, send=keys):
     file = home / 'Downloads' / f'colours-{attempt}.pdf'
     # Sumatra may briefly display an older tab while restoring a session.
     wait_for(lambda: window(file.name), "viewer did not select requested document")
     wait_for(lambda: rendered(env, (255, 0, 0)), 'first page was not rendered')
     elapsed = round(1000 * (time.monotonic() - start))
-    keys(env, file.name, 'key', 'ctrl+End')
+    send(env, file.name, 'key', 'ctrl+End')
     wait_for(lambda: rendered(env, (0, 0, 255)), 'second page was not rendered')
     if file.read_bytes() != pdf():
         raise RuntimeError('viewer modified PDF')

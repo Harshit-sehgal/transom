@@ -1,5 +1,6 @@
 """Run with python3 -I tests/open_with.py RUNTIME. Needs MinGW, Xvfb, xwininfo and gio."""
 from pathlib import Path
+import json
 import subprocess
 import sys
 import time
@@ -7,10 +8,17 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_transom import T, World
+from virtual_display import window_tree
 
 
 class DialogTest(unittest.TestCase):
     def test_open_with_while_running(self):
+        self.open_with(remember=False)
+
+    def test_open_remembered_while_running(self):
+        self.open_with(remember=True)
+
+    def open_with(self, remember):
         w = World(self)
         T.RUNTIME.rename(w.root / 'fake')
         T.RUNTIME.symlink_to(runtime)
@@ -51,14 +59,17 @@ class DialogTest(unittest.TestCase):
                     self.fail('Timed out waiting for Notepad: ' + T.read_log(app))
                 time.sleep(.2)
 
-        cli('permissions', 'grant', app.name, str(shared))
+        if remember:
+            cli('documents', 'remember', app.name, 'rw', str(second))
+        else:
+            cli('permissions', 'grant', app.name, str(shared))
         cli('desktop', 'associate', app.name, 'text/plain')
         listing = handlers()
         self.assertIn('original.desktop', listing.splitlines()[0])
         self.assertIn(entry.name, listing)
         try:
             launch(first)
-            wait_for(lambda: b'first.txt' in subprocess.check_output(['xwininfo', '-root', '-tree'], env=w.env))
+            wait_for(lambda: 'first.txt' in window_tree(w.env))
             launch(second)
             cli('exec', app.name, str(exe))
             wait_for(lambda: not (app.inside / 'pid').exists())
@@ -67,6 +78,11 @@ class DialogTest(unittest.TestCase):
         finally:
             if (app.inside / 'pid').exists():
                 w.cli('stop', app.name)
+        if remember:
+            self.assertEqual(json.loads(w.cli('documents', 'list', app.name).stdout),
+                             [dict(path=str(second), access='rw', status='active')])
+            cli('documents', 'revoke', app.name, str(second))
+            self.assertEqual(json.loads(w.cli('documents', 'list', app.name).stdout), [])
         cli('remove', app.name, '--yes')
         self.assertFalse(entry.exists())
         self.assertNotIn(entry.name, handlers())

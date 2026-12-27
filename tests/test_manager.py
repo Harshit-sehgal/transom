@@ -133,6 +133,25 @@ class Manager(Base):
             with self.assertRaisesRegex(RuntimeError, 'confirmed'):
                 manager.transfer('backup', 'demo', path)
 
+    def test_single_file_access(self):
+        self.installed()
+        path = self.w.home / 'Résumé.txt'
+        path.write_text('original')
+        self.assertEqual(manager.documents('demo'), [])
+        for access in ('ro', 'rw'):
+            manager.update_document('demo', str(path), access)
+            self.assertEqual(manager.documents('demo'), [dict(path=str(path), access=access, status='active')])
+            self.assertNotIn(path.name, str(manager.describe('demo')))
+        path.unlink()
+        self.assertEqual(manager.documents('demo')[0]['status'], 'missing')
+        manager.update_document('demo', str(path), None)
+        self.assertEqual(manager.documents('demo'), [])
+        with patch.object(manager, 'invoke') as call:
+            for target, access in [(str(path), 'bad'), ('relative', 'rw'), ('bad\nfile', 'ro')]:
+                with self.assertRaises(RuntimeError):
+                    manager.update_document('demo', target, access)
+            call.assert_not_called()
+
     def test_backup_and_restore(self):
         app = self.installed()
         archive = str(self.w.home / 'New backup #1.transom.tar.gz')
@@ -209,7 +228,7 @@ except (ImportError, ValueError):
 
 class Chooser:
     def __init__(self, **kwargs):
-        self.path = sys.argv[2] if stage == 1 else sys.argv[3]
+        self.path = sys.argv[2] if stage in (1, 7) else sys.argv[3]
     def connect(self, signal, response):
         self.response = response
     def set_current_name(self, name):
@@ -259,13 +278,22 @@ def inspect():
             items['restore'].emit('clicked')
         elif stage == 6 and last == 'App restored.':
             stage = 7
+            items['remember-file'].emit('clicked')
+        elif stage == 8 and last == 'File permission saved.':
+            stage = 9
+            items['review-files'].emit('clicked')
+        elif stage == 9 and 'revoke-file' in items:
+            stage = 10
+            items['revoke-file'].emit('clicked')
+        elif stage == 11 and last == 'File permission revoked.':
+            stage = 12
             app.quit()
             return False
     return True
 GLib.timeout_add(100, inspect)
 GLib.timeout_add_seconds(60, app.quit)
 app.run(['transom-manager'])
-assert stage == 7, (stage, last)
+assert stage == 12, (stage, last)
 """
         result = subprocess.run([sys.executable, '-IBc', check, SCRIPT, installer, archive], capture_output=True,
                                 text=True, timeout=75, env={**self.w.env, 'GDK_BACKEND': 'x11', 'GTK_A11Y': 'none',

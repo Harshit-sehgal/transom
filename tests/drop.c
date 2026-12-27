@@ -13,7 +13,7 @@ static HRESULT WINAPI get_data(IDataObject *obj, FORMATETC *fmt, STGMEDIUM *med)
 {
     WCHAR names[4*MAX_PATH], *next = names;
     DROPFILES *files;
-    static const WCHAR text[] = L"Transom \u2605";
+    static const WCHAR text[] = L"Transom\r\n\u2605";
     if (stage == 1)
     {
         if (fmt->cfFormat != CF_UNICODETEXT) return DV_E_FORMATETC;
