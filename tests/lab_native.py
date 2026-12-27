@@ -116,7 +116,9 @@ def exercise(name, home, attempt, start, env, window, launch, *, app=None):
         path = app / 'prefix/drive_c/app/qalculate/user/qalculate-qt.cfg'
         number = attempt + 10
         send(env, '', 'key', '--delay', '120', 'ctrl+a', *str(number), 'plus', '3', 'Return')
-        send(env, '', 'key', 'alt+F4')
+        # Computation is asynchronous. Allow it to complete before asking
+        # the compositor to close the window and flush the on-disk history.
+        send(env, '', 'sleep', '1', 'key', 'alt+F4')
 
         def history():
             if not path.is_file():
