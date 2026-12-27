@@ -34,3 +34,18 @@ Provenance links these bytes to a workflow run. Reviewers still need to trust th
 * Only after signing succeeds does a separate job with `contents: write` download the same artifact ID, recheck the manifest and create a draft release. Neither privileged job checks out the repository or runs the packaged code. Review the evidence and verify the draft installer and manifest before manually publishing.
 
 Run `python3 -I -m unittest discover -s tests -p test_release.py -v` to exercise the installer with disposable archives and a simulated GitHub CLI. The tests check identity arguments, failure handling, version matching and tamper detection offline. They cannot validate a real GitHub OIDC identity. That requires a tagged workflow run.
+
+## 0.4 desktop preview checks
+
+Pull requests that change the runtime build a test candidate named
+`0.4.0-preview.RUN_ID`. Inspect the extracted-package logs for the frame pixel
+check, 32-bit and 64-bit dialogs, graphics, recovery and Linux file operations.
+Check the stable comparison, native startup and interactive reports separately.
+The default interactive checks exercise Notepad++ and SumatraPDF.
+
+For a broader rehearsal, dispatch the candidate workflow with `interactive`
+and `compositors` enabled. Review all 11 [interactive workflows](TESTING.md),
+both desktop picker logs and the clipboard results. Use `expanded` for additional
+X11 comparisons. Keep physical GPU, multi-monitor focus and shell placement
+checks separate from nested compositor evidence. Only a tagged release goes
+through the release signing and publication workflow.

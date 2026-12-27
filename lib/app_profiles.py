@@ -1,5 +1,6 @@
 """Reviewed defaults for known installers. No downloaded rules or executable actions."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,8 @@ def _load(path):
         if not (all(isinstance(v, str) and v.strip() for v in key) and re.fullmatch('[0-9a-f]{64}', key[2])):
             raise ValueError('invalid installer identity')
         # Extend this allowlist only together with evidence for the new setting.
-        if row['desktop'] != {'file_picker': 'wine'} or key in profiles:
+        if row['desktop'] not in ({'file_picker': 'wine'}, {'display': 'wayland'},
+                                   {'display': 'wayland', 'file_picker': 'native'}) or key in profiles:
             raise ValueError('unreviewed profile setting or duplicate identity')
         profiles[key] = row['desktop']
     return profiles
@@ -31,8 +33,23 @@ except (ValueError, OSError):
     _PROFILES = None  # A damaged optional catalogue must not prevent launching apps.
 
 
+def reviewed_archive(archive):
+    # Recognize reviewed portable ZIPs without enrolling them in catalogue updates.
+    if not _PROFILES:
+        return None
+    # Reviewed ZIPs are small. Avoid rereading large unrecognised installers.
+    if archive.seek(0, os.SEEK_END) > 64 * 1024 * 1024:
+        return None
+    archive.seek(0)
+    digest = hashlib.file_digest(archive, 'sha256').hexdigest()
+    for ident, version, sha in _PROFILES:
+        if digest == sha:
+            return dict(id=ident, version=version, sha256=sha)
+    return None
+
+
 def _match(conf):
-    src = conf.get('winget')
+    src = conf.get('winget', conf.get('portable_source'))
     if not isinstance(src, dict):
         return None
     key = tuple(src.get(k) for k in ('id', 'version', 'sha256'))

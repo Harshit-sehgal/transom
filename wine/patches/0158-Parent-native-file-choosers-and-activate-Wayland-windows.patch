@@ -1,0 +1,759 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] comdlg32, winewayland: Associate host file dialogs with their owner and handle activation
+
+diff --git a/dlls/comdlg32/portal.c b/dlls/comdlg32/portal.c
+index 2962e50..59af374 100644
+--- a/dlls/comdlg32/portal.c
++++ b/dlls/comdlg32/portal.c
+@@ -10,7 +10,12 @@
+ 
+ HRESULT portal_show(HWND owner, UINT flags, const WCHAR *name, const WCHAR *patterns, const WCHAR *ext, struct picker *p)
+ {
+-    BOOL enable;
++    BOOL enable, exported = FALSE;
++    BOOL (__cdecl *picker)(HWND, WCHAR *) = NULL;
++    HWND root = NULL, focus;
++    HMODULE driver;
++    HANDLE xid;
++    WCHAR parent[241] = {0};
+     NTSTATUS status;
+     unsigned int len;
+ 
+@@ -30,10 +35,39 @@ HRESULT portal_show(HWND owner, UINT flags, const WCHAR *name, const WCHAR *patt
+     }
+     len = lstrlenW(p->text) + 1;
+     lstrcpynW(p->text + len, patterns ? patterns : L"", 4094 - len);
++    /* Extend only when the host understands the third field and the
++     * entire request fits in one packet. Never truncate the filters. */
++    len += lstrlenW(p->text + len) + 1;
++    if (owner && GetEnvironmentVariableW(L"TRANSOM_PICKER_PARENT", NULL, 0) &&
++        (root = GetAncestor(owner, GA_ROOT)) && IsWindowVisible(root) &&
++        len + ARRAY_SIZE(parent) <= 4094)
++    {
++        if ((driver = GetModuleHandleW(L"winewayland.drv")) &&
++            (picker = (void *)GetProcAddress(driver, "__wine_wayland_picker")))
++            exported = picker(root, parent);
++        else if ((xid = GetPropW(root, L"__wine_x11_whole_window")))
++            wsprintfW(parent, L"x11:%x", HandleToULong(xid));
++
++        if (parent[0])
++        {
++            p->flags |= 8;
++            lstrcpyW(p->text + len, parent);
++        }
++    }
++    focus = GetFocus();
+     enable = owner && IsWindowEnabled(owner);
+     if (enable) EnableWindow(owner, FALSE);
+     status = WINE_UNIX_CALL(0, p);
+-    if (enable) EnableWindow(owner, TRUE);
++    if (exported) picker(root, NULL);
++    if (enable && IsWindow(owner))
++    {
++        EnableWindow(owner, TRUE);
++        /* Preserve the focused control. Never activate an app if the user
++         * switched to another window while its chooser was open. */
++        if (root && GetForegroundWindow() == root && focus &&
++            GetAncestor(focus, GA_ROOT) == root && IsWindowEnabled(focus))
++            SetFocus(focus);
++    }
+     if (status) return E_FAIL;
+     return p->text[0] ? S_OK : HRESULT_FROM_WIN32(ERROR_CANCELLED);
+ }
+diff --git a/dlls/comdlg32/portal_unix.c b/dlls/comdlg32/portal_unix.c
+index 6ed69c6..f5d2877 100644
+--- a/dlls/comdlg32/portal_unix.c
++++ b/dlls/comdlg32/portal_unix.c
+@@ -28,9 +28,11 @@ static NTSTATUS choose(void *args)
+     struct pollfd pollfd;
+     int left, ready;
+ 
+-    while (i < 4094 && count < 2)
++    int fields = (p->flags & 8) ? 3 : 2;
++
++    while (i < 4094 && count < fields)
+         if (!p->text[i++]) count++;
+-    if (count != 2) return STATUS_NOT_SUPPORTED;
++    if (count != fields) return STATUS_NOT_SUPPORTED;
+     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+     if (fd < 0) return STATUS_NOT_SUPPORTED;
+     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index 411d045..85380ab 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -31,6 +31,8 @@ SOURCES = \
+ 	window.c \
+ 	window_surface.c \
+ 	wlr-data-control-unstable-v1.xml \
++	xdg-activation-v1.xml \
++	xdg-foreign-unstable-v2.xml \
+ 	xdg-output-unstable-v1.xml \
+ 	xdg-shell.xml \
+ 	xdg-toplevel-icon-v1.xml
+diff --git a/dlls/winewayland.drv/dllmain.c b/dlls/winewayland.drv/dllmain.c
+index 0f1bc70..897b8f2 100644
+--- a/dlls/winewayland.drv/dllmain.c
++++ b/dlls/winewayland.drv/dllmain.c
+@@ -27,6 +27,19 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+ 
++/* A NULL output buffer releases the short-lived xdg-foreign handle. */
++__declspec(dllexport) BOOL __cdecl __wine_wayland_picker(HWND owner, WCHAR *parent)
++{
++    struct picker_params params = {HandleToULong(owner), !parent};
++    unsigned int i;
++
++    if (WAYLANDDRV_UNIX_CALL(picker, &params) || !parent || !params.handle[0]) return FALSE;
++    lstrcpyW(parent, L"wayland:");
++    for (i = 0; params.handle[i]; i++) parent[8 + i] = params.handle[i];
++    parent[8 + i] = 0;
++    return TRUE;
++}
++
+ /* Private OLE hook. Keep the wire structure identical for WoW64. */
+ __declspec(dllexport) int __cdecl __wine_wayland_drag(UINT op, UINT format, void *data, UINT size)
+ {
+diff --git a/dlls/winewayland.drv/unixlib.h b/dlls/winewayland.drv/unixlib.h
+index 2ff68c0..85ffb2f 100644
+--- a/dlls/winewayland.drv/unixlib.h
++++ b/dlls/winewayland.drv/unixlib.h
+@@ -23,6 +23,14 @@
+ #include "winternl.h"
+ #include "wine/unixlib.h"
+ 
++/* Keep pointers out of the WoW64 ABI. */
++struct picker_params
++{
++    UINT hwnd;
++    BOOL release;
++    char handle[233];
++};
++
+ struct drag_params
+ {
+     ULONGLONG data;
+@@ -37,6 +45,7 @@ enum waylanddrv_unix_func
+     waylanddrv_unix_func_read_events,
+     waylanddrv_unix_func_init_clipboard,
+     waylanddrv_unix_func_drag,
++    waylanddrv_unix_func_picker,
+     waylanddrv_unix_func_count,
+ };
+ 
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index dfe300a..c97cd32 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -118,6 +118,10 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         process_wayland.wl_compositor =
+             wl_registry_bind(registry, id, &wl_compositor_interface, 4);
+     }
++    else if (!strcmp(interface, "xdg_activation_v1") && !process_wayland.activation)
++        process_wayland.activation = wl_registry_bind(registry, id, &xdg_activation_v1_interface, 1);
++    else if (!strcmp(interface, "zxdg_exporter_v2") && !process_wayland.exporter)
++        process_wayland.exporter = wl_registry_bind(registry, id, &zxdg_exporter_v2_interface, 1);
+     else if (strcmp(interface, "xdg_wm_base") == 0)
+     {
+         /* Bind version 2 so that compositors (e.g., sway) can properly send tiled
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 9bca21f..3aff2ba 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -34,6 +34,73 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+ 
++static void picker_handle(void *user, struct zxdg_exported_v2 *exported, const char *handle)
++{
++    struct picker_params *params = user;
++    size_t i;
++
++    if (!params || !handle || strlen(handle) >= sizeof(params->handle)) return;
++    for (i = 0; handle[i]; ++i) if (handle[i] < ' ' || handle[i] >= 127) return;
++    strcpy(params->handle, handle);
++}
++
++static void picker_release(struct wayland_surface *surface)
++{
++    if (!surface->picker_export) return;
++    zxdg_exported_v2_destroy(surface->picker_export);
++    surface->picker_export = NULL;
++    wl_display_flush(process_wayland.wl_display);
++}
++
++NTSTATUS wayland_picker(void *args)
++{
++    static const struct zxdg_exported_v2_listener listener = {picker_handle};
++    struct picker_params *params = args;
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    struct wl_event_queue *queue;
++    struct zxdg_exporter_v2 *wrapper;
++    struct zxdg_exported_v2 *exported;
++
++    if (!process_wayland.exporter || !(data = wayland_win_data_get(ULongToHandle(params->hwnd)))) return 0;
++    if (!(surface = data->wayland_surface) || !wayland_surface_is_toplevel(surface)) goto done;
++    if (params->release)
++    {
++        picker_release(surface);
++        goto done;
++    }
++    if (surface->picker_export) goto done;
++
++    /* Never dispatch other windows' events on the caller's thread. The
++     * compositor sends the handle immediately on export_toplevel. */
++    if (!(queue = wl_display_create_queue(process_wayland.wl_display))) goto done;
++    if ((wrapper = wl_proxy_create_wrapper(process_wayland.exporter)))
++    {
++        wl_proxy_set_queue((struct wl_proxy *)wrapper, queue);
++        exported = zxdg_exporter_v2_export_toplevel(wrapper, surface->wl_surface);
++        wl_proxy_wrapper_destroy(wrapper);
++        if (exported)
++        {
++            zxdg_exported_v2_add_listener(exported, &listener, params);
++            if (wl_display_roundtrip_queue(process_wayland.wl_display, queue) >= 0 && params->handle[0])
++            {
++                zxdg_exported_v2_set_user_data(exported, NULL);
++                wl_proxy_set_queue((struct wl_proxy *)exported, process_wayland.wl_event_queue);
++                surface->picker_export = exported;
++            }
++            else
++            {
++                params->handle[0] = 0;
++                zxdg_exported_v2_destroy(exported);
++            }
++        }
++    }
++    wl_event_queue_destroy(queue);
++done:
++    wayland_win_data_release(data);
++    return 0;
++}
++
+ static struct wp_image_description_v1 *scrgb_desc;
+ static struct wp_image_description_v1 *bt2100_desc;
+ static BOOL color_manager_initialized;
+@@ -417,6 +484,9 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
+ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+ {
+     const char *app_id = getenv("TRANSOM_APP_ID");
++    const char *token;
++    struct wayland_win_data *parent;
++    HWND owner;
+     WCHAR text[1024];
+ 
+     TRACE("surface=%p\n", surface);
+@@ -436,6 +506,16 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+     if (!surface->xdg_toplevel) goto err;
+     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
+ 
++    /* A managed dialog is an xdg_toplevel too. Tell the compositor
++     * about its owner so it can keep the pair together. */
++    owner = NtUserGetWindowRelative(surface->hwnd, GW_OWNER);
++    if (owner && owner != surface->hwnd && (parent = wayland_win_data_get(owner)))
++    {
++        if (parent->wayland_surface && wayland_surface_is_toplevel(parent->wayland_surface))
++            xdg_toplevel_set_parent(surface->xdg_toplevel, parent->wayland_surface->xdg_toplevel);
++        wayland_win_data_release(parent);
++    }
++
+     if (!app_id || !*app_id) app_id = process_name;
+     if (app_id) xdg_toplevel_set_app_id(surface->xdg_toplevel, app_id);
+ 
+@@ -448,6 +528,16 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+     wayland_surface_init_fractional_scale(surface, 1.0);
+ 
+     wl_surface_commit(surface->wl_surface);
++    /* Only forward the launcher-provided token for the first normal
++     * application window. The compositor decides whether to grant focus. */
++    if (process_wayland.activation && !owner && process_name &&
++        strcmp(process_name, "explorer.exe") && strcmp(process_name, "wineboot.exe") &&
++        !(NtUserGetWindowLongW(surface->hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) &&
++        (token = getenv("XDG_ACTIVATION_TOKEN")) && *token && strlen(token) <= 1024)
++    {
++        xdg_activation_v1_activate(process_wayland.activation, token, surface->wl_surface);
++        unsetenv("XDG_ACTIVATION_TOKEN");
++    }
+     wl_display_flush(process_wayland.wl_display);
+ 
+     return;
+@@ -525,6 +615,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+         break;
+ 
+     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
++        picker_release(surface);
+         if (surface->xdg_toplevel_icon)
+         {
+             xdg_toplevel_icon_manager_v1_set_icon(
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index f757905..a77352d 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -38,6 +38,8 @@
+ #include "xdg-shell-client-protocol.h"
+ #include "wlr-data-control-unstable-v1-client-protocol.h"
+ #include "xdg-toplevel-icon-v1-client-protocol.h"
++#include "xdg-activation-v1-client-protocol.h"
++#include "xdg-foreign-unstable-v2-client-protocol.h"
+ #include "pointer-warp-v1-client-protocol.h"
+ #include "alpha-modifier-v1-client-protocol.h"
+ #include "fractional-scale-v1-client-protocol.h"
+@@ -177,6 +179,8 @@ struct wayland
+     struct zxdg_output_manager_v1 *zxdg_output_manager_v1;
+     struct wl_compositor *wl_compositor;
+     struct xdg_wm_base *xdg_wm_base;
++    struct xdg_activation_v1 *activation;
++    struct zxdg_exporter_v2 *exporter;
+     struct wl_shm *wl_shm;
+     struct wp_viewporter *wp_viewporter;
+     struct wl_subcompositor *wl_subcompositor;
+@@ -298,6 +302,7 @@ struct wayland_surface
+         {
+             struct xdg_surface *xdg_surface;
+             struct xdg_toplevel *xdg_toplevel;
++            struct zxdg_exported_v2 *picker_export;
+             struct xdg_toplevel_icon_v1 *xdg_toplevel_icon;
+         };
+         struct
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+index 62e85e1..26acae3 100644
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -124,6 +124,7 @@ static NTSTATUS waylanddrv_unix_init_clipboard(void *arg)
+ }
+ 
+ extern NTSTATUS wayland_drag(void *args);
++extern NTSTATUS wayland_picker(void *args);
+ 
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+@@ -131,6 +132,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     waylanddrv_unix_read_events,
+     waylanddrv_unix_init_clipboard,
+     wayland_drag,
++    wayland_picker,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == waylanddrv_unix_func_count);
+@@ -143,6 +145,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     waylanddrv_unix_read_events,
+     waylanddrv_unix_init_clipboard,
+     wayland_drag,
++    wayland_picker,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == waylanddrv_unix_func_count);
+diff --git a/dlls/winewayland.drv/xdg-activation-v1.xml b/dlls/winewayland.drv/xdg-activation-v1.xml
+new file mode 100644
+index 0000000..9adcc27
+--- /dev/null
++++ b/dlls/winewayland.drv/xdg-activation-v1.xml
+@@ -0,0 +1,200 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="xdg_activation_v1">
++
++  <copyright>
++    Copyright © 2020 Aleix Pol Gonzalez &lt;aleixpol@kde.org&gt;
++    Copyright © 2020 Carlos Garnacho &lt;carlosg@gnome.org&gt;
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="Protocol for requesting activation of surfaces">
++    The way for a client to pass focus to another toplevel is as follows.
++
++    The client that intends to activate another toplevel uses the
++    xdg_activation_v1.get_activation_token request to get an activation token.
++    This token is then forwarded to the client, which is supposed to activate
++    one of its surfaces, through a separate band of communication.
++
++    One established way of doing this is through the XDG_ACTIVATION_TOKEN
++    environment variable of a newly launched child process. The child process
++    should unset the environment variable again right after reading it out in
++    order to avoid propagating it to other child processes.
++
++    Another established way exists for Applications implementing the D-Bus
++    interface org.freedesktop.Application, which should get their token under
++    activation-token on their platform_data.
++
++    In general activation tokens may be transferred across clients through
++    means not described in this protocol.
++
++    The client to be activated will then pass the token
++    it received to the xdg_activation_v1.activate request. The compositor can
++    then use this token to decide how to react to the activation request.
++
++    The token the activating client gets may be ineffective either already at
++    the time it receives it, for example if it was not focused, for focus
++    stealing prevention. The activating client will have no way to discover
++    the validity of the token, and may still forward it to the to be activated
++    client.
++
++    The created activation token may optionally get information attached to it
++    that can be used by the compositor to identify the application that we
++    intend to activate. This can for example be used to display a visual hint
++    about what application is being started.
++
++    Warning! The protocol described in this file is currently in the testing
++    phase. Backward compatible changes may be added together with the
++    corresponding interface version bump. Backward incompatible changes can
++    only be done by creating a new major version of the extension.
++  </description>
++
++  <interface name="xdg_activation_v1" version="1">
++    <description summary="interface for activating surfaces">
++      A global interface used for informing the compositor about applications
++      being activated or started, or for applications to request to be
++      activated.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_activation object">
++        Notify the compositor that the xdg_activation object will no longer be
++        used.
++
++        The child objects created via this interface are unaffected and should
++        be destroyed separately.
++      </description>
++    </request>
++
++    <request name="get_activation_token">
++      <description summary="requests a token">
++        Creates an xdg_activation_token_v1 object that will provide
++        the initiating client with a unique token for this activation. This
++        token should be offered to the clients to be activated.
++      </description>
++
++      <arg name="id" type="new_id" interface="xdg_activation_token_v1"/>
++    </request>
++
++    <request name="activate">
++      <description summary="notify new interaction being available">
++        Requests surface activation. It's up to the compositor to display
++        this information as desired, for example by placing the surface above
++        the rest.
++
++        The compositor may know who requested this by checking the activation
++        token and might decide not to follow through with the activation if it's
++        considered unwanted.
++
++        Compositors can ignore unknown activation tokens when an invalid
++        token is passed.
++      </description>
++      <arg name="token" type="string" summary="the activation token of the initiating client"/>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="the wl_surface to activate"/>
++    </request>
++  </interface>
++
++  <interface name="xdg_activation_token_v1" version="1">
++    <description summary="an exported activation handle">
++      An object for setting up a token and receiving a token handle that can
++      be passed as an activation token to another client.
++
++      The object is created using the xdg_activation_v1.get_activation_token
++      request. This object should then be populated with the app_id, surface
++      and serial information and committed. The compositor shall then issue a
++      done event with the token. In case the request's parameters are invalid,
++      the compositor will provide an invalid token.
++    </description>
++
++    <enum name="error">
++      <entry name="already_used" value="0"
++             summary="The token has already been used previously"/>
++    </enum>
++
++    <request name="set_serial">
++      <description summary="specifies the seat and serial of the activating event">
++        Provides information about the seat and serial event that requested the
++        token.
++
++        The serial can come from an input or focus event. For instance, if a
++        click triggers the launch of a third-party client, the launcher client
++        should send a set_serial request with the serial and seat from the
++        wl_pointer.button event.
++
++        Some compositors might refuse to activate toplevels when the token
++        doesn't have a valid and recent enough event serial.
++
++        Must be sent before commit. This information is optional.
++      </description>
++      <arg name="serial" type="uint"
++           summary="the serial of the event that triggered the activation"/>
++      <arg name="seat" type="object" interface="wl_seat"
++           summary="the wl_seat of the event"/>
++    </request>
++
++    <request name="set_app_id">
++      <description summary="specifies the application being activated">
++        The requesting client can specify an app_id to associate the token
++        being created with it.
++
++        Must be sent before commit. This information is optional.
++      </description>
++      <arg name="app_id" type="string"
++           summary="the application id of the client being activated."/>
++    </request>
++
++    <request name="set_surface">
++      <description summary="specifies the surface requesting activation">
++        This request sets the surface requesting the activation. Note, this is
++        different from the surface that will be activated.
++
++        Some compositors might refuse to activate toplevels when the token
++        doesn't have a requesting surface.
++
++        Must be sent before commit. This information is optional.
++      </description>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="the requesting surface"/>
++    </request>
++
++    <request name="commit">
++      <description summary="issues the token request">
++        Requests an activation token based on the different parameters that
++        have been offered through set_serial, set_surface and set_app_id.
++      </description>
++    </request>
++
++    <event name="done">
++      <description summary="the exported activation token">
++        The 'done' event contains the unique token of this activation request
++        and notifies that the provider is done.
++      </description>
++      <arg name="token" type="string" summary="the exported activation token"/>
++    </event>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_activation_token_v1 object">
++        Notify the compositor that the xdg_activation_token_v1 object will no
++        longer be used. The received token stays valid.
++      </description>
++    </request>
++  </interface>
++</protocol>
+diff --git a/dlls/winewayland.drv/xdg-foreign-unstable-v2.xml b/dlls/winewayland.drv/xdg-foreign-unstable-v2.xml
+new file mode 100644
+index 0000000..cc3271d
+--- /dev/null
++++ b/dlls/winewayland.drv/xdg-foreign-unstable-v2.xml
+@@ -0,0 +1,200 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="xdg_foreign_unstable_v2">
++
++  <copyright>
++    Copyright © 2015-2016 Red Hat Inc.
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="Protocol for exporting xdg surface handles">
++    This protocol specifies a way for making it possible to reference a surface
++    of a different client. With such a reference, a client can, by using the
++    interfaces provided by this protocol, manipulate the relationship between
++    its own surfaces and the surface of some other client. For example, stack
++    some of its own surface above the other clients surface.
++
++    In order for a client A to get a reference of a surface of client B, client
++    B must first export its surface using xdg_exporter.export_toplevel. Upon
++    doing this, client B will receive a handle (a unique string) that it may
++    share with client A in some way (for example D-Bus). After client A has
++    received the handle from client B, it may use xdg_importer.import_toplevel
++    to create a reference to the surface client B just exported. See the
++    corresponding requests for details.
++
++    A possible use case for this is out-of-process dialogs. For example when a
++    sandboxed client without file system access needs the user to select a file
++    on the file system, given sandbox environment support, it can export its
++    surface, passing the exported surface handle to an unsandboxed process that
++    can show a file browser dialog and stack it above the sandboxed client's
++    surface.
++
++    Warning! The protocol described in this file is experimental and backward
++    incompatible changes may be made. Backward compatible changes may be added
++    together with the corresponding interface version bump. Backward
++    incompatible changes are done by bumping the version number in the protocol
++    and interface names and resetting the interface version. Once the protocol
++    is to be declared stable, the 'z' prefix and the version number in the
++    protocol and interface names are removed and the interface version number is
++    reset.
++  </description>
++
++  <interface name="zxdg_exporter_v2" version="1">
++    <description summary="interface for exporting surfaces">
++      A global interface used for exporting surfaces that can later be imported
++      using xdg_importer.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_exporter object">
++	Notify the compositor that the xdg_exporter object will no longer be
++	used.
++      </description>
++    </request>
++
++    <enum name="error">
++      <description summary="error values">
++        These errors can be emitted in response to invalid xdg_exporter
++        requests.
++      </description>
++      <entry name="invalid_surface" value="0" summary="surface is not an xdg_toplevel"/>
++    </enum>
++
++    <request name="export_toplevel">
++      <description summary="export a toplevel surface">
++	The export_toplevel request exports the passed surface so that it can later be
++	imported via xdg_importer. When called, a new xdg_exported object will
++	be created and xdg_exported.handle will be sent immediately. See the
++	corresponding interface and event for details.
++
++	A surface may be exported multiple times, and each exported handle may
++	be used to create an xdg_imported multiple times. Only xdg_toplevel
++        equivalent surfaces may be exported, otherwise an invalid_surface
++        protocol error is sent.
++      </description>
++      <arg name="id" type="new_id" interface="zxdg_exported_v2"
++	   summary="the new xdg_exported object"/>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="the surface to export"/>
++    </request>
++  </interface>
++
++  <interface name="zxdg_importer_v2" version="1">
++    <description summary="interface for importing surfaces">
++      A global interface used for importing surfaces exported by xdg_exporter.
++      With this interface, a client can create a reference to a surface of
++      another client.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_importer object">
++	Notify the compositor that the xdg_importer object will no longer be
++	used.
++      </description>
++    </request>
++
++    <request name="import_toplevel">
++      <description summary="import a toplevel surface">
++	The import_toplevel request imports a surface from any client given a handle
++	retrieved by exporting said surface using xdg_exporter.export_toplevel.
++	When called, a new xdg_imported object will be created. This new object
++	represents the imported surface, and the importing client can
++	manipulate its relationship using it. See xdg_imported for details.
++      </description>
++      <arg name="id" type="new_id" interface="zxdg_imported_v2"
++	   summary="the new xdg_imported object"/>
++      <arg name="handle" type="string"
++	   summary="the exported surface handle"/>
++    </request>
++  </interface>
++
++  <interface name="zxdg_exported_v2" version="1">
++    <description summary="an exported surface handle">
++      An xdg_exported object represents an exported reference to a surface. The
++      exported surface may be referenced as long as the xdg_exported object not
++      destroyed. Destroying the xdg_exported invalidates any relationship the
++      importer may have established using xdg_imported.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="unexport the exported surface">
++	Revoke the previously exported surface. This invalidates any
++	relationship the importer may have set up using the xdg_imported created
++	given the handle sent via xdg_exported.handle.
++      </description>
++    </request>
++
++    <event name="handle">
++      <description summary="the exported surface handle">
++	The handle event contains the unique handle of this exported surface
++	reference. It may be shared with any client, which then can use it to
++	import the surface by calling xdg_importer.import_toplevel. A handle
++	may be used to import the surface multiple times.
++      </description>
++      <arg name="handle" type="string" summary="the exported surface handle"/>
++    </event>
++  </interface>
++
++  <interface name="zxdg_imported_v2" version="1">
++    <description summary="an imported surface handle">
++      An xdg_imported object represents an imported reference to surface exported
++      by some client. A client can use this interface to manipulate
++      relationships between its own surfaces and the imported surface.
++    </description>
++
++    <enum name="error">
++      <description summary="error values">
++        These errors can be emitted in response to invalid xdg_imported
++        requests.
++      </description>
++      <entry name="invalid_surface" value="0" summary="surface is not an xdg_toplevel"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_imported object">
++	Notify the compositor that it will no longer use the xdg_imported
++	object. Any relationship that may have been set up will at this point
++	be invalidated.
++      </description>
++    </request>
++
++    <request name="set_parent_of">
++      <description summary="set as the parent of some surface">
++        Set the imported surface as the parent of some surface of the client.
++        The passed surface must be an xdg_toplevel equivalent, otherwise an
++        invalid_surface protocol error is sent. Calling this function sets up
++        a surface to surface relation with the same stacking and positioning
++        semantics as xdg_toplevel.set_parent.
++      </description>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="the child surface"/>
++    </request>
++
++    <event name="destroyed">
++      <description summary="the imported surface handle has been destroyed">
++	The imported surface handle has been destroyed and any relationship set
++	up has been invalidated. This may happen for various reasons, for
++	example if the exported surface or the exported surface handle has been
++	destroyed, if the handle used for importing was invalid.
++      </description>
++    </event>
++  </interface>
++
++</protocol>

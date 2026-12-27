@@ -76,6 +76,41 @@ If a case fails, check its `checks` and `error` fields. A blocked setup indicate
 unavailable dependency or unverified download. Preserve the JSON report for diagnosis,
 remove personal information before sharing, and retry just that app with `--app`.
 
+## Exercise real applications on native Wayland
+
+Use a runtime with the Wayland driver and install its [host libraries](PACKAGES.md).
+For the default nested compositor, install Weston with its X11 backend and kiosk shell.
+The optional KWin and Mutter modes need the chosen compositor and `dbus-daemon`.
+
+    tests/e2e.sh --runtime /path/to/runtime --native-workflows --output dist/interactive.json
+    tests/e2e.sh --runtime /path/to/runtime --native-workflows --compositor kwin \
+        --app notepadpp --app sumatrapdf --output dist/kwin.json
+    tests/e2e.sh --runtime /path/to/runtime --native-workflows --compositor mutter \
+        --app notepadpp --output dist/mutter.json
+    transom compatibility import dist/interactive.json
+
+The lab first runs that app's X11 workflow, then starts a nested compositor inside the private
+Xvfb display. The Windows app launches again with only the private Wayland socket and no
+`DISPLAY`. Input targets the compositor window. Screenshots sample the private display.
+The lab checks a native surface, application ID and buffer attachment before testing the
+action. A normal `--wayland` or `--compositor` run alone checks native startup.
+
+| Windows application | Evidence required from the Wayland session |
+| --- | --- |
+| Notepad++ | Open a second Unicode path in the running editor, edit, save, close and reopen twice. Compare exact bytes and preserve the first file. |
+| Notepad4, gVim, Lite XL, BowPad | Type into a generated text file, save and compare the resulting Linux file byte for byte. BowPad uses Save in its close prompt because the tested Wine configuration lacks the ribbon shortcut. |
+| SumatraPDF | Display a red page, navigate to a blue page and verify the PDF is unchanged. |
+| VLC | Play a synthetic video, observe red and blue frames and verify the input is unchanged. |
+| WinMerge | Compare two new files and verify the changed lines in the generated report. |
+| LibreOffice Writer | Edit and save an ODT, then read the updated paragraph from the archive. |
+| AutoHotkey | Dismiss a dialog and verify that the script continued by checking its output file. |
+| LibreSprite | Open a generated PNG and verify the rendered colour. |
+
+Interactive reports use separate desktop names such as `xvfb+weston-interactive`.
+Check the `native_*` result as well as `wayland`. A failure after startup keeps the
+startup evidence and identifies the failed action. The tests use synthetic files in
+Downloads and cannot establish physical GPU support or full desktop shell behavior.
+
 ## Check performance changes
 
     tests/e2e.sh --runtime /path/to/candidate --baseline /path/to/reference \

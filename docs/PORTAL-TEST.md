@@ -24,7 +24,9 @@ The same sandbox stays open while the broker forwards an existing file, grants
 a new save destination, and revokes both grants. The test checks an in-place
 edit, creation, replacement of the original with a temporary file, denial of
 an unshared neighbor, and failure to reopen either file after revocation. A
-successful run prints `PASS` and exits zero. Missing prerequisites fail the test.
+second probe grants one remembered file, checks replacement and reopening at
+the same guest path across two independent portal sessions, then clears the
+permission. A successful run prints `PASS` and exits zero. Missing prerequisites fail the test.
 
 ## Exercise Windows dialogs through GTK
 

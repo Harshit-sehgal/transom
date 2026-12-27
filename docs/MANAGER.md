@@ -38,8 +38,14 @@ same setting, review the refreshed value before retrying.
 | --- | --- |
 | Desktop | Choose display, picker, theme, scale, window grouping and tray integration. Compare your preference with the effective settings and any warnings below. Use **Run at login** to manage automatic startup. |
 | Open With | Add or remove the app as a choice in your Linux file manager for each supported file type. Your default applications stay the same. |
-| Permissions | Allow or deny network, notifications, camera, microphone and printers. Set Downloads to denied, read only or read and write. Review shared folders separately. |
+| Permissions | Allow or deny network, notifications, camera, microphone and printers. Set Downloads to denied, read only or read and write. Review remembered files and shared folders separately. |
 | Health | Review issues, inspect the last launch log, back up data, manage runtimes, rebuild launchers and enable or disable a matching reviewed compatibility profile. Explicit desktop preferences take priority over profile defaults. |
+
+**Remember file** grants access to one document on future launches. Access
+starts read-only unless you check **Allow changes to this file**. Close the app
+before changing access. **Review remembered files** shows each permission and
+lets you revoke it. The [single-file guide](DOCUMENTS.md) explains how to renew
+access after changes, a rename or a disconnected drive.
 
 **Share folder** gives the app permission to read, change and delete files throughout
 the selected directory. Use a dedicated working directory. **Revoke** removes that
@@ -65,7 +71,7 @@ are separate.
    so the manager can suggest the original app name during restore.
 2. Keep the archive private. It can contain sign-ins, app data, Windows programs,
    settings and permissions. Separately back up files in shared Linux folders.
-   Runtime builds and previous Windows environment snapshots are excluded.
+   Runtime builds, remembered file grants and previous Windows environment snapshots are excluded.
 3. Choose **Restore backup** in the sidebar and select a trusted backup you made.
    Confirm the original name. Restore requires the original Transom directory,
    an available runtime and an unused app name. Restore refuses to replace an
@@ -99,6 +105,6 @@ saved. To investigate from a terminal, use `transom diagnose APP`,
 Run `python3 -IB -m unittest discover -s tests -p test_manager.py -v`.
 The GTK test uses a private Xvfb display and temporary app data. It exercises
 cancellation, confirmation, saved settings, search and refresh. A second GTK
-test scripts the file chooser and runs a portable install, backup and restore
+test scripts the file chooser and runs a portable install, backup, restore and document permission changes
 through the CLI using a disposable test runtime. GTK tests skip when GTK 4,
 PyGObject or Xvfb is unavailable. Sandbox tests also need bubblewrap.
