@@ -10,15 +10,35 @@ import time
 PROFILES = json.loads(Path(__file__).with_name('profiles.json').read_text())
 
 
-def workflow_steps(profile):
+# Keep the interactive checks distinct from the headless Wayland startup probe.
+NATIVE_WORKFLOWS = {
+    'notepadpp': 'native_edit_reopen',
+    'sumatrapdf': 'native_pdf_render',
+    'winmerge': 'native_compare',
+    'vlc': 'native_playback',
+    'libreoffice': 'native_writer',
+    'notepad4': 'native_edit',
+    'bowpad': 'native_edit',
+    'litexl': 'native_edit',
+    'gvim': 'native_edit',
+    'autohotkey': 'native_dialog',
+    'libresprite': 'native_image',
+}
+
+
+def workflow_steps(profile, native_app=None):
+    if native_app is not None and (native_app not in NATIVE_WORKFLOWS or PROFILES[native_app] != profile):
+        raise ValueError('unsupported Wayland workflow')
     if 'tool' in profile:
         return ['setup', 'doctor', 'install', 'command', 'remove']
-    return ['setup', 'doctor', 'install', 'first', 'reopen', 'stop', 'wayland', *profile['steps'], 'remove']
+    native_steps = [NATIVE_WORKFLOWS[native_app]] if native_app else []
+    return ['setup', 'doctor', 'install', 'first', 'reopen', 'stop', 'wayland', *native_steps, *profile['steps'], 'remove']
 
 
-def evidence(row, profile, desktop):
+def evidence(name, row, profile, desktop):
+    expected = workflow_steps(profile, name if desktop[-1].endswith('-interactive') else None)
     checks = row.get('checks')
-    if (not isinstance(checks, dict) or set(checks) != set(workflow_steps(profile)) or
+    if (not isinstance(checks, dict) or set(checks) != set(expected) or
             any(s not in ('passed', 'failed', 'blocked', 'untested') for s in checks.values()) or
             sorted(row['passed']) != sorted(k for k, v in checks.items() if v == 'passed')):
         raise ValueError('invalid workflow checks')
@@ -49,8 +69,11 @@ def rows(report):
     desktop = ['unknown']
     if report['schema'] == 3 or report['schema'] == 2 and 'desktop' in report:
         desktop = report.get('desktop')
-        if desktop not in (['xvfb'], ['xvfb', 'weston'], ['xvfb', 'mutter'], ['xvfb', 'kwin']):
+        if desktop not in (['xvfb'], ['xvfb', 'weston'], ['xvfb', 'weston-interactive'],
+                            ['xvfb', 'kwin-interactive'], ['xvfb', 'mutter-interactive'], ['xvfb', 'mutter'], ['xvfb', 'kwin']):
             raise ValueError('invalid lab desktop')
+    if desktop[-1].endswith('-interactive') and report['schema'] != 3:
+        raise ValueError('interactive Wayland results require workflow checks')
     for name, row in report['apps'].items():
         profile = PROFILES.get(name)
         if (not profile or not isinstance(row, dict) or
@@ -58,7 +81,7 @@ def rows(report):
                 type(row.get('ok')) is not bool or not isinstance(row.get('passed'), list) or
                 not all(isinstance(s, str) and re.fullmatch('[a-z_]+', s) for s in row['passed'])):
             raise ValueError('unknown profile or malformed test result')
-        checks, metrics = evidence(row, profile, desktop) if report['schema'] == 3 else ({}, {})
+        checks, metrics = evidence(name, row, profile, desktop) if report['schema'] == 3 else ({}, {})
         yield (profile['id'], profile['version'], profile['sha256'], report['build'], report['timestamp'],
                row['ok'], ', '.join(row['passed']), '+'.join(desktop), json.dumps(checks), json.dumps(metrics))
 

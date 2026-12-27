@@ -20,9 +20,10 @@ sys.path[:0] = [str(HERE), str(ROOT / 'lib')]
 import lab_documents
 import lab_expanded
 import lab_matrix
+import lab_native
 import runtimes
 from virtual_display import compositor, display
-from compatibility import PROFILES as APPS, workflow_steps
+from compatibility import PROFILES as APPS, workflow_steps, NATIVE_WORKFLOWS
 
 
 def fixture(cache, spec):
@@ -227,7 +228,9 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
     steps.append('stop')
     if wayland:
         result['current'] = 'wayland'
-        with compositor(run, backend) as socket:
+        interactive = backend.endswith('-interactive')
+        stage = lab_native.nested(run, env, backend.removesuffix('-interactive')) if interactive else compositor(run, backend)
+        with stage as socket:
             config = app / 'app.json'
             original = config.read_bytes()
             conf = json.loads(original)
@@ -237,9 +240,12 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
             log.unlink(missing_ok=True)
             native = dict(env, WAYLAND_DISPLAY=socket)
             del native['DISPLAY']
-            native_inputs = launch_inputs(repeat + 1)
-            proc = subprocess.Popen([launcher, 'run', name, '--display', 'wayland', *native_inputs], env=native)
+            proc = None
             try:
+                native_inputs = launch_inputs(repeat + 1)
+                if interactive:
+                    lab_native.prepare(name, home, repeat + 1)
+                proc = subprocess.Popen([launcher, 'run', name, '--display', 'wayland', *native_inputs], env=native)
                 start = time.monotonic()
                 while True:
                     require(proc.poll() is None and time.monotonic() - start < 60, 'no Wayland window')
@@ -252,12 +258,30 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
                 time.sleep(1)
                 require(proc.poll() is None and not window(), 'Wayland launch failed or used X11')
                 steps.append('wayland')
+                if interactive:
+                    step = NATIVE_WORKFLOWS[name]
+                    result['current'] = step
+
+                    def native_window(title):
+                        return lab_native.title_matches(log.read_text(errors='replace'), title)
+
+                    def launch(uri):
+                        subprocess.run([launcher, 'run', name, '--display', 'wayland', '--', uri],
+                                       env=native, check=True, timeout=30)
+
+                    lab_native.exercise(name, home, repeat + 1, start, env, native_window, launch)
+                    if name in ('autohotkey', 'bowpad'):
+                        require(proc.wait(timeout=30) == 0, 'app did not exit cleanly')
+                    else:
+                        require(proc.poll() is None, 'app closed during native interaction')
+                    steps.append(step)
             finally:
                 try:
-                    cli('stop', name)
-                    proc.wait(timeout=15)
+                    if proc is not None and proc.poll() is None:
+                        cli('stop', name)
+                        proc.wait(timeout=15)
                 finally:
-                    if proc.poll() is None:
+                    if proc is not None and proc.poll() is None:
                         proc.kill()
                         proc.wait()
                     config.write_bytes(original)
@@ -284,7 +308,7 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
 def suite_id():
     digest = hashlib.sha256()
     for path in [ROOT / 'transom', *sorted((ROOT / 'lib').glob('*.py')),
-                 HERE / 'lab.py', HERE / 'lab_documents.py', HERE / 'lab_expanded.py', HERE / 'lab_matrix.py',
+                 HERE / 'lab.py', HERE / 'lab_documents.py', HERE / 'lab_expanded.py', HERE / 'lab_matrix.py', HERE / 'lab_native.py',
                  ROOT / 'lib/profiles.json', HERE / 'virtual_display.py']:
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
@@ -317,6 +341,8 @@ def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extend
     wayland = wayland or bool(backend)
     backend = backend or 'weston'
     switch_runtime = switch_runtime or runtime
+    if backend.endswith('-interactive') and not apps:
+        apps = list(NATIVE_WORKFLOWS)
     build = runtimes.validate(runtime)
     # A reboot invalidates timing comparisons. Avoid publishing a persistent host identifier.
     boot = Path('/proc/sys/kernel/random/boot_id')
@@ -326,7 +352,7 @@ def measure(runtime, cache, switch_runtime=None, repeat=1, wayland=False, extend
                   switch_build=build if switch_runtime == runtime else runtimes.validate(switch_runtime),
                   kernel=platform.release(), machine=platform.machine(), timestamp=int(time.time()), apps={})
     for name, spec in profiles(extended, expanded, matrix, apps).items():
-        expected = workflow_steps(spec)
+        expected = workflow_steps(spec, name if backend.endswith('-interactive') else None)
         row = dict(id=spec['id'], version=spec['version'], sha256=spec['sha256'], passed=[],
                    checks=dict.fromkeys(expected, 'untested'), ok=False, current='setup')
         report['apps'][name] = row
@@ -424,6 +450,8 @@ def main():
                         help='require matched baseline and five samples, fail on median increases over 15%%')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/compatibility.json')
     parser.add_argument('--repeat', type=int, default=1, help='number of fresh sandbox restarts after the first launch')
+    parser.add_argument('--native-workflows', action='store_true',
+                        help='exercise workflows inside a private nested compositor (default Weston)')
     parser.add_argument('--wayland', action='store_true', help='also test native Wayland with headless Weston')
     parser.add_argument('--extended', action='store_true', help='include Notepad++ and SumatraPDF workflows on Xvfb')
     parser.add_argument('--expanded', action='store_true', help='include all extended and expanded Xvfb workflows')
@@ -437,6 +465,13 @@ def main():
         parser.error('--fail-on-slowdown requires --baseline and --repeat of at least 5')
     if args.app and (args.matrix or args.extended or args.expanded):
         parser.error('use --app alone to select individual applications')
+    if args.native_workflows:
+        if args.matrix or args.extended or args.expanded or args.wayland:
+            parser.error('--native-workflows selects its own profiles, use --compositor or --app to customize')
+        args.app = args.app or list(NATIVE_WORKFLOWS)
+        if not set(args.app) <= NATIVE_WORKFLOWS.keys():
+            parser.error('supported native workflows: ' + ', '.join(NATIVE_WORKFLOWS))
+        args.compositor = (args.compositor or 'weston') + '-interactive'
     cache = args.cache.expanduser().resolve()
     options = dict(repeat=args.repeat, wayland=args.wayland, extended=args.extended,
                    expanded=args.expanded, backend=args.compositor, matrix=args.matrix, apps=args.app)
