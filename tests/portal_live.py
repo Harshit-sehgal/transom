@@ -14,7 +14,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
-import documents
+import documents, remember
 
 
 # Keep the same sandbox and bind mount for the entire lifetime of the grants.
@@ -130,6 +130,52 @@ def exercise(root, mount):
             view.close()
 
 
+def remembered_files(root, mount):
+    """Keep just one document accessible across two independent portal sessions."""
+    home = root / 'home'
+    source = home / 'persistent.txt'
+    source.write_text('original')
+    app = SimpleNamespace(name='editor', inside=root, dir=root, conf={})
+    unsafe = lambda path: not path.is_relative_to(home)
+    remember._store(app, {source: dict(access='rw', id='a' * 24, identity=remember._inspect(source, unsafe))})
+    target = remember.GUEST / ('a' * 24) / source.name
+    for attempt in (0, 1):
+        view = documents.start(app, unsafe, None, require_documents=True)
+        assert view and view.mount == mount / 'by-app' / view.identity
+        grants = remember.Session(app, unsafe, print)
+        try:
+            grants.prepare(view)
+            assert not grants.fds and grants.portal == {source}
+            assert view.selection(source, True, False) == str(target)
+            assert len(view.ids) == 1
+            code = """
+from pathlib import Path
+import sys
+doc = Path(sys.argv[1])
+assert not (doc.parent / 'private.txt').exists()
+if sys.argv[2] == '0':
+    assert doc.read_text() == 'original'
+    temporary = doc.with_name('.save.tmp')
+    temporary.write_text('edited')
+    temporary.replace(doc)
+assert doc.read_text() == 'edited'
+"""
+            subprocess.run(['setpriv', '--ambient-caps=-all', '--inh-caps=-all',
+                            'bwrap', '--unshare-all', '--die-with-parent', '--clearenv',
+                            '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+                            '--dev', '/dev', '--proc', '/proc', *grants.mounts,
+                            '/usr/bin/python3', '-IBc', code, target, str(attempt)], check=True, timeout=12)
+            assert source.read_text() == 'edited'
+            grants.finish()
+            assert remember._load(app)[source]['identity'] == remember._inspect(source, unsafe)
+        finally:
+            grants.close()
+            view.close()
+        assert not view.pending_delete
+    remember._store(app, {})
+    assert not remember.Session(app, unsafe, print)
+
+
 def session(root, libexec, runtime=None, gtk=False):
     search = os.environ["PATH"]
     # No service directories, activation, systemd or inherited session addresses.
@@ -165,6 +211,7 @@ def session(root, libexec, runtime=None, gtk=False):
         if not mount.is_mount():
             raise RuntimeError('private Documents FUSE mount unavailable')
         exercise(root, mount)
+        remembered_files(root, mount)
         if runtime:
             if gtk:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))

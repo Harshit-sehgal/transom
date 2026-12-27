@@ -197,7 +197,9 @@ class Desktop(base.Base):
             <method name="OpenFile"><arg type="s" direction="in"/><arg type="s" direction="in"/>
             <arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method></interface></node>"""
             def choose(conn, sender, path, interface, method, params, invocation):
+                assert params.unpack()[0] == 'wayland:test-window'
                 opts = params.unpack()[2]
+                assert bytes(opts['current_folder']) == b'/tmp' + bytes(1)
                 assert opts['multiple'] and opts['filters'][0][1] == [(0, '*.txt')]
                 handle = d.ROOT+'/request/'+sender[1:].replace('.', '_')+'/'+opts['handle_token']
                 invocation.return_value(GLib.Variant('(o)', (handle,)))
@@ -206,7 +208,10 @@ class Desktop(base.Base):
             bus.register_object(d.ROOT, Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0], choose, None, None)
             def test():
                 try:
-                    print(d.choose(bus, 'demo', 2, '', '*.txt', threading.Event())[0])
+                    request = threading.Event()
+                    request.parent = 'wayland:test-window'
+                    request.folder_hint = d.Path('/tmp')
+                    print(d.choose(bus, 'demo', 2, '', '*.txt', request)[0])
                 finally:
                     loop.quit()
             Gio.bus_own_name_on_connection(bus, d.SERVICE, 0, lambda *args: threading.Thread(target=test).start(), None)

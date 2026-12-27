@@ -3,12 +3,42 @@
     "id": "PuTTY.PuTTY",
     "version": "0.83",
     "sha256": "16cbe40fb24ce2d422afddb5a90a5801ced32ef52c22c2fc77b25a90837f28ad",
-    "desktop": {"file_picker": "wine"}
+    "desktop": {
+      "file_picker": "wine"
+    }
   },
   {
     "id": "7zip.7zip",
     "version": "26.06",
     "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
-    "desktop": {"file_picker": "wine"}
+    "desktop": {
+      "file_picker": "wine"
+    }
+  },
+  {
+    "id": "Notepad++.Notepad++",
+    "version": "8.8.8",
+    "sha256": "b8bc370b76653c194caf32450056030be580b9fa97348fb31b2e2e61ee8d2393",
+    "desktop": {
+      "display": "wayland",
+      "file_picker": "native"
+    }
+  },
+  {
+    "id": "zufuliu.notepad4",
+    "version": "26.12r6496",
+    "sha256": "05985dc64976094218c95cfe34f416e9024e998a7e2fbb069204ac75f46d11a7",
+    "desktop": {
+      "display": "wayland",
+      "file_picker": "native"
+    }
+  },
+  {
+    "id": "SumatraPDF.SumatraPDF",
+    "version": "3.6.1",
+    "sha256": "98b33a518d42986856d225064b0cd2d3643ecf78cbf84ab873d26cc51877a544",
+    "desktop": {
+      "display": "wayland"
+    }
   }
 ]

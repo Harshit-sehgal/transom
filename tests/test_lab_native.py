@@ -1,0 +1,98 @@
+"""Interactive Wayland evidence must demonstrate a workflow beyond a successful launch."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import lab
+import lab_native
+import compatibility
+
+
+class Native(unittest.TestCase):
+    def report(self, name):
+        profile = lab.APPS[name]
+        steps = compatibility.workflow_steps(profile, name)
+        row = dict(profile, checks=dict.fromkeys(steps, 'passed'), ok=True, passed=steps)
+        return dict(schema=3, build='a' * 64, timestamp=1, apps={name: row},
+                    desktop=['xvfb', 'weston-interactive'])
+
+    def test_import_requires_native_step(self):
+        self.assertGreaterEqual(len(compatibility.NATIVE_WORKFLOWS), 10)
+        for name, step in compatibility.NATIVE_WORKFLOWS.items():
+            with self.subTest(app=name):
+                report = self.report(name)
+                row = report['apps'][name]
+                value, = compatibility.rows(report)
+                self.assertEqual(json.loads(value[-2])[step], 'passed')
+                row['passed'].remove(step)
+                row['checks'][step] = 'failed'
+                with self.assertRaises(ValueError):
+                    list(compatibility.rows(report))
+                row['ok'] = False
+                failed, = compatibility.rows(report)
+                self.assertFalse(failed[5])
+                del row['checks'][step]
+                with self.assertRaises(ValueError):
+                    list(compatibility.rows(report))
+
+    def test_startup_only_and_legacy_reports_are_distinct(self):
+        report = self.report('notepadpp')
+        with self.assertRaises(ValueError):
+            list(compatibility.rows(dict(report, schema=2)))
+        with self.assertRaises(ValueError):
+            list(compatibility.rows(dict(report, desktop=['xvfb', 'kwin'])))
+        with self.assertRaises(ValueError):
+            compatibility.workflow_steps(lab.APPS['jq'], 'jq')
+
+    def test_input_targets_private_compositor(self):
+        with (patch.dict('os.environ', {'DISPLAY': ':1', 'WAYLAND_DISPLAY': 'wayland-0',
+                                        'XAUTHORITY': '/real', 'DBUS_SESSION_BUS_ADDRESS': 'private'}),
+              patch.object(lab_native.subprocess, 'check_output', return_value='    0x1234 "mutter": ()'),
+              patch.object(lab_native.subprocess, 'run') as run):
+            lab_native.send({'DISPLAY': ':998'}, '', 'key', 'Return')
+        env = run.call_args.kwargs['env']
+        self.assertEqual(env['DISPLAY'], ':998')
+        self.assertNotIn('WAYLAND_DISPLAY', env)
+        self.assertNotIn('XAUTHORITY', env)
+        self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', env)
+        self.assertIn('0x1234', run.call_args.args[0])
+
+    def test_stale_title_does_not_count(self):
+        trace = ' -> xdg_toplevel#7.set_title("one")\n -> xdg_toplevel@8.set_title("two")\n'
+        self.assertTrue(lab_native.title_matches(trace, 'two'))
+        self.assertFalse(lab_native.title_matches(trace, 'one'))
+        self.assertFalse(lab_native.title_matches('unrelated log message', 'log'))
+
+    def test_editor_requires_saved_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / 'Downloads').mkdir()
+            path = home / 'Downloads/letter 2.txt'
+            path.write_text('sample 2\n')
+            def verify(predicate, failure):
+                if not predicate():
+                    raise RuntimeError(failure)
+            with patch.object(lab_native, 'wait_for', verify), patch.object(lab_native, 'send') as send:
+                args = ('notepad4', home, 2, 0, {}, lambda name: True, None)
+                with self.assertRaisesRegex(RuntimeError, 'expected bytes'):
+                    lab_native.exercise(*args)
+                send.side_effect = lambda *args: path.write_text('sample 2test\n')
+                lab_native.exercise(*args)
+
+
+class WindowTree(unittest.TestCase):
+    def test_transient_x11_window(self):
+        error = lab.subprocess.CalledProcessError(1, 'xwininfo', stderr='X Error: 9: Bad Drawable')
+        with patch.object(lab.subprocess, 'check_output', side_effect=[error, 'PuTTY']):
+            self.assertEqual(lab.window_tree({}), 'PuTTY')
+        with patch.object(lab.subprocess, 'check_output', side_effect=error) as read:
+            with self.assertRaises(lab.subprocess.CalledProcessError):
+                lab.window_tree({})
+            self.assertEqual(read.call_count, 4)
+        error.stderr = 'unable to open display'
+        with patch.object(lab.subprocess, 'check_output', side_effect=error) as read:
+            with self.assertRaises(lab.subprocess.CalledProcessError):
+                lab.window_tree({})
+            self.assertEqual(read.call_count, 1)

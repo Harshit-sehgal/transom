@@ -27,10 +27,12 @@ class Clipboard(unittest.TestCase):
         subprocess.run(['x86_64-w64-mingw32-gcc', Path(__file__).with_suffix('.c'), '-o',
                         app.home / 'clipboard.exe', '-lshell32'], check=True)
         samples = [
-            ('text/plain;charset=utf-8', 'Héllo 世界'.encode()),
+            ('text/plain;charset=utf-8', 'Héllo 世界\nsecond\r\nthird\n'.encode()),
             ('text/html', b'<strong>Transom</strong>'),
             ('image/png', base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')),
-            ('text/uri-list', (shared.as_uri() + '\r\n' + private.as_uri() + '\r\n').encode()),
+            ('text/uri-list', ('# selection\r\n' + shared.as_uri().replace('file:///', 'file://localhost/') +
+                               '\r\n' + private.as_uri() + '\r\n' +
+                               shared.as_uri().replace('file:///', 'file://remote/') + '\r\n').encode()),
         ]
         with (compositor(world.run, 'kwin') as socket,
               patch.dict(os.environ, WAYLAND_DISPLAY=socket), patch.object(T, 'RUNTIME', runtime),
@@ -59,6 +61,8 @@ class Clipboard(unittest.TestCase):
                     actual = subprocess.check_output(['wl-paste', '--type', mime, '--no-newline'], env=env, timeout=5)
                     if mime == 'text/uri-list':
                         self.assertEqual([T.documents.local_path(uri) for uri in actual.decode().splitlines()], [shared])
+                    elif mime.startswith('text/plain'):
+                        self.assertEqual(actual, data.replace(b'\r\n', b'\n'))
                     else:
                         self.assertEqual(actual, data)
             (downloads / 'done').touch()
