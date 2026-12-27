@@ -143,3 +143,23 @@ touch "$HOME/verified"
                     self.assertIn(f'still running (process {process.pid})', result.stderr)
                 finally:
                     process.terminate()
+
+    def test_manager_menu_ownership(self):
+        root = self.base.parent
+        manager = root / 'lib/tools/transom-manager'
+        manager.parent.mkdir()
+        manager.write_text('#!/bin/sh\nexit 0\n')
+        manager.chmod(0o755)
+        subprocess.run(['tar', '-czf', self.launcher, 'lib'], cwd=root, check=True)
+        self.fixture(''.join(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n'
+                             for f in self.dist.iterdir() if f != self.manifest))
+        menu = root / 'menu/org.transom.Manager.desktop'
+        self.env['TRANSOM_MENU'] = str(menu.parent)
+        self.install('--manager')
+        self.assertIn(f'Exec="{self.base}/lib/tools/transom-manager"', menu.read_text())
+        subprocess.run(['bash', INSTALL, '--uninstall'], env=self.env, check=True, capture_output=True)
+        self.assertFalse(menu.exists())
+        menu.write_text('owned by another app')
+        self.install('--manager')
+        subprocess.run(['bash', INSTALL, '--uninstall'], env=self.env, check=True, capture_output=True)
+        self.assertEqual(menu.read_text(), 'owned by another app')

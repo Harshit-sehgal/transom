@@ -67,6 +67,28 @@ sync_manager() {
   elif owns_manager_link; then
     rm -f "$manager_link"
   fi
+  # An absolute Exec works even when ~/.local/bin is missing from the desktop PATH.
+  python3 -I - "$manager_tool" "$base/lib/.manager-enabled" <<'PYTHON' || say "could not update the manager menu entry"
+import os, pathlib, re, sys
+
+tool, enabled = map(pathlib.Path, sys.argv[1:])
+menu = pathlib.Path(os.environ.get('TRANSOM_MENU') or pathlib.Path.home() / '.local/share/applications')
+entry = menu / 'org.transom.Manager.desktop'
+if re.search(r'[\x00-\x1f\x7f]', str(tool)):
+    sys.exit('invalid manager path')
+command = re.sub(r'(["`$\\])', r'\\\1', str(tool.absolute())).replace('%', '%%').replace('\\', '\\\\')
+text = ('[Desktop Entry]\nType=Application\nName=Transom Manager\nComment=Manage Windows apps\n'
+        f'Exec="{command}"\nIcon=system-software-install\nTerminal=false\nCategories=System;Utility;\n')
+if enabled.is_file() and tool.is_file() and os.access(tool, os.X_OK):
+    menu.mkdir(parents=True, exist_ok=True)
+    try:
+        with entry.open('x') as f:
+            f.write(text)
+    except FileExistsError:
+        pass  # Preserve entries from other installations or user edits.
+elif not entry.is_symlink() and entry.is_file() and entry.read_bytes() == text.encode():
+    entry.unlink()
+PYTHON
 }
 
 # ---- an app running from the runtime must not be pulled away -------------------------------------------------------

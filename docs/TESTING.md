@@ -40,3 +40,56 @@ not".
 
     transom remove NAME
     bash install.sh --uninstall --purge     # Transom itself and every app in it, with their data
+
+## Reproduce a pinned workflow
+
+For automated testing, work from a source checkout. Supply a trusted, extracted Transom runtime.
+Install the [lab dependencies](RUNTIMES.md#run-the-real-application-checks), xdotool and Pillow
+with XCB support. Each app gets a disposable home, menu and Xvfb display. The lab downloads
+publisher files over HTTPS, checks the pinned SHA-256 on every run, then installs them.
+Set `TRANSOM_E2E_DL` to reuse a cache. Allow space for downloads, the extracted applications
+and a temporary Wine prefix. Review each publisher's terms before running a suite.
+
+    tests/e2e.sh --runtime /path/to/runtime --app bowpad --app jq --output dist/selected.json
+    tests/e2e.sh --runtime /path/to/runtime --matrix --output dist/matrix.json
+    transom compatibility import dist/matrix.json
+    transom compatibility bowpad
+
+Use `--app` as many times as needed to reproduce individual cases. Omit suite options
+for the two release checks. The `--extended` and `--expanded` options retain the four-
+and eight-app suites. The optional `--matrix` runs every profile in `lib/profiles.json`.
+Use `tests/e2e.sh --help` for the current app keys. The matrix includes two different
+kinds of checks.
+
+* Desktop profiles check menu registration, initial window, reopen, shutdown and removal.
+  The report lists additional checks separately. For example, the DB Browser for SQLite
+  test creates a local database and checks for its filename in the window title. The
+  AutoHotkey test runs a generated message box script. The gVim portable archive needs
+  its OLE type library registered inside the disposable prefix before opening a file.
+  A window check alone cannot establish that every feature works.
+* Command-line profiles install a standalone Windows executable and use `transom exec`
+  with generated Linux files in Downloads. Checks include search results, structured data
+  extraction, file modification and compression round trips. Each run uses new files.
+  These cases do not exercise desktop windows or Wayland.
+
+If a case fails, check its `checks` and `error` fields. A blocked setup indicates an
+unavailable dependency or unverified download. Preserve the JSON report for diagnosis,
+remove personal information before sharing, and retry just that app with `--app`.
+
+## Check performance changes
+
+    tests/e2e.sh --runtime /path/to/candidate --baseline /path/to/reference \
+        --app putty --repeat 5 --fail-on-slowdown --output dist/comparison.json
+
+Run on an otherwise idle machine. The baseline directory runs the same launcher and
+fixtures on the reference and candidate builds. A prior JSON report is also accepted.
+Comparison requires the same boot, kernel, architecture, desktop and suite fingerprint.
+Reopen and shutdown timings are medians across fresh starts after the initial launch.
+Process-tree RSS is sampled when the window appears and can count shared pages more than
+once. Command timings cover the complete workload, including launching Wine.
+
+By default a median increase above 15% generates a warning when both runs have at least
+five samples. With `--fail-on-slowdown`, the lab also exits unsuccessfully for a warning,
+missing baseline evidence, unmatched conditions or insufficient samples. See
+`performance_failures` in the candidate report. Recheck noisy results on a quiet machine
+before attributing a change to Wine.

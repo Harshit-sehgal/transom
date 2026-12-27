@@ -73,15 +73,22 @@ programs without an AppArmor profile; the installer and `doctor` tell you how to
     transom update [NAME | --all]
     transom auto-update on|off|status
     transom stop NAME
+    transom backup NAME PATH
+    transom restore NAME PATH
+    transom prepare
     transom logs NAME
     transom remove NAME
 
 `transom --help` lists all of them.
 
+**Backup and recovery.** Close the app and run `transom backup APP PATH` to save its private data and settings.
+Use `transom restore APP PATH` for a missing installation. Only restore trusted archives.
+See [recovery](docs/RECOVERY.md) for the scope of a backup and how to prepare a fresh Wine environment ahead of time.
+
 **Optional GTK manager.** With a release that includes the manager, use
-`./install.sh --manager` and run `transom-manager`. It requires GTK 4 and PyGObject
+`./install.sh --manager` and open Transom Manager from the app menu or run `transom-manager`. It requires GTK 4 and PyGObject
 (`gir1.2-gtk-4.0` and `python3-gi` on Ubuntu). From a source checkout, run
-`tools/transom-manager` against your installed apps. Search, launch, adjust desktop
+`tools/transom-manager` against your installed apps. Install local apps, search, back up, restore, switch runtimes, adjust desktop
 settings, grant folder access or repair missing launchers. The [manager guide](docs/MANAGER.md)
 explains confirmation and recovery. The launcher works independently of GTK.
 
