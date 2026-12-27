@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_transom import T, World
+from virtual_display import window_tree
 
 
 class DialogTest(unittest.TestCase):
@@ -68,7 +69,7 @@ class DialogTest(unittest.TestCase):
         self.assertIn(entry.name, listing)
         try:
             launch(first)
-            wait_for(lambda: b'first.txt' in subprocess.check_output(['xwininfo', '-root', '-tree'], env=w.env))
+            wait_for(lambda: 'first.txt' in window_tree(w.env))
             launch(second)
             cli('exec', app.name, str(exe))
             wait_for(lambda: not (app.inside / 'pid').exists())

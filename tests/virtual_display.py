@@ -3,6 +3,19 @@ import contextlib
 import os
 import select
 import subprocess
+import time
+
+
+def window_tree(env):
+    """A transient window can vanish between XQueryTree and XGetGeometry."""
+    for attempt in range(4):
+        try:
+            return subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, timeout=5,
+                                           stderr=subprocess.PIPE, text=True, errors='replace')
+        except subprocess.CalledProcessError as error:
+            if attempt == 3 or not any(reason in (error.stderr or '') for reason in ('Bad Drawable', 'Bad Window')):
+                raise
+            time.sleep(.05)
 
 
 @contextlib.contextmanager
@@ -31,7 +44,6 @@ def display():
 @contextlib.contextmanager
 def weston(run):
     """Start a private compositor. Tests never talk to an existing Wayland desktop."""
-    import time
     run.chmod(0o700)
     name = 'transom-test'
     proc = subprocess.Popen(['weston', '--backend=headless-backend.so', '--shell=kiosk-shell.so',
@@ -56,7 +68,6 @@ def weston(run):
 def compositor(run, name='weston', *, screen=None):
     """A disposable compositor with a private session bus and settings."""
     import tempfile
-    import time
     if name == 'weston':
         with weston(run) as socket:
             yield socket

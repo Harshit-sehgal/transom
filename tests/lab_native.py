@@ -7,7 +7,7 @@ import subprocess
 import lab_documents
 import lab_expanded
 from lab_documents import wait_for
-from virtual_display import compositor
+from virtual_display import compositor, window_tree
 
 
 def host(env):
@@ -49,7 +49,7 @@ def nested(run, env, backend='weston'):
 def send(env, title, *commands):
     # Focus XTEST on the nested compositor only. Never target an existing desktop.
     private = host(env)
-    tree = subprocess.check_output(['xwininfo', '-root', '-tree'], env=private, timeout=5, text=True)
+    tree = window_tree(private)
     targets = re.findall(r'^\s*(0x[0-9a-f]+) "(?:Weston Compositor|KDE Wayland Compositor|mutter)', tree, re.M)
     if len(targets) != 1:
         raise RuntimeError('expected exactly one nested compositor')

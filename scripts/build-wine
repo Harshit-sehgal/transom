@@ -68,6 +68,13 @@ fi
   [ -f "$work/build/Makefile" ] ||
     run ../src/configure --prefix=/opt/transom --enable-archs=x86_64,i386 --disable-tests \
       'CC=ccache gcc' 'x86_64_CC=ccache x86_64-w64-mingw32-gcc' 'i386_CC=ccache i686-w64-mingw32-gcc'
+  # Missing font metrics can crash WinMerge and prevent Writer from opening.
+  for feature in FREETYPE FONTCONFIG; do
+    grep -q "^#define SONAME_LIB$feature " "$work/build/include/config.h" || {
+      echo "build-wine: Wine was configured without $feature" >&2
+      exit 1
+    }
+  done
   run make -j"$cpus"
   run make install DESTDIR=/w/stage
 } 2>&1 | tee "$work/logs/build.log" | tail -n 5

@@ -80,3 +80,19 @@ class Native(unittest.TestCase):
                     lab_native.exercise(*args)
                 send.side_effect = lambda *args: path.write_text('sample 2test\n')
                 lab_native.exercise(*args)
+
+
+class WindowTree(unittest.TestCase):
+    def test_transient_x11_window(self):
+        error = lab.subprocess.CalledProcessError(1, 'xwininfo', stderr='X Error: 9: Bad Drawable')
+        with patch.object(lab.subprocess, 'check_output', side_effect=[error, 'PuTTY']):
+            self.assertEqual(lab.window_tree({}), 'PuTTY')
+        with patch.object(lab.subprocess, 'check_output', side_effect=error) as read:
+            with self.assertRaises(lab.subprocess.CalledProcessError):
+                lab.window_tree({})
+            self.assertEqual(read.call_count, 4)
+        error.stderr = 'unable to open display'
+        with patch.object(lab.subprocess, 'check_output', side_effect=error) as read:
+            with self.assertRaises(lab.subprocess.CalledProcessError):
+                lab.window_tree({})
+            self.assertEqual(read.call_count, 1)

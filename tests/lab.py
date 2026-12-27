@@ -22,7 +22,7 @@ import lab_expanded
 import lab_matrix
 import lab_native
 import runtimes
-from virtual_display import compositor, display
+from virtual_display import compositor, display, window_tree
 from compatibility import PROFILES as APPS, workflow_steps, NATIVE_WORKFLOWS
 
 
@@ -93,8 +93,7 @@ def workflow(runtime, root, screen, name, spec, installer, result, switch_runtim
         return r.stdout
 
     def window(title=spec.get('window')):
-        return title in subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, timeout=5,
-                                                text=True, errors='replace')
+        return title in window_tree(env)
 
     steps = result['passed']
     result['current'] = 'doctor'

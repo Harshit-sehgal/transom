@@ -8,7 +8,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab import APPS, ROOT, fixture
-from virtual_display import display
+from virtual_display import display, window_tree
 
 
 def run(runtime, cache):
@@ -40,7 +40,7 @@ def run(runtime, cache):
         proc = subprocess.Popen([launcher, 'run', 'putty'], env=env)
         try:
             deadline = time.monotonic() + 60
-            while spec['window'] not in subprocess.check_output(['xwininfo', '-root', '-tree'], env=env, text=True):
+            while spec['window'] not in window_tree(env):
                 if proc.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError('restored PuTTY did not show a window')
                 time.sleep(.2)
