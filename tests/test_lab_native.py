@@ -81,6 +81,18 @@ class Native(unittest.TestCase):
         self.assertFalse(lab_native.title_matches(trace, 'letter.txt'))
         self.assertTrue(lab_native.title_matches(trace + '{app} xdg_toplevel#3.destroy()', 'letter.txt'))
 
+    def test_dialog_title_precedes_keyboard_focus(self):
+        trace = ('{app} get_xdg_surface(new id xdg_surface#59, wl_surface#53)\n'
+                 '{app} xdg_surface#59.get_toplevel(new id xdg_toplevel#60)\n'
+                 '{app} xdg_toplevel#60.set_title("Create Folder")\n'
+                 '{other} wl_keyboard#29.enter(18, wl_surface#53, array[0])\n')
+        self.assertFalse(lab_native.focused_dialog(trace, 'Create'))
+        trace += '{app} wl_keyboard#29.enter(19, wl_surface#53, array[0])\n'
+        self.assertTrue(lab_native.focused_dialog(trace, 'Create'))
+        self.assertTrue(lab_native.focused_dialog(trace.replace('#', '@'), 'Create'))
+        self.assertFalse(lab_native.focused_dialog(trace + '{app} xdg_toplevel#60.destroy()', 'Create'))
+        self.assertFalse(lab_native.focused_dialog(trace + '{app} wl_keyboard#29.leave(20, wl_surface#53)', 'Create'))
+
     def test_dialog_must_reopen_after_cancel(self):
         def verify(predicate, failure):
             if not predicate():

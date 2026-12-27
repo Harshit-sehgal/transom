@@ -267,6 +267,7 @@ def desktop_workflow(name, spec, app, home, run, env, launcher, result, repeat, 
                     if name == '7zip':
                         native_inputs = ['--', (home / 'Downloads').as_uri()]
                 if automatic:
+                    lab_desktop.wait_for_desktop(run, socket)
                     return lab_desktop.run(name, app, env, socket, native_inputs, repeat + 1, window, cli, result)
                 proc = subprocess.Popen([launcher, 'run', name, '--display', 'wayland', *native_inputs], env=native)
                 start = time.monotonic()

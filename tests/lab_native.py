@@ -77,6 +77,34 @@ def title_matches(trace, title):
     return bool(visible) and title in next(reversed(visible.values()))
 
 
+def focused_dialog(trace, title):
+    """Resolve the keyboard's wl_surface back to the titled xdg_toplevel."""
+    surfaces, windows, titles = {}, {}, {}
+    focused = None
+    for line in trace.split('\n'):
+        if 'xdg_' not in line and 'wl_keyboard' not in line:
+            continue
+        owner = re.search(r'\{([^}]+)\}', line)
+        client = owner[1] if owner else ''
+        if m := re.search(r'get_xdg_surface\(new id xdg_surface[#@](\d+), wl_surface[#@](\d+)', line):
+            surfaces[client, m[1]] = client, m[2]
+        elif m := re.search(r'xdg_surface[#@](\d+)\.get_toplevel\(new id xdg_toplevel[#@](\d+)', line):
+            key = client, m[2]
+            windows[key] = surfaces.get((client, m[1]))
+            titles.pop(key, None)
+        elif m := re.search(r'xdg_toplevel[#@](\d+)\.set_title\("(.*)', line):
+            titles[client, m[1]] = m[2]
+        elif m := re.search(r'xdg_toplevel[#@](\d+)\.destroy\(', line):
+            titles.pop((client, m[1]), None)
+        elif m := re.search(r'wl_keyboard[#@]\d+\.(enter|leave)\(\d+, wl_surface[#@](\d+)', line):
+            surface = client, m[2]
+            if m[1] == 'enter':
+                focused = surface
+            elif focused == surface:
+                focused = None
+    return focused is not None and any(title in text and windows.get(key) == focused for key, text in titles.items())
+
+
 SPRITE = ((52, 86, 120), (196, 63, 77))
 
 
@@ -109,7 +137,11 @@ def exercise(name, home, attempt, start, env, window, launch, *, app=None):
         lab_expanded.database(env, home, None, attempt, start, window)
     elif name in ('doublecmd', '7zip'):
         send(env, '', 'key', 'F7')
-        wait_for(lambda: window('Create'), 'new folder dialog missing')
+        # On KWin the title can be published before the keyboard enters
+        # the dialog. A premature Ctrl+A can leave the default name intact.
+        log = app / 'last-run.log'
+        wait_for(lambda: focused_dialog(log.read_text(errors='replace'), 'Create'),
+                 'new folder dialog did not receive keyboard focus')
         send(env, '', 'key', '--delay', '80', 'ctrl+a', 'd', 'e', 'm', 'o', 'Return')
         wait_for(lambda: (folder / 'demo').is_dir(), 'directory not created in shared folder')
     elif name == 'qalculate-qt':

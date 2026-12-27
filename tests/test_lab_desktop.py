@@ -31,6 +31,12 @@ class DesktopLaunch(unittest.TestCase):
         entry.write_text(f'[Desktop Entry]\nExec="transom" "run" "notepad4" "{ident}" "--" %U\n')
         return entry
 
+    def test_wait_for_compositor_registry(self):
+        with patch.object(lab_desktop.desktop, 'wayland_protocols', side_effect=[
+                {'wl_compositor': 1}, {'wl_compositor': 1, 'wl_shm': 1, 'xdg_wm_base': 1}]) as probe:
+            lab_desktop.wait_for_desktop(self.root, 'private-test')
+            self.assertEqual(probe.call_count, 2)
+
     def test_select_primary_or_requested_component(self):
         for ident, inputs in [('notepad4', ['--', self.doc]), ('matepath', ['matepath', '--', self.doc])]:
             with self.subTest(ident=ident):

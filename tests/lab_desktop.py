@@ -3,8 +3,10 @@ import json
 from pathlib import Path
 import subprocess
 import time
+from unittest.mock import patch
 
 import app_profiles
+import desktop
 import lab_native
 from compatibility import NATIVE_WORKFLOWS, PROFILES, DESKTOP_WORKFLOWS
 
@@ -13,6 +15,14 @@ def reviewed():
     """The default set tracks reviewed package hashes, independently of local reports."""
     return [name for name in DESKTOP_WORKFLOWS
             if app_profiles.defaults({'portable_source': PROFILES[name]}).get('display') == 'wayland']
+
+
+def wait_for_desktop(run, socket):
+    # A fresh KWin can have a listening socket before it serves registry
+    # requests. Measure the application launch only once the desktop is up.
+    with patch.dict('os.environ', WAYLAND_DISPLAY=socket):
+        lab_native.wait_for(lambda: {'wl_compositor', 'wl_shm', 'xdg_wm_base'} <= desktop.wayland_protocols(run).keys(),
+                            'nested compositor did not advertise the required globals')
 
 
 def activation(menu, name, conf, inputs):
