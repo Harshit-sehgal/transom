@@ -17,8 +17,9 @@ Use `transom desktop show APP` to inspect configured settings and the capabiliti
     transom desktop set putty theme dark
 
 The diagnostic reports session sockets, the default runtime's drivers, portal interfaces and device
-availability. A listed driver can still be missing a system library. Check `transom logs putty` for load
-errors and install your distribution's Wayland client, EGL, xkbcommon and xkbregistry libraries.
+availability. Check `wayland_missing` for missing system libraries. If any are missing,
+`wayland_install` suggests a command for apt, dnf or pacman where available. Transom never
+runs that command. For other systems see [packages](PACKAGES.md).
 
 * `auto` keeps X11 or XWayland. An explicit `wayland` request requires a local, user-owned Wayland socket
   and a compatible runtime with winewayland. Native Wayland uses the Transom app ID. X11 grouping by
@@ -142,10 +143,20 @@ does not handle virtual files, drag previews or app-specific formats.
     python3 -I tests/clipboard.py /path/to/runtime
     python3 -I tests/tray.py /path/to/runtime
     python3 -I tests/drop.py /path/to/runtime
+    python3 -I tests/hotplug.py /path/to/runtime
+    python3 -I tests/graphics.py /path/to/runtime x86_64 i686
     tests/e2e.sh --runtime /path/to/runtime --wayland --repeat 5 --output /tmp/transom.json
 
 The Windows probes require MinGW, PyGObject, Xvfb, xwininfo and bubblewrap. Omit the
 architecture to also test the picker with i686 on a WoW64-capable machine.
+
+* The hotplug probe starts a private Sway compositor with headless outputs. One Windows
+  process repeatedly enumerates the monitors while the second output is added, rescaled,
+  disabled and re-enabled. It checks 96, 120, 144 and 192 DPI. No real display is changed.
+* The graphics probe checks pixel readback and presentation using OpenGL and Direct3D 9 on
+  Xvfb and headless Weston. It reports the OpenGL renderer. A software renderer such as
+  llvmpipe verifies the graphics APIs only. Physical GPU drivers and actual monitor cables
+  need separate hardware testing. Use only `x86_64` on kernels without i386 compatibility.
 
 * The picker probe uses a scripted chooser with real Linux files and no Documents mount.
   It verifies editing by replacement, Save As, cancellation and multiple selections.

@@ -1030,7 +1030,7 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
         die(f'{app.name} was removed')
     conf = settings()
     if conf.get('_backend') == 'wayland' and (missing := desktop.wayland_missing(runtime_root(conf))):
-        die('install the missing Wayland libraries or choose X11: ' + ', '.join(missing))
+        die('install the missing Wayland libraries or choose X11: ' + ', '.join(missing) + '\n' + desktop.wayland_hint(missing))
     app.updates.mkdir(exist_ok=True)      # bound read only: it has to exist for a sandbox that stays open to see files put there later
     for f in SESSION_FILES:
         (inside / f).unlink(missing_ok=True)
@@ -3129,8 +3129,8 @@ def doctor_checks():
         add('warn', 'the session bus is on an abstract socket: a sandbox with the host network can reach it and skip the filter')
     add('ok' if (RUN / 'pulse/native').exists() else 'warn', 'sound server found' if (RUN / 'pulse/native').exists() else
         f'no sound server socket at {RUN}/pulse/native: apps will be silent')
-    for lib in desktop.wayland_missing(RUNTIME):
-        add('warn', f'{lib} is missing: native Wayland cannot open windows')
+    if missing := desktop.wayland_missing(RUNTIME):
+        add('warn', 'native Wayland needs ' + ', '.join(missing) + ' (' + desktop.wayland_hint(missing) + ')')
     for lib, why in LIBRARIES.items():
         if not find_library(lib):
             add('warn', f'{lib} is missing: {why}')
@@ -3278,6 +3278,7 @@ def graphics(conf, override=None):
 def cmd_doctor(args):
     if '--desktop' in args:
         info = desktop.capabilities(RUNTIME, RUN)
+        info['wayland_install'] = desktop.wayland_hint(info.get('wayland_missing'))
         info['color_scheme'] = desktop_scheme()
         info['desktop_api'] = runtimes.metadata(RUNTIME).get('desktop_api', '0')
         info['features'] = desktop.features(runtimes.metadata(RUNTIME))

@@ -192,6 +192,16 @@ class Profiles(Base):
         record(1235)
         self.assertEqual(self.command('diagnose')['tested_runtimes'], [])
 
+    def test_wayland_install_hints(self):
+        self.assertIsNone(T.desktop.wayland_hint([]))
+        with patch.object(T.desktop.shutil, 'which', side_effect=lambda tool: tool == 'apt'):
+            self.assertEqual(T.desktop.wayland_hint(['libxkbregistry.so.0']), 'sudo apt install libxkbregistry0')
+        with patch.object(T.desktop.shutil, 'which', side_effect=lambda tool: tool == 'pacman'):
+            self.assertEqual(T.desktop.wayland_hint(['libwayland-client.so.0', 'libwayland-egl.so.1']),
+                             'sudo pacman -S wayland')
+        with patch.object(T.desktop.shutil, 'which', return_value=None):
+            self.assertIn('PACKAGES.md', T.desktop.wayland_hint(['libxkbregistry.so.0']))
+
     def test_wayland_dependencies_ignore_launcher_library_path(self):
         import types
         folder = T.RUNTIME / 'lib/wine/x86_64-unix'

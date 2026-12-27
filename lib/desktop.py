@@ -224,6 +224,27 @@ def prepare(app, conf, line):
     return ' && '.join(commands) + ' || exit $?; ' + line
 
 
+# Only suggest packages for libraries the selected driver actually needs.
+WAYLAND_LIBRARIES = {
+    'libwayland-client.so.0': ('libwayland-client0', 'libwayland-client', 'wayland'),
+    'libwayland-egl.so.1': ('libwayland-egl1', 'libwayland-egl', 'wayland'),
+    'libxkbcommon.so.0': ('libxkbcommon0', 'libxkbcommon', 'libxkbcommon'),
+    'libxkbregistry.so.0': ('libxkbregistry0', 'libxkbregistry', 'libxkbcommon'),
+}
+
+
+def wayland_hint(missing):
+    if not missing:
+        return None
+    for i, (tool, command) in enumerate((('apt', 'sudo apt install'), ('dnf', 'sudo dnf install'),
+                                         ('pacman', 'sudo pacman -S'))):
+        if shutil.which(tool):
+            packages = sorted({WAYLAND_LIBRARIES[name][i] for name in missing if name in WAYLAND_LIBRARIES})
+            if packages:
+                return ' '.join([command, *packages])
+    return 'see docs/PACKAGES.md'
+
+
 def wayland_missing(root):
     """Probe system libraries in a clean child, without loading the runtime driver."""
     folder = root / 'lib/wine/x86_64-unix'
@@ -231,8 +252,7 @@ def wayland_missing(root):
         driver = (folder / 'winewayland.so').read_bytes()
     except OSError:
         return []
-    names = ('libwayland-client.so.0', 'libwayland-egl.so.1', 'libxkbcommon.so.0', 'libxkbregistry.so.0')
-    needed = [name for name in names if name.encode() + b'\0' in driver and not (folder / name).is_file()]
+    needed = [name for name in WAYLAND_LIBRARIES if name.encode() + b'\0' in driver and not (folder / name).is_file()]
     if not needed:
         return []
     # The sandbox does not inherit the launcher's LD_LIBRARY_PATH.

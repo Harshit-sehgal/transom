@@ -12,6 +12,8 @@ on:
       - 'scripts/unpack-candidate'
       - 'tests/clipboard.*'
       - 'tests/drop.*'
+      - 'tests/graphics.*'
+      - 'tests/hotplug.py'
       - 'tests/recovery.py'
   workflow_dispatch:
     inputs:
@@ -55,7 +57,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap xdg-dbus-proxy xvfb x11-utils fontconfig cabextract \
-            weston libxkbregistry0 libwayland-egl1 python3-gi gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+            weston sway libgl1-mesa-dri libegl-mesa0 libxkbregistry0 libwayland-egl1 python3-gi gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
             libglib2.0-bin desktop-file-utils xdotool python3-pil gir1.2-gtk-3.0
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Fetch and verify pinned stable runtime
@@ -91,6 +93,13 @@ jobs:
           python3 -IB tests/recovery.py ../runtime "$HOME/.cache/transom/lab" 2>&1 | tee "$out/recovery.log"
           python3 -IB tests/tray.py ../runtime 2>&1 | tee "$out/tray.log"
           python3 -IB tests/drop.py ../runtime 2>&1 | tee "$out/drop.log"
+      - name: Verify live monitor changes and Windows graphics
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          out="$RUNNER_TEMP/evidence"
+          python3 -IB tests/graphics.py ../runtime x86_64 i686 2>&1 | tee "$out/graphics.log"
+          python3 -IB tests/hotplug.py ../runtime 2>&1 | tee "$out/hotplug.log"
       - name: Compare matched X11 profiles and test stable to candidate migration and rollback
         run: |
           cd "$RUNNER_TEMP/installed/base/lib"

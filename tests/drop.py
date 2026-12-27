@@ -70,14 +70,17 @@ class Drop(unittest.TestCase):
             return proc
 
         socket = 'transom-drop'
-        options = ['--no-config', '--width=1024', '--height=600']
+        ini = world.root / 'weston.ini'
+        # Avoid leaving fading views in Weston 13's shell at shutdown.
+        config = '[shell]\nanimation=none\nclose-animation=none\nstartup-animation=none\n'
+        options = ['--width=1024', '--height=600']
         if mixed:
-            ini = world.root / 'weston.ini'
-            ini.write_text('[output]\nname=screen0\nmode=640x480\nscale=1\n'
-                           '[output]\nname=screen1\nmode=640x480\nscale=2\n')
-            options = ['--config=' + str(ini), '--output-count=2']
+            config += ('[output]\nname=screen0\nmode=640x480\nscale=1\n'
+                       '[output]\nname=screen1\nmode=640x480\nscale=2\n')
+            options = ['--output-count=2']
+        ini.write_text(config)
         weston = start(['weston', '--backend=x11-backend.so', '--use-pixman', '--socket=' + socket,
-                        '--idle-time=0', *options])
+                        '--idle-time=0', '--config=' + str(ini), *options])
         for _ in range(100):
             if (world.run / socket).is_socket():
                 break
@@ -103,8 +106,6 @@ class Drop(unittest.TestCase):
     def test_roundtrip(self):
         from PIL import ImageGrab
         world, app, downloads, socket, shared, start = self.prepare()
-        # Let Weston finish the closing animation before terminating its shell.
-        self.addCleanup(time.sleep, .6)
         gtk = start([sys.executable, '-I', __file__, '--receiver', world.root],
                     WAYLAND_DISPLAY=socket, GDK_BACKEND='wayland', NO_AT_BRIDGE='1', XDG_DATA_DIRS='/usr/local/share:/usr/share')
         with (patch.dict(os.environ, WAYLAND_DISPLAY=socket), patch.object(T, 'RUNTIME', runtime),

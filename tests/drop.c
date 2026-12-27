@@ -84,6 +84,23 @@ int main(int argc, char **argv)
                      .hbrBackground = CreateSolidBrush(RGB(247, 23, 83)),
                      .hInstance = GetModuleHandleW(NULL)};
     MSG msg;
+    if (argc == 2 && !strcmp(argv[1], "--watch"))
+    {
+        FILE *file = fopen("Downloads/changes", "w");
+        if (!file || FAILED(SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE))) return 6;
+        if (!RegisterClassW(&cls) || !CreateWindowW(cls.lpszClassName, L"Transom outputs",
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 300, 200, NULL, NULL, cls.hInstance, NULL)) return 2;
+        while (GetFileAttributesA("Downloads/done") == INVALID_FILE_ATTRIBUTES)
+        {
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            if (!EnumDisplayMonitors(NULL, NULL, monitor, (LPARAM)file)) return 7;
+            fputc('\n', file);
+            fflush(file);
+            Sleep(100);
+        }
+        fclose(file);
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--dpi"))
     {
         FILE *file = fopen("Downloads/dpi", "w");
