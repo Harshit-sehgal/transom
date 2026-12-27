@@ -12,11 +12,18 @@ on:
       - 'scripts/unpack-candidate'
       - 'tests/clipboard.*'
       - 'tests/drop.*'
+      - 'tests/frame.*'
+      - 'tests/lab_native.py'
+      - 'tests/picker.*'
       - 'tests/graphics.*'
       - 'tests/hotplug.py'
       - 'tests/recovery.py'
   workflow_dispatch:
     inputs:
+      interactive:
+        description: Run all native Wayland application workflows
+        type: boolean
+        default: false
       expanded:
         description: Include all experimental application workflows
         type: boolean
@@ -48,7 +55,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
-      VERSION: ${{ inputs.version || format('0.0.0-preview.{0}', github.run_id) }}
+      VERSION: ${{ inputs.version || format('0.4.0-preview.{0}', github.run_id) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -98,6 +105,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/installed/base/lib"
           out="$RUNNER_TEMP/evidence"
+          python3 -IB tests/frame.py ../runtime 2>&1 | tee "$out/frame.log"
           python3 -IB tests/graphics.py ../runtime x86_64 i686 2>&1 | tee "$out/graphics.log"
           python3 -IB tests/hotplug.py ../runtime 2>&1 | tee "$out/hotplug.log"
       - name: Compare matched X11 profiles and test stable to candidate migration and rollback
@@ -116,6 +124,14 @@ jobs:
           if grep -qx 'wayland=1' ../runtime/BUILD-INFO; then
             tests/e2e.sh --runtime ../runtime --wayland --output "$RUNNER_TEMP/evidence/weston.json"
           fi
+      - name: Edit and render Linux documents under nested Wayland
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/installed/base/lib"
+          cases=(--app notepadpp --app sumatrapdf)
+          if [ "${{ inputs.interactive }}" = true ]; then cases=(); fi
+          tests/e2e.sh --runtime ../runtime --native-workflows "${cases[@]}" \
+            --output "$RUNNER_TEMP/evidence/native.json"
       - name: Verify desktop compositors and clipboard
         if: github.event_name == 'workflow_dispatch' && inputs.compositors
         shell: bash
@@ -124,6 +140,7 @@ jobs:
           cd "$RUNNER_TEMP/installed/base/lib"
           out="$RUNNER_TEMP/evidence"
           for backend in kwin mutter; do
+            TRANSOM_TEST_PICKER_COMPOSITOR="$backend" python3 -IB tests/picker.py ../runtime x86_64 2>&1 | tee "$out/$backend-picker.log"
             tests/e2e.sh --runtime ../runtime --compositor "$backend" --output "$out/$backend.json"
           done
           python3 -IB tests/clipboard.py ../runtime 2>&1 | tee "$out/clipboard.log"
