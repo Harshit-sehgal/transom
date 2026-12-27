@@ -128,6 +128,33 @@ def describe(name):
     return sections
 
 
+def documents(name):
+    """Read private paths on request only. Keep them out of diagnostics."""
+    check_name(name)
+    rows = query('documents', 'list', name)
+    if not isinstance(rows, list) or any(
+            not isinstance(r, dict) or not isinstance(r.get('path'), str) or not r['path'].isprintable()
+            or not Path(r['path']).is_absolute() or r.get('access') not in ('ro', 'rw')
+            or r.get('status') not in ('active', 'missing', 'changed', 'unavailable') for r in rows):
+        raise RuntimeError('Invalid document permissions.')
+    return rows
+
+
+def update_document(name, path, access):
+    check_name(name)
+    if (not isinstance(path, str) or not path.isprintable() or not Path(path).is_absolute()
+            or access not in ('ro', 'rw', None)):
+        raise RuntimeError('Choose a local file and an access mode.')
+    if access is None:
+        invoke('documents', 'revoke', name, path)
+    else:
+        invoke('documents', 'remember', name, access, path)
+    rows = [r for r in documents(name) if r['path'] == path]
+    wanted = [dict(path=path, access=access, status='active')] if access else []
+    if rows != wanted:
+        raise RuntimeError('Could not verify the change. Review this app’s remembered files.')
+
+
 def transfer(action, name, path, portable=False):
     """Always pass a local path and explicit app identifier. The CLI owns the files."""
     check_name(name)
@@ -461,6 +488,46 @@ def activate(application, Gtk, GLib):
                     f'Allow this app to read, change and delete files throughout this folder?\n\n{path}')
         choose_path('Share a folder', Gtk.FileChooserAction.SELECT_FOLDER, selected_folder)
 
+    def document_controls(page, editable):
+        name = selected
+        entries = column(0)
+
+        def apply(path, access):
+            def save():
+                update_document(name, path, access)
+                return describe(name)
+
+            message = 'File permission saved.' if access else 'File permission revoked.'
+            load('Applying change…', save, lambda data: render(data, message), write=True)
+
+        def remember(path):
+            write = Gtk.CheckButton(label='Allow changes to this file')
+            ask(f'Remember a file for {name}?',
+                f'This app will be able to read the file on future launches. '
+                f'Checking the box also allows editing or replacing the file.\n\n{path}',
+                'Remember', lambda: apply(path, 'rw' if write.get_active() else 'ro'), [write])
+
+        def revoke(path):
+            ask(f'Revoke access for {name}?', f'Access through this permission will end. '
+                f'The original file stays on disk.\n\n{path}', 'Revoke', lambda: apply(path, None))
+
+        def show(rows):
+            while entries.get_first_child():
+                entries.remove(entries.get_first_child())
+            for item in rows:
+                button = Gtk.Button(label='Revoke…', name='revoke-file')
+                button.connect('clicked', lambda _, path=item['path']: revoke(path))
+                row(entries, f"{item['path']}\n{label(item['access'])} · {item['status']}", button)
+            feedback('Choose the file again to change or renew access.' if rows else 'No remembered files.')
+
+        add = Gtk.Button(label='Remember file…', name='remember-file', sensitive=editable)
+        add.connect('clicked', lambda *_: choose_path('Remember a file', Gtk.FileChooserAction.OPEN, remember))
+        row(page, 'Single-file access', add)
+        review = Gtk.Button(label='Review remembered files', name='review-files')
+        review.connect('clicked', lambda *_: load('Checking files…', lambda: documents(name), show))
+        page.append(review)
+        page.append(entries)
+
     def file_action(action):
         name = selected
         backup = action == 'backup'
@@ -684,6 +751,7 @@ def activate(application, Gtk, GLib):
             for reason in effective.get('reasons', []):
                 desktop.append(text(reason, 'warning'))
         permissions = pages['Permissions']
+        document_controls(permissions, editable)
         shared = data['Permissions'].get('share')
         if isinstance(shared, list):
             add = Gtk.Button(label='Share folder…', sensitive=editable)
