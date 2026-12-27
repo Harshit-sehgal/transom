@@ -1,0 +1,100 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] dwmapi, win32u: Respect custom window border colors
+
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -33,6 +33,7 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(dwmapi);
+ 
+ static const WCHAR cloakedW[] = L"__wine_dwm_cloaked";
++static const WCHAR border_colorW[] = L"__wine_dwm_border_color";
+ static const WCHAR dark_modeW[] = L"__wine_dwm_dark_mode";
+ 
+ 
+@@ -261,6 +262,21 @@
+         if (!SetPropW(hwnd, cloakedW, ULongToHandle(!!*(const BOOL *)attribute)))
+             return HRESULT_FROM_WIN32(GetLastError());
+         return S_OK;
++    case DWMWA_BORDER_COLOR:
++    {
++        COLORREF color;
++        if (!attribute || size < sizeof(color)) return E_INVALIDARG;
++        if (!GetWindowThreadProcessId(hwnd, &pid)) return E_HANDLE;
++        if (pid != GetCurrentProcessId()) return E_ACCESSDENIED;
++        color = *(const COLORREF *)attribute;
++        /* Store black as 1 to distinguish it from the default (no property). */
++        if (color == 0xffffffff) RemovePropW(hwnd, border_colorW);
++        else if (color > 0xffffff && color != 0xfffffffe) return E_INVALIDARG;
++        else if (!SetPropW(hwnd, border_colorW, ULongToHandle(color + 1)))
++            return HRESULT_FROM_WIN32(GetLastError());
++        RedrawWindow(hwnd, NULL, 0, RDW_FRAME | RDW_INVALIDATE | RDW_NOCHILDREN);
++        return S_OK;
++    }
+     case DWMWA_USE_IMMERSIVE_DARK_MODE:
+     case DWMWA_USE_IMMERSIVE_DARK_MODE - 1:  /* its number before Windows 10 20H1 */
+         if (!attribute || size < sizeof(BOOL)) return E_INVALIDARG;
+@@ -364,6 +380,10 @@
+         return E_HANDLE;
+ 
+     switch (attribute) {
++    case DWMWA_BORDER_COLOR:
++        if (!pv_attribute || size < sizeof(COLORREF)) return E_INVALIDARG;
++        *(COLORREF *)pv_attribute = HandleToULong(GetPropW(hwnd, border_colorW)) - 1;
++        return S_OK;
+     case DWMWA_EXTENDED_FRAME_BOUNDS:
+     {
+         RECT *rect = (RECT *)pv_attribute;
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -24,6 +24,7 @@
+ #pragma makedep unix
+ #endif
+ 
++#include <stdlib.h>
+ #include "ntgdi_private.h"
+ #include "ntuser_private.h"
+ #include "wine/server.h"
+@@ -1724,19 +1725,28 @@
+ /* Paint the non-client area for windows */
+ /* A dark window that draws its own caption keeps the rest of the frame, to be resized with. Windows does not show
+  * that part; here it gets a colour that fits. */
+-static BOOL draw_dark_frame( HWND hwnd, HDC hdc, const RECT *client, DWORD style )
++static BOOL draw_custom_frame( HWND hwnd, HDC hdc, const RECT *client, DWORD style )
+ {
+     static const WCHAR dark_modeW[] =
+         {'_','_','w','i','n','e','_','d','w','m','_','d','a','r','k','_','m','o','d','e',0};
++    static const WCHAR border_colorW[] =
++        {'_','_','w','i','n','e','_','d','w','m','_','b','o','r','d','e','r','_','c','o','l','o','r',0};
++    const char *dark = getenv( "TRANSOM_DARK_FRAME" );
++    COLORREF color;
+     HBRUSH brush;
+     RECT rect;
+ 
+     if ((style & (WS_CAPTION | WS_THICKFRAME)) != (WS_CAPTION | WS_THICKFRAME)) return FALSE;
+     get_window_rect_rel( hwnd, COORDS_SCREEN, &rect, get_thread_dpi() );
+     if (client->top - rect.top >= get_system_metrics( SM_CYCAPTION )) return FALSE;
+-    if (!NtUserGetProp( hwnd, dark_modeW )) return FALSE;
+-
+-    if (!(brush = NtGdiCreateSolidBrush( RGB( 0x20, 0x20, 0x20 ), NULL ))) return FALSE;
++    color = HandleToULong( NtUserGetProp( hwnd, border_colorW )) - 1;
++    if (color > 0xffffff)
++    {
++        /* Use the dark background for the resize area when no outline was requested. */
++        if (!NtUserGetProp( hwnd, dark_modeW ) && (!dark || strcmp( dark, "1" ))) return FALSE;
++        color = RGB( 0x20, 0x20, 0x20 );
++    }
++    if (!(brush = NtGdiCreateSolidBrush( color, NULL ))) return FALSE;
+     get_window_rect_rel( hwnd, COORDS_WINDOW, &rect, get_thread_dpi() );
+     fill_rect( hdc, &rect, brush );
+     NtGdiDeleteObjectApp( brush );
+@@ -1785,7 +1795,7 @@
+     }
+ 
+     /* hrgn belongs to the DC now */
+-    if (!(style & (WS_HSCROLL | WS_VSCROLL)) && draw_dark_frame( hwnd, hdc, &rectClient, style ))
++    if (!(style & (WS_HSCROLL | WS_VSCROLL)) && draw_custom_frame( hwnd, hdc, &rectClient, style ))
+     {
+         NtUserReleaseDC( hwnd, hdc );
+         return;

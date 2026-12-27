@@ -25,10 +25,26 @@ static BOOL echo(HWND window, UINT format)
     if (GetClipboardOwner() == window || !(data = GetClipboardData(format))) goto done;
     if (format == CF_HDROP && DragQueryFileW(data, 0xffffffff, NULL, 0) != 1) goto done;
     if (!(len = GlobalSize(data)) || len > 1024 * 1024) goto done;
-    if (!(copy = GlobalAlloc(GMEM_MOVEABLE, len))) goto done;
+    if (!(copy = GlobalAlloc(GMEM_MOVEABLE, len + (format == CF_UNICODETEXT ? 16 : 0)))) goto done;
     src = GlobalLock(data);
     dest = GlobalLock(copy);
-    if (src && dest) memcpy(dest, src, len);
+    if (src && dest)
+    {
+        memcpy(dest, src, len);
+        if (format == CF_UNICODETEXT)
+        {
+            /* Windows expects CRLF. Trailing allocation bytes must never leak. */
+            static const WCHAR expected[] = L"H\u00e9llo \u4e16\u754c\r\nsecond\r\nthird\r\n";
+            if (len < sizeof(expected) || memcmp(src, expected, sizeof(expected)))
+            {
+                GlobalUnlock(copy);
+                GlobalUnlock(data);
+                GlobalFree(copy);
+                goto done;
+            }
+            memset((char *)dest + len, '!', 16);
+        }
+    }
     if (dest) GlobalUnlock(copy);
     if (src) GlobalUnlock(data);
     if (src && dest && EmptyClipboard() && SetClipboardData(format, copy)) result = TRUE;

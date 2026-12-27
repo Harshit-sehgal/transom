@@ -26,7 +26,7 @@ def receiver(folder):
     window.set_title('Transom receiver')
     window.maximize()
     formats = [Gtk.TargetEntry.new(name, 0, i)
-               for i, name in enumerate(('text/uri-list', 'text/plain;charset=utf-8'))]
+               for i, name in enumerate(('text/uri-list', 'text/plain'))]
     window.drag_dest_set(Gtk.DestDefaults.MOTION | Gtk.DestDefaults.DROP, formats, Gdk.DragAction.COPY)
     window.connect('drag-data-received', receive)
     window.show_all()
@@ -142,7 +142,7 @@ class Drop(unittest.TestCase):
                     if not i:
                         self.assertEqual([T.documents.local_path(uri) for uri in result.read_text().splitlines()], [shared])
                     else:
-                        self.assertEqual(result.read_text(), 'Transom ★')
+                        self.assertEqual(result.read_bytes(), 'Transom\n★'.encode())
                 self.assertEqual(task.result(timeout=30), 0)
                 self.assertEqual(len((downloads / 'result').read_text().splitlines()), 5)
                 trace = T.read_log(app)
