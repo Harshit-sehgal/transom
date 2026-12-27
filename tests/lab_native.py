@@ -146,6 +146,12 @@ def exercise(name, home, attempt, start, env, window, launch, *, app=None):
         wait_for(lambda: (folder / 'demo').is_dir(), 'directory not created in shared folder')
     elif name == 'qalculate-qt':
         path = app / 'prefix/drive_c/app/qalculate/user/qalculate-qt.cfg'
+        # This first-run prompt also contains "Qalculate!" in its title.
+        # A forced stop during the X11 probe can leave it unanswered.
+        prompt = 'Allow multiple instances?'
+        if window(prompt):
+            send(env, '', 'key', 'Return')
+        wait_for(lambda: window('Qalculate!') and not window(prompt), 'calculator not ready')
         number = attempt + 10
         send(env, '', 'key', '--delay', '120', 'ctrl+a', *str(number), 'plus', '3', 'Return')
         # Computation is asynchronous. Allow it to complete before asking

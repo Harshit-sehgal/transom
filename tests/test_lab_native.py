@@ -93,6 +93,27 @@ class Native(unittest.TestCase):
         self.assertFalse(lab_native.focused_dialog(trace + '{app} xdg_toplevel#60.destroy()', 'Create'))
         self.assertFalse(lab_native.focused_dialog(trace + '{app} wl_keyboard#29.leave(20, wl_surface#53)', 'Create'))
 
+    def test_calculator_first_run_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            config = app / 'prefix/drive_c/app/qalculate/user/qalculate-qt.cfg'
+            config.parent.mkdir(parents=True)
+            focus = 'Allow multiple instances? - Qalculate!'
+            actions = []
+
+            def type_keys(env, title, *args):
+                nonlocal focus
+                actions.append(args)
+                if focus.startswith('Allow'):
+                    self.assertEqual(args, ('key', 'Return'))
+                    focus = 'Qalculate!'
+                elif args[-1] == 'Return':
+                    config.write_text('history_expression=12+3\nhistory_result=15\n')
+
+            with patch.object(lab_native, 'send', type_keys):
+                lab_native.exercise('qalculate-qt', app, 2, 0, {}, lambda text: text in focus, None, app=app)
+            self.assertEqual(len(actions), 3)
+
     def test_dialog_must_reopen_after_cancel(self):
         def verify(predicate, failure):
             if not predicate():
