@@ -1,0 +1,487 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] ole32, winewayland: Offer copy drags outside the source
+
+diff --git a/dlls/ole32/ole2.c b/dlls/ole32/ole2.c
+index b480413..135bcbe 100644
+--- a/dlls/ole32/ole2.c
++++ b/dlls/ole32/ole2.c
+@@ -67,6 +67,9 @@ typedef struct tagTrackerWindowInfo
+   BOOL         inTrackCall;
+   HRESULT      returnValue;
+ 
++  int (__cdecl *wayland_drag)(UINT, UINT, void *, UINT);
++  BOOL         external;
++  DWORD        drag_start;
+   BOOL       escPressed;
+   HWND       curTargetHWND;	/* window the mouse is hovering over */
+   IDropTarget* curDragTarget;
+@@ -748,7 +751,8 @@ HRESULT WINAPI DoDragDrop (
+   DWORD       dwOKEffect,    /* [in] effects allowed by the source */
+   DWORD       *pdwEffect)    /* [out] ptr to effects of the source */
+ {
+-  TrackerWindowInfo trackerInfo;
++  TrackerWindowInfo trackerInfo = {0};
++  HMODULE wayland;
+   HWND            hwndTrackWindow;
+   MSG             msg;
+   HCURSOR         cursor;
+@@ -765,6 +769,9 @@ HRESULT WINAPI DoDragDrop (
+    * Setup the drag n drop tracking window.
+    */
+ 
++  if ((dwOKEffect & DROPEFFECT_COPY) && (wayland = GetModuleHandleW(L"winewayland.drv")))
++      trackerInfo.wayland_drag = (void *)GetProcAddress(wayland, "__wine_wayland_drag");
++
+   trackerInfo.dataObject        = pDataObject;
+   trackerInfo.dropSource        = pDropSource;
+   trackerInfo.dwOKEffect        = dwOKEffect;
+@@ -830,6 +837,8 @@ HRESULT WINAPI DoDragDrop (
+       }
+     }
+ 
++    if (trackerInfo.external) trackerInfo.wayland_drag(3, 0, NULL, 0);
++
+     /* re-post the quit message to outer message loop */
+     if (msg.message == WM_QUIT)
+         PostQuitMessage(msg.wParam);
+@@ -2279,6 +2288,64 @@ static HRESULT give_feedback( TrackerWindowInfo *info )
+     return hr;
+ }
+ 
++/* Only hand off after a real pointer grab crosses the surface edge.
++ * GetData must run on the OLE thread. Never use the clipboard as scratch space. */
++static BOOL track_wayland_drag(TrackerWindowInfo *info)
++{
++    static const WORD formats[] = {CF_HDROP, CF_UNICODETEXT};
++    unsigned int i;
++
++    if (info->external)
++    {
++        BOOL cancel = info->escPressed || (info->returnValue != S_OK && info->returnValue != DRAGDROP_S_DROP)
++                      || GetTickCount() - info->drag_start > 60000;
++        int state = info->wayland_drag(cancel ? 3 : 2, 0, NULL, 0);
++        if (state == 1) return TRUE;
++        info->external = FALSE;
++        info->returnValue = state == 2 ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
++        drag_end(info);
++        *info->pdwEffect = state == 2 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
++        return TRUE;
++    }
++    if (info->returnValue != S_OK || !(info->dwKeyState & MK_LBUTTON) ||
++        info->wayland_drag(0, 0, NULL, 0) != 1) return FALSE;
++
++    for (i = 0; i < ARRAY_SIZE(formats); ++i)
++    {
++        FORMATETC fmt = {formats[i], NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
++        STGMEDIUM medium = {0};
++        if (IDataObject_GetData(info->dataObject, &fmt, &medium) != S_OK) continue;
++        if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal)
++        {
++            SIZE_T size = GlobalSize(medium.hGlobal);
++            void *data;
++            if (size && size <= 1024 * 1024 && (data = GlobalLock(medium.hGlobal)))
++            {
++                info->external = info->wayland_drag(1, formats[i], data, size) == 1;
++                GlobalUnlock(medium.hGlobal);
++            }
++        }
++        ReleaseStgMedium(&medium);
++        /* Do not fall back to text if the object contained unshared file names. */
++        break;
++    }
++    if (!info->external)
++    {
++        info->wayland_drag = NULL;
++        return FALSE;
++    }
++    if (info->curDragTarget)
++    {
++        IDropTarget_DragLeave(info->curDragTarget);
++        IDropTarget_Release(info->curDragTarget);
++        info->curDragTarget = NULL;
++    }
++    info->drag_start = GetTickCount();
++    *info->pdwEffect = DROPEFFECT_COPY;
++    IDropSource_GiveFeedback(info->dropSource, DROPEFFECT_COPY);
++    return TRUE;
++}
++
+ /***
+  * OLEDD_TrackStateChange()
+  *
+@@ -2312,6 +2379,12 @@ static void OLEDD_TrackStateChange(TrackerWindowInfo* trackerInfo)
+                                                            trackerInfo->escPressed,
+                                                            trackerInfo->dwKeyState);
+ 
++  if (trackerInfo->wayland_drag && track_wayland_drag(trackerInfo))
++  {
++    trackerInfo->inTrackCall = FALSE;
++    return;
++  }
++
+   if (trackerInfo->curTargetHWND != hwndNewTarget &&
+       (trackerInfo->returnValue == S_OK ||
+        trackerInfo->returnValue == DRAGDROP_S_DROP))
+diff --git a/dlls/winewayland.drv/dllmain.c b/dlls/winewayland.drv/dllmain.c
+index 8055d88..0f1bc70 100644
+--- a/dlls/winewayland.drv/dllmain.c
++++ b/dlls/winewayland.drv/dllmain.c
+@@ -27,6 +27,13 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+ 
++/* Private OLE hook. Keep the wire structure identical for WoW64. */
++__declspec(dllexport) int __cdecl __wine_wayland_drag(UINT op, UINT format, void *data, UINT size)
++{
++    struct drag_params params = {(ULONG_PTR)data, size, format, op};
++    return WAYLANDDRV_UNIX_CALL(drag, &params);
++}
++
+ static DWORD WINAPI wayland_read_events_thread(void *arg)
+ {
+     WAYLANDDRV_UNIX_CALL(read_events, NULL);
+diff --git a/dlls/winewayland.drv/unixlib.h b/dlls/winewayland.drv/unixlib.h
+index d9378fe..2ff68c0 100644
+--- a/dlls/winewayland.drv/unixlib.h
++++ b/dlls/winewayland.drv/unixlib.h
+@@ -23,11 +23,20 @@
+ #include "winternl.h"
+ #include "wine/unixlib.h"
+ 
++struct drag_params
++{
++    ULONGLONG data;
++    UINT size;
++    UINT format;
++    UINT op;
++};
++
+ enum waylanddrv_unix_func
+ {
+     waylanddrv_unix_func_init,
+     waylanddrv_unix_func_read_events,
+     waylanddrv_unix_func_init_clipboard,
++    waylanddrv_unix_func_drag,
+     waylanddrv_unix_func_count,
+ };
+ 
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 118ee2d..dfe300a 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -188,6 +188,10 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+     {
+         process_wayland.wl_data_device_manager =
+             wl_registry_bind(registry, id, &wl_data_device_manager_interface, 2);
++        /* Only v3 can tell a drag source when the destination finished copying. */
++        if (version >= 3)
++            process_wayland.drag_manager =
++                wl_registry_bind(registry, id, &wl_data_device_manager_interface, 3);
+     }
+     else if (strcmp(interface, "xdg_toplevel_icon_manager_v1") == 0)
+     {
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+index c2fcff4..877213a 100644
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -32,6 +32,7 @@
+ #include <unistd.h>
+ 
+ #include "waylanddrv.h"
++#include "wine/server.h"
+ #include "shellapi.h"
+ #include "shlobj.h"
+ #include "wine/debug.h"
+@@ -276,7 +277,19 @@ static char *translate_file(const char *path, BOOL exporting)
+         size_t n = strlen(from);
+         if (n && !strncmp(path, from, n) && (!path[n] || path[n] == '/'))
+         {
+-            if (asprintf(&result, "%s%s", to, path + n) < 0) result = NULL;
++            char *resolved;
++            const char *local;
++            if (asprintf(&result, "%s%s", to, path + n) < 0) break;
++            /* A lexical prefix alone must not turn a symlink or dot component
++             * into a path to a host file outside the shared directory. */
++            local = exporting ? path : result;
++            resolved = realpath(local, NULL);
++            if (!resolved || strcmp(local, resolved))
++            {
++                free(result);
++                result = NULL;
++            }
++            free(resolved);
+             break;
+         }
+     }
+@@ -1210,3 +1223,172 @@ LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
+ 
+     return NtUserMessageCall(hwnd, msg, wparam, lparam, NULL, NtUserDefWindowProc, FALSE);
+ }
++
++/* A Wayland drag uses the grab serial and an immutable snapshot of one OLE
++ * format, never the clipboard. The source lives on a private event queue
++ * dispatched by the OLE timer, so callbacks never outlive the drag. */
++static struct
++{
++    struct wl_data_source *source;
++    struct wl_event_queue *queue;
++    void *bytes;
++    size_t len, offset;
++    HWND hwnd;
++    const char *mime;
++    int fd;
++    BOOL sent, cancelled, finished;
++} outgoing;
++
++static pthread_mutex_t outgoing_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static void outgoing_target(void *data, struct wl_data_source *source, const char *mime) {}
++
++static void outgoing_send(void *data, struct wl_data_source *source, const char *mime, int32_t fd)
++{
++    if (strcmp(mime, outgoing.mime) || outgoing.fd >= 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
++    {
++        close(fd);
++        return;
++    }
++    outgoing.fd = fd;
++    outgoing.offset = 0;
++}
++
++static void outgoing_cancel(void *data, struct wl_data_source *source)
++{
++    outgoing.cancelled = TRUE;
++}
++
++static void outgoing_drop(void *data, struct wl_data_source *source) {}
++
++static void outgoing_finish(void *data, struct wl_data_source *source)
++{
++    outgoing.finished = TRUE;
++}
++
++static void outgoing_action(void *data, struct wl_data_source *source, uint32_t action) {}
++
++static const struct wl_data_source_listener outgoing_listener =
++{
++    outgoing_target, outgoing_send, outgoing_cancel, outgoing_drop, outgoing_finish, outgoing_action,
++};
++
++static void outgoing_destroy(void)
++{
++    if (outgoing.fd >= 0) close(outgoing.fd);
++    if (outgoing.source) wl_data_source_destroy(outgoing.source);
++    if (outgoing.queue) wl_event_queue_destroy(outgoing.queue);
++    free(outgoing.bytes);
++    memset(&outgoing, 0, sizeof(outgoing));
++    wl_display_flush(process_wayland.wl_display);
++}
++
++static BOOL outgoing_start(const struct drag_params *params, HWND hwnd, uint32_t serial)
++{
++    struct wl_data_device_manager *manager = process_wayland.drag_manager;
++    struct wayland_win_data *win;
++    struct wl_data_device *device;
++    void *wrapper;
++    void *data = (void *)(ULONG_PTR)params->data;
++    BOOL started = FALSE;
++
++    outgoing.fd = -1;
++    if (!data || !params->size || params->size > 1024*1024) return FALSE;
++    if (params->format == CF_HDROP)
++    {
++        outgoing.mime = "text/uri-list";
++        outgoing.bytes = export_files(data, params->size, &outgoing.len);
++    }
++    else if (params->format == CF_UNICODETEXT)
++    {
++        size_t count = params->size / sizeof(WCHAR), len = 0;
++        while (len < count && ((WCHAR *)data)[len]) len++;
++        if (!len || len == count) return FALSE;
++        outgoing.mime = "text/plain;charset=utf-8";
++        outgoing.bytes = export_unicode_text(data, len * sizeof(WCHAR), &outgoing.len);
++    }
++    if (!outgoing.bytes || !outgoing.len) return FALSE;
++    if (!(outgoing.queue = wl_display_create_queue(process_wayland.wl_display))) return FALSE;
++    if (!(wrapper = wl_proxy_create_wrapper(manager))) return FALSE;
++    wl_proxy_set_queue(wrapper, outgoing.queue);
++    outgoing.source = wl_data_device_manager_create_data_source(wrapper);
++    wl_proxy_wrapper_destroy(wrapper);
++    if (!outgoing.source) return FALSE;
++    wl_data_source_add_listener(outgoing.source, &outgoing_listener, NULL);
++    wl_data_source_offer(outgoing.source, outgoing.mime);
++    wl_data_source_set_actions(outgoing.source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
++
++    if (!(win = wayland_win_data_get(hwnd))) return FALSE;
++    pthread_mutex_lock(&process_wayland.seat.mutex);
++    if (win->wayland_surface && process_wayland.seat.wl_seat &&
++        (device = wl_data_device_manager_get_data_device(manager, process_wayland.seat.wl_seat)))
++    {
++        outgoing.hwnd = hwnd;
++        wl_data_device_start_drag(device, outgoing.source, win->wayland_surface->wl_surface, NULL, serial);
++        wl_data_device_release(device);
++        wl_display_flush(process_wayland.wl_display);
++        started = TRUE;
++    }
++    pthread_mutex_unlock(&process_wayland.seat.mutex);
++    wayland_win_data_release(win);
++    return started;
++}
++
++static int outgoing_poll(BOOL cancel)
++{
++    HWND hwnd;
++    INPUT up = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_LEFTUP };
++    BOOL copied;
++
++    if (!outgoing.source) return 0;
++    if (cancel || wl_display_dispatch_queue_pending(process_wayland.wl_display, outgoing.queue) < 0)
++        outgoing.cancelled = TRUE;
++    if (outgoing.fd >= 0 && !outgoing.cancelled)
++    {
++        ssize_t sent = write(outgoing.fd, (char *)outgoing.bytes + outgoing.offset, outgoing.len - outgoing.offset);
++        if (sent > 0) outgoing.offset += sent;
++        if (outgoing.offset == outgoing.len)
++        {
++            close(outgoing.fd);
++            outgoing.fd = -1;
++            outgoing.sent = TRUE;
++        }
++        else if (sent < 0 && errno != EAGAIN && errno != EINTR)
++            outgoing.cancelled = TRUE;
++    }
++    if (!outgoing.cancelled && (!outgoing.finished || outgoing.fd >= 0)) return 1;
++    copied = !outgoing.cancelled && outgoing.sent;
++    hwnd = outgoing.hwnd;
++    outgoing_destroy();
++    /* The compositor consumed the button release during its implicit grab. */
++    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &up, 0);
++    return copied ? 2 : 0;
++}
++
++NTSTATUS wayland_drag(void *args)
++{
++    struct drag_params *params = args;
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    HWND hwnd;
++    uint32_t serial;
++    int ret = 0;
++
++    if (!process_wayland.drag_manager) return 0;
++    pthread_mutex_lock(&outgoing_mutex);
++    if (params->op >= 2)
++        ret = outgoing_poll(params->op != 2);
++    else if (!outgoing.source)
++    {
++        pthread_mutex_lock(&pointer->mutex);
++        hwnd = pointer->focused_hwnd;
++        serial = pointer->drag_outside ? pointer->drag_serial : 0;
++        pthread_mutex_unlock(&pointer->mutex);
++        if (hwnd && serial)
++        {
++            if (!params->op || outgoing_start(params, hwnd, serial)) ret = 1;
++            else outgoing_destroy();
++        }
++    }
++    pthread_mutex_unlock(&outgoing_mutex);
++    return ret;
++}
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 0c190a9..1ba5473 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -144,6 +144,13 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+     screen = map_point_from_surface(surface, screen);
+     screen.x += window_rect->left;
+     screen.y += window_rect->top;
++    /* Track movement beyond the surface before Wine clamps its virtual cursor.
++     * A margin avoids taking over a Windows drag due to fractional rounding. */
++    pthread_mutex_lock(&process_wayland.pointer.mutex);
++    process_wayland.pointer.drag_outside =
++        screen.x < window_rect->left - 3 || screen.x >= window_rect->right + 3 ||
++        screen.y < window_rect->top - 3 || screen.y >= window_rect->bottom + 3;
++    pthread_mutex_unlock(&process_wayland.pointer.mutex);
+     /* Sometimes, due to rounding, we may end up with pointer coordinates
+      * slightly outside the target window, so bring them within bounds. */
+     if (screen.x >= window_rect->right) screen.x = window_rect->right - 1;
+@@ -223,6 +230,7 @@ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
++    pointer->drag_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+ }
+ 
+@@ -261,6 +269,8 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+     if (state == WL_POINTER_BUTTON_STATE_RELEASED) input.mi.dwFlags <<= 1;
+ 
+     pthread_mutex_lock(&pointer->mutex);
++    pointer->drag_serial = button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED ? serial : 0;
++    pointer->drag_outside = FALSE;
+     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
+                              serial : 0;
+     pthread_mutex_unlock(&pointer->mutex);
+@@ -414,6 +424,7 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer)
+     pointer->wl_pointer = wl_pointer;
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
++    pointer->drag_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+     wl_pointer_add_listener(pointer->wl_pointer, &pointer_listener, NULL);
+ 
+@@ -459,6 +470,7 @@ void wayland_pointer_deinit(void)
+     pointer->wl_pointer = NULL;
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
++    pointer->drag_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+ }
+ 
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1925bee..58a4217 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -120,6 +120,8 @@ struct wayland_pointer
+     BOOL pending_warp;
+     uint32_t enter_serial;
+     uint32_t button_serial;
++    uint32_t drag_serial;
++    BOOL drag_outside;
+     struct wayland_cursor cursor;
+     double accum_x;
+     double accum_y;
+@@ -184,6 +186,7 @@ struct wayland
+     struct zwp_text_input_manager_v3 *zwp_text_input_manager_v3;
+     struct zwlr_data_control_manager_v1 *zwlr_data_control_manager_v1;
+     struct wl_data_device_manager *wl_data_device_manager;
++    struct wl_data_device_manager *drag_manager;
+     struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
+     struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
+     struct wp_pointer_warp_v1 *wp_pointer_warp_v1;
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+index 275a390..62e85e1 100644
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -123,11 +123,14 @@ static NTSTATUS waylanddrv_unix_init_clipboard(void *arg)
+     return STATUS_SUCCESS;
+ }
+ 
++extern NTSTATUS wayland_drag(void *args);
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     waylanddrv_unix_init,
+     waylanddrv_unix_read_events,
+     waylanddrv_unix_init_clipboard,
++    wayland_drag,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == waylanddrv_unix_func_count);
+@@ -139,6 +142,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     waylanddrv_unix_init,
+     waylanddrv_unix_read_events,
+     waylanddrv_unix_init_clipboard,
++    wayland_drag,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == waylanddrv_unix_func_count);

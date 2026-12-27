@@ -45,7 +45,8 @@ case "$1" in
       -u) if [ -e "$d/fail-boot" ]; then echo corrupt > "$WINEPREFIX/system.reg"; exit 1; fi
           echo updated >> "$WINEPREFIX/system.reg"; exit 0;;
     esac;;
-  regedit|msiexec|reg) exit 0;;
+  regedit) cp "$3" "$d/imported.reg"; exit 0;;
+  msiexec|reg) exit 0;;
   *hold.exe) job; rm -f "$d/quit"; touch "$d/running"; while [ ! -e "$d/quit" ]; do sleep 0.1; done; exit 0;;
   *.exe) if [ -f "$1" ] && [ "$(head -c4 "$1")" = 'MZ=1' ]; then job; sh "$@"; exit $?; fi;;
 esac
@@ -318,6 +319,74 @@ class Pure(unittest.TestCase):
                 self.assertTrue(scan.startswith('Segoe UI Emoji|20 a0 a9 '), scan[:80])
                 ranges = [[int(x, 16) for x in r.split('-')] for r in scan.split('|')[1].split()]
                 self.assertTrue(any(r[0] <= 0x1f600 <= r[-1] for r in ranges))
+
+    def make_fonts(self, faces, list_fails=False):
+        """make_fonts() on a computer with these fonts, as (family, index, variable, slant, weight, width, file).
+        Returns what is made, name: file it is made of, and the fontconfig programs that were started."""
+        started = []
+
+        def run(command, **how):
+            started.append(command[0])
+            if command[0] == 'fc-list':
+                found = faces
+            else:
+                name = command[3].split(':')[0]
+                found = [f for f in faces if name in f[0].split(',')][:1] or [('Other', '0', 'False', '0', '80', '100', '/other.ttf')]
+            text = ''.join('\x1f'.join((*f[:6], '65536', f[6])) + '\x1e' for f in found)
+            return types.SimpleNamespace(stdout=text if how.get('text') else os.fsencode(text), returncode=int(list_fails and command[0] == 'fc-list'))
+        read = Path.read_bytes
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(T, 'BASE', Path(d)), mock.patch.object(T.subprocess, 'run', run), \
+                mock.patch.object(T.shutil, 'which', lambda tool: tool), mock.patch.object(T.Path, 'is_file', lambda p: False), \
+                mock.patch.object(T.Path, 'read_bytes', lambda p: b'\0\1\0\0' + os.fsencode(p) if p.parent == Path('/') else read(p)), \
+                mock.patch.object(T, 'rename_font', lambda data, family, style: data[4:]):
+            T.make_fonts()
+            made = {p.stem: os.readlink(p) if p.is_symlink() else os.fsdecode(p.read_bytes()) for p in (Path(d) / 'fonts').iterdir()}
+            first, started[:] = started[:], []
+            T.make_fonts()
+        return made, first, started
+
+    def test_make_fonts_starts_one_process(self):
+        # stand-ins that are not installed are looked for at every start of every app
+        self.assertEqual(self.make_fonts([]), ({}, ['fc-list'], ['fc-list']))
+        made, first, again = self.make_fonts([('Carlito', '0', 'False', '0', '80', '100', '/c.ttf')])
+        self.assertEqual((made['Calibri Regular'], first, again), ('/c.ttf', ['fc-list'], ['fc-list']))
+        # the user's own Arial is not linked, so it is looked for again
+        made, first, again = self.make_fonts([('Arial', '0', 'False', '0', '80', '100', '/home/u/.fonts/arial.ttf'),
+                                              ('Liberation Sans', '0', 'False', '0', '80', '100', '/l.ttf')])
+        self.assertEqual((made, first, again), ({}, ['fc-list'], ['fc-list']))
+
+    def test_make_fonts_nothing_missing(self):
+        every = [(names[-1], '0', 'False', '0', '80', '100', '/x.ttf') for names in T.FONTS.values()]
+        made, first, again = self.make_fonts(every)
+        self.assertEqual((len(made), set(made.values()), first, again), (42, {'/x.ttf'}, ['fc-list'], []))
+
+    def test_make_fonts_without_a_list(self):
+        made, first, _ = self.make_fonts([('Carlito', '0', 'False', '0', '80', '100', '/c.ttf')], list_fails=True)
+        self.assertEqual((made['Calibri Regular'], first.count('fc-list')), ('/c.ttf', 1))
+        self.assertGreater(first.count('fc-match'), 50)
+
+    def test_best_face(self):
+        def face(file, slant='0', weight='80', width='100', index='0', variable='False', version='65536', name='A B'):
+            return [name.replace(' ', '').split(','), index, variable, slant, weight, width, version, file]
+
+        def best(*faces):
+            return [T.best_face(faces, 'A B', w, s) for w, s in ((80, 0), (200, 0), (80, 100), (200, 100))]
+        four = [face('r'), face('b', weight='200'), face('i', '110'), face('z', '110', '200')]
+        self.assertEqual(best(*four), ['r', 'b', 'i', 'z'])
+        self.assertEqual(best(*reversed(four)), ['r', 'b', 'i', 'z'])
+        self.assertEqual(best(face('n', width='75'), face('x', weight='210'), *four, face('l', weight='50')), ['r', 'b', 'i', 'z'])
+        self.assertEqual(best(face('r')), ['r'] * 4)                        # as fontconfig does it
+        self.assertEqual(best(face('i', '100')), [None, None, 'i', 'i'])
+        self.assertEqual(best(face('b', weight='200')), [None, 'b', None, 'b'])
+        self.assertEqual(best(face('s', weight='180')), [None] * 4)
+        self.assertEqual(best(face('other', name='A B C')), [None] * 4)
+        self.assertEqual(best(face('r', name='甲,A B')), ['r'] * 4)         # a name for each language
+        self.assertEqual(best(face('c', index='1')), [None] * 4)            # a collection
+        self.assertEqual(best(face('v'), face('v', weight='[0 210]', variable='True'), face('v', weight='200', index='65536'))[:2], ['v', None])
+        self.assertEqual(best(face('old'), face('new', version='131072')), ['new'] * 4)
+        self.assertEqual(best(face('/home/a'), face('/usr/b'), face('/opt/c')), ['/usr/b'] * 4)
+        self.assertEqual(best(face('q', '', '', '', version=''), face('w', weight='81,5')), [None, 'w', None, 'w'])
+        self.assertEqual(best(face('q', '', '', '', version='')), [None] * 4)
 
     def test_app_names(self):
         for bad in ('../x', 'A b', '', '-x', '.x', 'x' * 41, 'a.b', 'a/b', 'é'):
@@ -868,6 +937,75 @@ class Sandbox(Base):
             time.sleep(0.05)
         self.assertTrue(Path(path).exists(), path)
 
+    def lingering_server(self, app, connect=''):
+        """A wineserver that is like the real one: it stays 3 seconds after the last program, or as long as -p says. The first program
+        starts it. connect: what a program does before that"""
+        (app.prefix / 'drive_c/windows/Fonts').mkdir(parents=True, exist_ok=True)
+        d = app.data
+        for name, text in (('wine', f'''{connect}
+                                touch {d}/used; [ -e {d}/server ] || echo 3 > {d}/server
+                                case "$1" in fail) exit 5;; esac
+                                sleep 0.3; echo "$1" >> {d}/ran'''),
+                           ('wineserver', f'''echo "$1" >> {d}/server-calls
+                                case "$1" in
+                                  -p*) echo "${{1#-p}}" > {d}/server;;
+                                  -k*) [ -e {d}/used ] || rm -f {d}/server;;
+                                  -w) [ -e {d}/server ] || exit 0
+                                      while [ ! -e {d}/used ]; do [ -e {d}/server ] || exit 0; sleep 0.1; done
+                                      sleep "$(cat {d}/server)"; touch {d}/ending; sleep 0.5; rm -f {d}/server {d}/used;;
+                                esac''')):
+            (self.w.base / 'runtime/bin' / name).write_text('#!/bin/sh\n' + textwrap.dedent(text) + '\n')
+
+    def test_sandbox_ends_soon_after_the_last_program(self):
+        app = self.w.app()
+        self.lingering_server(app)
+        # Time shutdown separately from font generation and sandbox initialization.
+        self.assertEqual(T.sandbox(app, 'wine one; wine two; touch "$HOME/last"; wine fail'), 5)      # the status of the line
+        self.assertIn('-p0', (app.data / 'server-calls').read_text().splitlines())
+        self.assertLess((app.data / 'ending').stat().st_mtime - (app.home / 'last').stat().st_mtime, 3)
+        self.assertEqual((app.data / 'ran').read_text(), 'one\ntwo\n')
+
+    def test_new_prefix_gets_no_early_wineserver(self):
+        app = self.w.app()
+        self.lingering_server(app)
+        shutil.rmtree(app.prefix / 'drive_c/windows')
+        T.sandbox(app, 'wine one')
+        self.assertNotIn('-p', (app.data / 'server-calls').read_text())
+
+    def test_line_without_a_program_does_not_wait_for_ever(self):
+        app = self.w.app()
+        self.lingering_server(app)
+        t = threading.Thread(target=lambda: T.sandbox(app, 'cd /nowhere && wine one'), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+
+    def test_line_that_comes_while_the_wineserver_ends_is_not_lost(self):
+        """The real Wine waits up to a second for the old server to go, and then starts a new one"""
+        app = self.w.app()
+        self.lingering_server(app, f'[ ! -e {app.data}/ending ] || sleep 1')
+        t = threading.Thread(target=lambda: T.sandbox(app, 'wine one'))
+        t.start()
+        self.wait_for(app.data / 'ending')
+        self.assertTrue(T.send_line(app, 'wine two'))
+        t.join(20)
+        self.assertFalse(t.is_alive())
+        self.assertEqual((app.data / 'ran').read_text(), 'one\ntwo\n')
+
+    def test_security_end_line_from_the_app(self):
+        """The app can write the line that ends the loop of its sandbox. Then its sandbox takes no more lines, and that is all"""
+        app = self.w.app(entries={'a': {'title': 'A', 'line': 'echo transom-end > $XDG_RUNTIME_DIR/transom-fifo; wine C:\\\\hold.exe',
+                                        'icon': None, 'schemes': []}})
+        p = subprocess.Popen([str(LAUNCHER), 'run', 'demo', 'a'], env=self.w.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait_for(app.data / 'running')
+        end = time.time() + 5
+        while T.send_line(app, '') and time.time() < end:
+            time.sleep(0.05)
+        self.assertFalse(T.send_line(app, ''))
+        self.assertIsNone(p.poll())
+        T.lock_app(app).close()         # it can still be closed
+        p.wait(10)
+
     def test_security_fifo_lines(self):
         for bad in ('a\nb', 'a\x00b', 'a\rb'.replace('\r', '\x0d'), 'x' * 5000, 'a\x1bb'):
             with self.assertRaises(SystemExit, msg=repr(bad)):
@@ -1246,7 +1384,8 @@ class Run(Base):
             time.sleep(0.05)
         self.assertTrue((app.data / 'running').exists(), p.poll())
         self.assertEqual(self.w.cli('stop', 'demo').returncode, 0)
-        self.assertEqual(p.wait(10), 0)
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
 
     def test_theme_comes_before_the_app(self):
         (T.RUNTIME / 'shim').mkdir(exist_ok=True)
@@ -1534,7 +1673,10 @@ class Install(Base):
         p = self.portable('Race.exe')
         procs = [subprocess.Popen([str(LAUNCHER), 'install', '--portable', str(p), '--name', 'race'], env=self.w.env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) for _ in range(2)]
-        outs = [(q.wait(60), q.stdout.read(), q.stderr.read()) for q in procs]
+        outs = []
+        for q in procs:
+            stdout, stderr = q.communicate(timeout=60)
+            outs.append((q.returncode, stdout, stderr))
         codes = sorted(o[0] for o in outs)
         self.assertEqual(codes[0], 0, outs)
         self.assertNotEqual(codes[1], 0, outs)
@@ -1657,6 +1799,41 @@ class Template(Base):
         calls = app.data / 'calls.log'
         return app, calls.exists() and 'wineboot -i' in calls.read_text()
 
+    def test_prewarm_without_install(self):
+        for _ in range(2):
+            result = self.w.cli('prepare')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(self.zip.exists())
+            self.assertFalse(T.all_apps())
+        self.assertFalse(self.install('prepared')[1])
+
+    def test_prepare_rebuilds_incomplete_template_with_current_key(self):
+        self.assertEqual(self.w.cli('prepare').returncode, 0)
+        with zipfile.ZipFile(self.zip) as z:
+            index = z.read('index.json')
+        with zipfile.ZipFile(self.zip, 'w') as z:
+            z.writestr('index.json', index)
+        result = self.w.cli('prepare')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.install('prepared')[1])
+
+    def test_the_setup_makes_the_template_before_the_first_install(self):
+        cut_off = self.w.base / 'cache/prepare-x/prefix'
+        cut_off.mkdir(parents=True)
+        r = self.w.cli('_prepare')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(cut_off.parent.exists())
+        self.assertFalse(self.install('first')[1])
+
+    def test_install_waits_for_a_template_that_is_coming(self):
+        (self.w.base / 'cache').mkdir(exist_ok=True)
+        fd = os.open(self.w.base / 'cache', os.O_RDONLY)
+        T.fcntl.flock(fd, T.fcntl.LOCK_EX)
+        threading.Timer(0.5, os.close, [fd]).start()
+        start = time.monotonic()
+        T.template_coming()
+        self.assertGreater(time.monotonic() - start, 0.4)
+
     def test_second_prefix_is_the_same_but_for_its_identity(self):
         (one, by_wine), (two, by_wine2) = self.install('one'), self.install('second')
         self.assertEqual((by_wine, by_wine2), (True, False))
@@ -1725,35 +1902,6 @@ class Template(Base):
         rc, out = self.w.sh(app, f'ls {shlex.quote(str(self.zip.parent))}; echo x > {shlex.quote(str(self.zip))}; true')
         self.assertIn('No such file', out)
         self.assertTrue(zipfile.is_zipfile(self.zip))
-
-    def test_prepare_makes_the_template_before_the_first_install(self):
-        for _ in range(2):      # the second time there is nothing to do
-            r = self.w.cli('_prepare')
-            self.assertEqual(r.returncode, 0, r.stderr)
-            made = (self.w.base / 'cache/prefix.zip').stat().st_mtime_ns
-        self.assertEqual(made, (self.w.base / 'cache/prefix.zip').stat().st_mtime_ns)
-        self.assertEqual(list((self.w.base / 'apps').iterdir()), [])
-        app = T.App('first')
-        app.dir.mkdir()
-        app.save({'installing': True, 'entries': {}})
-        self.assertTrue(T.use_template(app))
-
-    def test_prepare_clears_away_what_was_cut_off(self):
-        d = self.w.base / 'apps/.template'
-        (d / 'prefix').mkdir(parents=True)
-        self.assertEqual(self.w.cli('list').stdout, '')
-        self.assertEqual(self.w.cli('_prepare').returncode, 0)
-        self.assertFalse(d.exists())
-        self.assertTrue((self.w.base / 'cache/prefix.zip').is_file())
-
-    def test_install_waits_for_a_template_that_is_coming(self):
-        (self.w.base / 'cache').mkdir(exist_ok=True)
-        lock = open(self.w.base / 'cache/template.lock', 'w')
-        T.fcntl.flock(lock, T.fcntl.LOCK_EX)
-        threading.Timer(0.5, lock.close).start()
-        start = time.monotonic()
-        T.template_coming()
-        self.assertGreater(time.monotonic() - start, 0.4)
 
 
 @needs_bwrap
@@ -1948,6 +2096,36 @@ class Updates(Base):
         self.assertEqual(app.conf['runtime'], T.runtime_id())
         self.assertIn('updated', (app.prefix / 'system.reg').read_text())
 
+    def refresh_calls(self, app, inf):
+        (app.data / 'calls.log').unlink(missing_ok=True)
+        (self.w.base / 'runtime/share/wine/wine.inf').write_text(inf)
+        T.refresh_prefix(app)
+        self.assertEqual(app.conf['runtime'], T.runtime_id())
+        return (app.data / 'calls.log').read_text()
+
+    def test_the_search_for_controllers_is_off(self):
+        app = self.w.app()
+        add = r"reg add HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus /v Enable SDL /t REG_DWORD /d 0 /f"
+        calls = self.refresh_calls(app, 'a newer wine.inf').splitlines()        # an old prefix gets it with the new Wine
+        self.assertLess(calls.index('wineboot -u'), calls.index(add))
+        for value in ('"Enable SDL"=dword:00000001', '"enable sdl"=dword:00000001', '"Enable SDL"=dword:00000000'):
+            (app.prefix / 'system.reg').write_text('[System\\\\ControlSet001\\\\Services\\\\winebus] 1\n' + value + '\n')
+            self.assertNotIn('reg add', self.refresh_calls(app, 'newer still: ' + value + str(time.time())), value)
+
+        T.new_prefix(app)
+        self.assertIn('\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\winebus]\n"Enable SDL"=dword:00000000\n',
+                      (app.data / 'imported.reg').read_text())
+
+    def test_no_controller_reaches_the_sandbox(self):
+        """The reason why the search is off. If this has to change, see PADS"""
+        app = self.w.app()
+        for d in ('/dev/input', '/dev/hidraw0', '/dev/bus/usb'):
+            self.assertTrue(T.unsafe_share(d), d)
+        T.sandbox(app, f'ls /dev > {app.data}/dev')
+        seen = (app.data / 'dev').read_text().split()
+        self.assertIn('null', seen)
+        self.assertFalse([n for n in seen if n in ('input', 'bus', 'uinput', 'uhid') or n.startswith('hidraw')])
+
     def test_refresh_does_not_let_wine_do_it_twice(self):
         app, inf = self.w.app(), self.w.base / 'runtime/share/wine/wine.inf'
         inf.write_text('a newer wine.inf')
@@ -2106,7 +2284,7 @@ class ImportWinapp(Base):
     def test_not_while_it_is_open(self):
         self.make_source()
         (self.w.run / 'winapp').mkdir()
-        lock = open(self.w.run / 'winapp/old.lock', 'w')
+        lock = self.enterContext(open(self.w.run / 'winapp/old.lock', 'w'))
         import fcntl
         fcntl.flock(lock, fcntl.LOCK_EX)
         r = self.w.cli('import-winapp', 'old')

@@ -17,7 +17,7 @@ windows, sound, pictures, video and the network. A normal desktop has nearly all
 
     sudo dnf install bubblewrap xdg-dbus-proxy python3 openssl cabextract zstd curl fontconfig \
       libnotify xdg-user-dirs desktop-file-utils \
-      libX11 libXext libxkbcommon libXcursor libXi libXinerama libXrandr libXcomposite libwayland-client \
+      libX11 libXext libxkbcommon libxkbregistry libXcursor libXi libXinerama libXrandr libXcomposite libwayland-client \
       libwayland-egl libglvnd-egl vulkan-loader alsa-lib pulseaudio-libs gstreamer1 gstreamer1-plugins-base \
       gstreamer1-plugins-good libusb1 pcsc-lite-libs krb5-libs cups-libs gnutls sdl2-compat libv4l unixODBC
 

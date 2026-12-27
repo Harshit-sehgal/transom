@@ -19,7 +19,9 @@
   transom permissions show APP | allow/deny APP RESOURCE | read-only APP downloads | grant/revoke APP DIR | reset APP
   transom autostart list | enable APP | disable APP
   transom compatibility APP | import REPORT.json          show or import local test results
-  transom runtime list | add ID DIRECTORY | remove ID
+  transom prepare                                        prebuild a clean Wine environment for future installations
+  transom backup APP PATH | restore APP PATH            closed apps only, restore only trusted backups
+  transom runtime list [--json] | add ID DIRECTORY | remove ID
   transom runtime use APP ID|default | rollback APP | recover APP | forget APP --yes
   transom import-winapp NAME                             copies an app of the older tool "winapp"
 
@@ -34,7 +36,7 @@ when a window stops answering: what each thread was doing, for finding the bug).
 """
 import configparser, contextlib, errno, fcntl, glob, hashlib, json, mmap, os, re, select, shlex, shutil, signal, socket, stat, struct
 import subprocess, sys, tempfile, threading, time, types
-import urllib.parse, urllib.request, unicodedata, zipfile
+import urllib.parse, urllib.request, unicodedata, zipfile, zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -105,6 +107,12 @@ LINKS = '\0'.join(('DejaVuSans.ttf,DejaVu Sans', 'NotoSansCJK-Regular.ttc,Noto S
                    'NotoSansSymbols2-Regular.ttf,Noto Sans Symbols2')) + '\0\0'
 REG += '\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]\n' + ''.join(
     f'"{f}"=hex(7):{LINKS.encode().hex(",")}\n' for f in ('Tahoma', 'Noto Sans', 'Microsoft Sans Serif', 'Arial', 'Verdana'))
+
+# Wine looks for game controllers through SDL, which wakes up every millisecond for as long as an app is open. The sandbox has no
+# /dev/input and no /dev/hidraw*, so no controller can be found there. If bwrap() ever passes one in, remove this value from REG and
+# from refresh_prefix, and delete it in the prefixes that have it. Wine's other way to controllers (udev) stays on: it sleeps.
+PADS = r'HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus', 'Enable SDL'
+REG += f'\n[{PADS[0]}]\n"{PADS[1]}"=dword:00000000\n'
 
 
 def get_package(apt, dnf='', pacman='', zypper=''):
@@ -311,31 +319,66 @@ def rename_font(data, family, style):
     return bytes(out)
 
 
+def font_faces(tool, pattern=':'):
+    """The fonts that fc-list (all) or fc-match (the best one) prints, as lists of texts. None if the command fails."""
+    fields = ('family', 'index', 'variable', 'slant', 'weight', 'width', 'fontversion', 'file')
+    if not shutil.which(tool):
+        return None
+    r = subprocess.run([tool, '-f', '\x1f'.join(f'%{{{f}}}' for f in fields) + '\x1e', pattern, *fields],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if r.returncode:
+        return None
+    faces = [line.split('\x1f') for line in os.fsdecode(r.stdout).split('\x1e')]     # fsdecode: a file name can be any bytes
+    return [[f[0].replace(' ', '').split(','), *f[1:]] for f in faces if len(f) == len(fields)]
+
+
+def best_face(faces, name, weight, slant):
+    """The file for a style of the font called name, or None. The choice is that of fontconfig: slant, then weight, then width,
+    then the newest. Like its 90-synthetic.conf, an upright font does for a missing italic and a lighter one for a missing bold."""
+    def far(text, wanted):      # a variable font has a range: [100 900]
+        # in some languages a number has a comma; a font without the number comes last
+        low, *high = [float(x) for x in text.strip('[]').replace(',', '.').split()] or [1e9]
+        return max(low - wanted, wanted - (high or [low])[0], 0)
+    faces = [f for f in faces if name.replace(' ', '') in f[0]]
+    if not faces:
+        return None
+    _, index, variable, has_slant, has_weight, _, _, file = min(faces, key=lambda f: (
+        far(f[3], slant), far(f[4], weight), far(f[5], 100), -float(f[6] or 0), not f[7].startswith('/usr/'), f[7], int(f[1] or 0)))
+    # not a file with several fonts in it and not a variable font: they cannot stand in for one font of Windows
+    if (index, variable) != ('0', 'False') or (has_slant != '0' and not slant):
+        return None
+    return file if not far(has_weight, weight) or (weight == 200 and far(has_weight, 0) <= 100) else None
+
+
 def make_fonts():
     """Fill BASE/fonts with the fonts in FONTS that this computer has no font for yet. Every sandbox sees that folder."""
     if not shutil.which('fc-match'):
         return
     dest = BASE / 'fonts'
     dest.mkdir(parents=True, exist_ok=True)
+    faces, asked = None, False
     for family, stand_ins in FONTS.items():
         for style in ('Regular',) if family.endswith(('Emoji', 'Symbol')) else ('Regular', 'Bold', 'Italic', 'Bold Italic'):
             out = dest / f'{family} {style}.ttf'
             if out.exists() and out.stat().st_size:     # a power cut can leave an empty file
                 continue
+            if not asked:       # once for all of them: a stand-in that is not installed is looked for at every start
+                faces, asked = font_faces('fc-list'), True
             for name in (family, *stand_ins):
                 weight, slant = 200 if 'Bold' in style else 80, 100 if 'Italic' in style else 0
-                r = ([name, '0', 'False', str(weight), '0', name] if name[0] == '/' and Path(name).is_file() else
-                     subprocess.run(['fc-match', '-f', '%{family}|%{index}|%{variable}|%{weight}|%{slant}|%{file}',
-                                     f'{name}:weight={weight}:slant={slant}'], capture_output=True, text=True).stdout.split('|', 5))
-                if (len(r) < 6 or name.replace(' ', '') not in r[0].replace(' ', '').split(',')
-                        or r[1:4] != ['0', 'False', str(weight)] or (r[4] != '0') != bool(slant)):
+                if name[0] == '/':
+                    file = name if Path(name).is_file() else None
+                else:       # without the list: ask for each one
+                    found = font_faces('fc-match', f'{name}:weight={weight}:slant={slant}') if faces is None else faces
+                    file = best_face(found or [], name, weight, slant)
+                if not file:
                     continue
                 if name == family:      # the real font is installed; a link, for FONT_FILES
-                    if r[5].startswith('/usr/') and r[5].lower().endswith('.ttf'):
+                    if file.startswith('/usr/') and file.lower().endswith('.ttf'):
                         out.unlink(missing_ok=True)
-                        out.symlink_to(r[5])
+                        out.symlink_to(file)
                     break
-                data = Path(r[5]).read_bytes()
+                data = Path(file).read_bytes()
                 if data[:4] != b'\0\1\0\0':
                     continue
                 tmp = out.with_suffix(f'.{os.getpid()}.tmp')
@@ -348,15 +391,14 @@ def make_fonts():
 
 
 NESTED_X = f'Install it: {get_package("xserver-xephyr", "xorg-x11-server-Xephyr", "xorg-server-xephyr", "xorg-x11-server-extra")}.'
-TEMPLATE = '.template'       # an app that lives only while it is made
 NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,39}')       # no dot: menu files are called transom-NAME.ENTRY.desktop
 
 
 class App:
-    def __init__(self, name):
-        if not NAME.fullmatch(name) and name != TEMPLATE:
+    def __init__(self, name, parent=None):
+        if not NAME.fullmatch(name):
             die(f'bad app name {name!r}: use 1 to 40 of a-z 0-9 _ - and start with a letter or digit')
-        self.name, self.dir = name, APPS / name
+        self.name, self.dir = name, (parent or APPS) / name
         self.prefix, self.home, self.data = self.dir / 'prefix', self.dir / 'home', self.dir / 'data'
         self.updates = self.dir / 'updates'     # beside the folders of the app, so that the app cannot change what is in it
         # lock, fifos, the D-Bus proxy: out of the app's reach. Another TRANSOM_HOME can have an app of the same name
@@ -541,6 +583,8 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
             die('the Wayland session ended')
         cmd += ['--ro-bind', sock, RUN / 'transom-wayland']
         env['WAYLAND_DISPLAY'] = 'transom-wayland'
+        if conf.get('desktop', {}).get('scaling', 'system') == 'system':
+            env['TRANSOM_MONITOR_DPI'] = '1'
         if (runtime_root(conf) / 'lib/wine/x86_64-unix/libxkbregistry.so.0').is_file():
             env['LD_LIBRARY_PATH'] = RUNTIME / 'lib/wine/x86_64-unix'
     if view := conf.get('_documents'):
@@ -630,6 +674,10 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
 # Runs in the sandbox: start the first program, then every program other "transom run" calls send, until the last
 # Windows program has ended. One sandbox for each prefix: two wineservers on one prefix would damage it.
 # The app can write to the fifo too: it gets a shell in its own sandbox, which it has anyway.
+# Left alone, the wineserver stays 3 seconds after the last program: -p0 ends it at once. Wine's explorer still stays a second, so
+# the server is there for the next program of a line. Not in a new prefix: a server that is there before Wine made drive_c leaves it
+# without C:\windows.
+# "transom-end" in the fifo: the server has ended. A program that came while it ended is starting a new one: then all goes on.
 INIT = r'''
 fifo=$XDG_RUNTIME_DIR/transom-fifo
 exec 9<>"$fifo"
@@ -638,13 +686,27 @@ if cd "$WINEPREFIX/drive_c/windows/Fonts" 2>/dev/null; then
     for f in tahoma tahomabd symbol webdings wingding; do link "$2/share/wine/fonts/$f.ttf" "$f.ttf"; done
     FONT_LINKS
     cd "$HOME"
+    wineserver -p0 9>&-
 fi
-( while IFS= read -r line <&9; do eval "$line" 9>&- & done ) &
+end() { wineserver -w; echo transom-end 1<>"$fifo"; }
+(
+    while IFS= read -r line <&9; do
+        if [ "$line" = transom-end ]; then
+            [ -n "$(jobs -pr)" ] || read -t 0 <&9 || break
+            ( { sleep 0.5; end; } 9>&- & )
+        elif [ -n "$line" ]; then
+            eval "$line" 9>&- &
+        fi
+    done
+) &
 loop=$!
-eval "$1" 9>&-
+exec 9>&-       # only the loop has the fifo now: when it ends, send_line fails, and a new start waits for its own sandbox
+eval "$1"
 status=$?
-wineserver -w 9>&-
-kill $loop
+# no program at all came to the server: it would wait for one for ever
+grep -qsvxE 'bash|bwrap|grep|wineserver' /proc/[0-9]*/comm || wineserver -k15
+end
+wait $loop
 exit $status
 '''.replace('FONT_LINKS', '; '.join(f'link "$HOME/.local/share/fonts/transom/{b}" {a}' for a, b in FONT_FILES.items()))
 
@@ -967,6 +1029,8 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
     if not app.conf_file.exists():
         die(f'{app.name} was removed')
     conf = settings()
+    if conf.get('_backend') == 'wayland' and (missing := desktop.wayland_missing(runtime_root(conf))):
+        die('install the missing Wayland libraries or choose X11: ' + ', '.join(missing) + '\n' + desktop.wayland_hint(missing))
     app.updates.mkdir(exist_ok=True)      # bound read only: it has to exist for a sandbox that stays open to see files put there later
     for f in SESSION_FILES:
         (inside / f).unlink(missing_ok=True)
@@ -1055,6 +1119,8 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
             if fd is not None:
                 fd.close()
             stop_links.set()
+            with contextlib.suppress(OSError), open(os.open(inside / 'open', os.O_WRONLY | os.O_NONBLOCK), 'wb') as wake:
+                wake.write(b'\n')       # serve_links looks at stop_links every 0.3 seconds, or when something comes
             for p in (proxy, media, audio, xserver):
                 if p:
                     p.terminate()
@@ -1143,10 +1209,10 @@ def runtime_lock(folder, exclusive=False):
         os.close(fd)
 
 
-def refresh_line(conf):
-    """The shell line that brings a prefix up to date for the runtime of the app"""
+def refresh_line(conf, then='wineserver -w'):
+    """The shell line that brings a prefix up to date for the runtime of the app. then: what comes after that"""
     # Wine does the same by itself when this file does not have the time of its wine.inf, and wineboot -u would do it all again
-    line = 'wineboot -u && wineserver -w'
+    line = f'wineboot -u && {then}'
     with contextlib.suppress(OSError):
         line = f'echo {int((runtime_root(conf) / "share/wine/wine.inf").stat().st_mtime)} > "$WINEPREFIX/.update-timestamp"; {line}'
     return line
@@ -1183,14 +1249,26 @@ def cmd_runtime(args):
 
 
 def manage_runtime(args):
-    if args == ['list']:
+    if args in (['list'], ['list', '--json']):
+        rows = []
         used = runtimes.users(all_apps())
         paths = {'default': RUNTIME}
         paths.update({p.name: p for p in sorted((BASE / 'runtimes').glob('*')) if p.is_dir() and not p.name.startswith('.')})
         for name in sorted(set(paths) | set(used)):
             path = paths.get(name)
+            if '--json' in args:
+                # Inventory uses the declared identity. Switching still validates all bytes.
+                try:
+                    build = runtimes.identity(path) if path and all(
+                        os.access(path / 'bin' / exe, os.X_OK) for exe in ('wine', 'wineserver', 'wineboot')) else None
+                except (OSError, ValueError):
+                    build = None
+                rows.append(dict(id=name, build=build or None, users=used.get(name, [])))
+                continue
             build = runtimes.validate(path) if path and path.is_dir() else ''
             print(name, build or 'missing', ', '.join(used.get(name, [])) or '-')
+        if rows:
+            print(json.dumps(rows))
     elif len(args) == 3 and args[0] == 'add':
         print(args[1], runtimes.add(BASE, args[1], Path(args[2])))
     elif len(args) == 2 and args[0] == 'remove':
@@ -1228,7 +1306,10 @@ def refresh_prefix(app, unseen=False):
     regs = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in ('system.reg', 'user.reg', 'userdef.reg')}
     regs = {f: d for f, d in regs.items() if d}
     print('Bringing the Windows environment up to date for the new Wine...', flush=True)
-    r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if unseen else '') + refresh_line(conf), net=False, wait=False, gui=False)
+    line = 'wineserver -w'
+    if f'"{PADS[1]}"='.lower().encode() not in regs.get('system.reg', b'').lower():      # a value that the user has set stays
+        line = f"{{ wine reg add '{PADS[0]}' /v '{PADS[1]}' /t REG_DWORD /d 0 /f; wineserver -w; }}"
+    r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if unseen else '') + refresh_line(conf, then=line), net=False, wait=False, gui=False)
     if r is None:
         return      # the app is open: at its next start
     now = {f: read_under(app.prefix, app.prefix / f, 1 << 28) for f in regs}
@@ -1376,7 +1457,8 @@ def renew_registry(text, msi):
 
 def copy_file(src, dest):
     """Copy a file to the open file dest. Where the file system can, they share the disk space until one of them changes"""
-    with open(src, 'rb') as s, dest as d:
+    with open(src, 'rb') as s:
+        d = dest
         left = os.fstat(s.fileno()).st_size
         with contextlib.suppress(OSError):      # not between any two file systems
             while left and (n := os.copy_file_range(s.fileno(), d.fileno(), left)):
@@ -1386,20 +1468,48 @@ def copy_file(src, dest):
             shutil.copyfileobj(s, d, 1 << 20)
 
 
+def template_index(z):
+    index = json.loads(z.read('index.json'))
+    if index['key'] != template_key():
+        raise ValueError('outdated template')
+    if (not isinstance(index['programs'], list) or not isinstance(index['folders'], list)
+            or not isinstance(index['links'], dict) or not isinstance(index['copies'], dict)
+            or 'prefix/drive_c' not in index['folders']
+            or 'prefix/system.reg' not in z.namelist()):
+        raise ValueError('incomplete template')
+    for name in (*index['folders'], *index['copies'], *index['links'], *z.namelist()):
+        if name != 'index.json' and (name.split('/')[0] not in ('prefix', 'home') or '..' in name.split('/')):
+            raise ValueError('invalid template path')
+    for twin in index['copies'].values():
+        if Path(twin).is_absolute() or '..' in Path(twin).parts:
+            raise ValueError('invalid template source')
+    return index
+
+
+def template_ready(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            template_index(z)
+            return z.testzip() is None
+    except (OSError, EOFError, ValueError, TypeError, AttributeError, KeyError, zipfile.BadZipFile,
+            RuntimeError, zlib.error):
+        return False
+
+
 def use_template(app):
     """Make the prefix from the template. False, with nothing left of it, if there is none that fits"""
-    import zlib
     try:
         with zipfile.ZipFile(BASE / 'cache/prefix.zip') as z:
-            index = json.loads(z.read('index.json'))
-            if index['key'] != template_key() or not re.fullmatch(r'[A-Za-z0-9/._ +-]+', str(app.dir)):
+            index = template_index(z)
+            if not re.fullmatch(r'[A-Za-z0-9/._ +-]+', str(app.dir)):
                 return False
             for name in index['folders']:
                 (app.dir / name).mkdir(parents=True, exist_ok=True)
             programs = set(index['programs'])
             new = lambda name: open(app.dir / name, 'xb', opener=lambda p, flags: os.open(p, flags, 0o700 if name in programs else 0o600))
             for name, twin in index['copies'].items():
-                copy_file(RUNTIME / twin, new(name))
+                with new(name) as out:
+                    copy_file(RUNTIME / twin, out)
             msi = next((n.rsplit('/', 1)[1] for n in z.namelist() if re.search(r'/windows/Installer/[0-9a-f]+\.msi$', n)), '\0')
             msi = msi, f'{int.from_bytes(os.urandom(2), "big"):x}.msi'
             for name in z.namelist():
@@ -1416,7 +1526,7 @@ def use_template(app):
             for name, target in index['links'].items():
                 (app.dir / name).symlink_to(target.replace(*path_forms(app)[0][::-1]))
         return True
-    except (OSError, EOFError, ValueError, KeyError, zipfile.BadZipFile, zlib.error) as e:
+    except (OSError, EOFError, ValueError, TypeError, AttributeError, KeyError, zipfile.BadZipFile, RuntimeError, zlib.error) as e:
         for d in (app.prefix, app.home):
             rm_any(d)
         if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -1424,44 +1534,47 @@ def use_template(app):
         return False
 
 
+def cmd_prepare(args):
+    """Build a clean template on request without touching an installed app."""
+    if args:
+        die('usage: transom prepare')
+    cache = BASE / 'cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    need_tools({}, gui=False)
+    with runtime_lock(cache, exclusive=True):
+        for d in cache.glob('prepare-*'):       # one that was cut off
+            rm_any(d)
+        if template_ready(cache / 'prefix.zip'):
+            return print('The Windows environment template is up to date.')
+        need_space(cache, 2 * GIB, 'a new Windows environment')
+        with tempfile.TemporaryDirectory(dir=cache, prefix='prepare-') as scratch:
+            app = App(Path(scratch).name, parent=cache)
+            app.save(dict(user='user', entries={}, share=[], env={}, block_hosts=[], installing=True,
+                          downloads=False, camera=False, microphone=False))
+            new_prefix(app, unseen=True)
+        if not template_ready(cache / 'prefix.zip'):
+            die('could not cache this environment. New installations can still initialize Wine directly.')
+        print('Prepared the Windows environment template.')
+
+
 def template_coming():
-    """Wait while make_template is at work: it has what this installation needs before Wine could make it once more"""
-    end = time.monotonic() + 90
-    with contextlib.suppress(OSError), open(BASE / 'cache/template.lock') as lock:
-        while time.monotonic() < end:
-            try:
-                return fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                time.sleep(0.1)
-
-
-def make_template():
-    """Before the first installation with this runtime: the prefix of an app that nobody sees, for save_template"""
-    app = App(TEMPLATE)
-    with open(BASE / 'cache/template.lock', 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    """Wait while cmd_prepare is at work: it makes what this installation needs, before Wine could make it once more"""
+    with contextlib.suppress(OSError):
+        fd = os.open(BASE / 'cache', os.O_DIRECTORY | os.O_RDONLY)
         try:
-            with zipfile.ZipFile(BASE / 'cache/prefix.zip') as z:
-                if json.loads(z.read('index.json'))['key'] == template_key():
-                    return
-        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
-            pass
-        if app.dir.exists():        # one that was cut off
-            delete_app(app)
-        APPS.mkdir(parents=True, exist_ok=True)
-        APPS.chmod(0o700)
-        if free_space(APPS) < 2 * GIB:
-            return
-        app.dir.mkdir()
-        try:
-            app.save({'user': 'user', 'entries': {}, 'share': [], 'env': {}, 'block_hosts': [], 'installing': True})
-            new_prefix(app)
+            end = time.monotonic() + 90
+            while time.monotonic() < end:
+                try:
+                    return fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.1)
         finally:
-            delete_app(app)
+            os.close(fd)
 
 
-def new_prefix(app):
-    if app.name != TEMPLATE:
+def new_prefix(app, unseen=False):
+    """unseen: for cmd_prepare, without Wine's window that asks to wait"""
+    if not unseen:
         template_coming()
     print('Preparing a Windows environment...', flush=True)
     for d in (app.data, app.updates):
@@ -1471,7 +1584,7 @@ def new_prefix(app):
             d.mkdir(parents=True, exist_ok=True)
         (app.dir / 'setup.reg').write_text(REG)
         rm_any(app.inside / 'stopped')
-        r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if app.name == TEMPLATE else '') + f'wineboot -i || touch ~/failed; wine regedit /S {shlex.quote(str(app.dir / "setup.reg"))}; wineserver -w',
+        r = sandbox(app, ('export DISPLAY= WAYLAND_DISPLAY=; ' if unseen else '') + f'wineboot -i || touch ~/failed; wine regedit /S {shlex.quote(str(app.dir / "setup.reg"))}; wineserver -w',
                     extra_ro=[app.dir / 'setup.reg'], net=False, gui=False)
         (app.dir / 'setup.reg').unlink()
         if r or not (app.prefix / 'system.reg').exists():
@@ -1808,9 +1921,9 @@ def watch_installer(app, found, done=None, attended=True):
                 if entries:     # the app can be used, and is kept if this command is ended now. The rest is done when the app closes
                     conf = {**app.conf, 'entries': entries}
                     conf.pop('installing', None)
-                    app.save(conf)
                     write_menu(app, conf)
                     (app.inside / 'work').unlink(missing_ok=True)
+                    app.save(conf)  # publish ready state only after the launcher exists
                 print(f'The installer is done, and a program that it started is still open. This command ends when you close it, '
                       f'or with: transom stop {app.name}', flush=True)
                 if sys.stdin.isatty() or ended.wait(60):
@@ -2678,7 +2791,7 @@ def cmd_install(args):
         add_webview2(app, entries)
         conf = app.conf
         conf['entries'] = entries
-        conf.pop('installing')
+        conf.pop('installing', None)  # watch_installer may already have published the app
         if recipe:
             use_recipe(conf, files[0], recipe)
         elif listed:
@@ -2912,7 +3025,7 @@ def cmd_menu(args):
             remove_menu(app)
 
 
-def cmd_prepare(args):
+def cmd_prepare_apps(args):
     """For install.sh: do now what the first installation and every app at its first start with the new runtime would else do, one
     app after the other, the last used first. "_prepare stop" ends that after the app it is at. What is left is done at the start of the app, as ever"""
     (BASE / 'cache').mkdir(parents=True, exist_ok=True)
@@ -2940,7 +3053,7 @@ def cmd_prepare(args):
         os.nice(10)
 
         with contextlib.suppress(SystemExit, OSError):
-            make_template()
+            cmd_prepare([])
 
         def used(app):
             try:
@@ -3087,6 +3200,8 @@ def doctor_checks():
         add('warn', 'the session bus is on an abstract socket: a sandbox with the host network can reach it and skip the filter')
     add('ok' if (RUN / 'pulse/native').exists() else 'warn', 'sound server found' if (RUN / 'pulse/native').exists() else
         f'no sound server socket at {RUN}/pulse/native: apps will be silent')
+    if missing := desktop.wayland_missing(RUNTIME):
+        add('warn', 'native Wayland needs ' + ', '.join(missing) + ' (' + desktop.wayland_hint(missing) + ')')
     for lib, why in LIBRARIES.items():
         if not find_library(lib):
             add('warn', f'{lib} is missing: {why}')
@@ -3115,6 +3230,8 @@ def desktop_report(app, conf):
         display = desktop.backend(conf, root, RUN)
         if display == 'wayland' and not features['wayland']:
             raise ValueError('runtime lacks native Wayland support')
+        if display == 'wayland' and caps.get('wayland_missing'):
+            raise ValueError('missing Wayland libraries: ' + ', '.join(caps['wayland_missing']))
     except ValueError as e:
         display = None
         reasons.append(str(e))
@@ -3162,7 +3279,10 @@ def cmd_inspect(args):
         settings = desktop_report(app, conf)
     except (OSError, ValueError) as e:
         settings = {'unavailable': str(e)}
-    print(json.dumps(dict(desktop=settings, permissions=desktop.permissions(conf),
+    runtime = dict(selection=conf.get('runtime_selection', 'default'),
+                   rollback='runtime_previous' in conf and (app.dir / 'prefix.previous').is_dir(),
+                   pending='runtime_pending' in conf)
+    print(json.dumps(dict(desktop=settings, permissions=desktop.permissions(conf), runtime=runtime,
                           profile=health.pop('profile'), diagnostics=health), indent=2))
 
 
@@ -3229,6 +3349,7 @@ def graphics(conf, override=None):
 def cmd_doctor(args):
     if '--desktop' in args:
         info = desktop.capabilities(RUNTIME, RUN)
+        info['wayland_install'] = desktop.wayland_hint(info.get('wayland_missing'))
         info['color_scheme'] = desktop_scheme()
         info['desktop_api'] = runtimes.metadata(RUNTIME).get('desktop_api', '0')
         info['features'] = desktop.features(runtimes.metadata(RUNTIME))
@@ -3306,11 +3427,14 @@ def cmd_import_winapp(args):
 
 
 def main(argv):
-    cmds = {'inspect': cmd_inspect, 'desktop': cmd_settings, 'permissions': lambda args: cmd_settings(args, True), 'autostart': cmd_autostart,
+    cmds = {'prepare': cmd_prepare, 'inspect': cmd_inspect, 'desktop': cmd_settings, 'permissions': lambda args: cmd_settings(args, True), 'autostart': cmd_autostart,
             'compatibility': cmd_compatibility, 'runtime': cmd_runtime,
             'install': cmd_install, 'run': cmd_run, 'exec': cmd_exec, 'search': cmd_search, 'list': cmd_list, 'stop': cmd_stop, 'remove': cmd_remove,
             'update': cmd_update, 'auto-update': cmd_auto_update, 'logs': cmd_logs, 'doctor': cmd_doctor,
-            'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu, '_prepare': cmd_prepare}
+            'import-winapp': cmd_import_winapp, '_media': cmd_media, '_sound': cmd_sound, '_menu': cmd_menu, '_prepare': cmd_prepare_apps}
+    if argv[:1] in (['backup'], ['restore']):
+        import backups
+        cmds[argv[0]] = lambda args: backups.command(sys.modules[__name__], argv[0], args)
     for action in ('profile', 'diagnose', 'repair'):
         cmds[action] = lambda args, key=action: app_profiles.command(sys.modules[__name__], key, args)
     if argv[:1] in (['--version'], ['version']):
