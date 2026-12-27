@@ -121,13 +121,15 @@ class Native(unittest.TestCase):
         owner, dialog = 'PuTTY Configuration', 'About PuTTY'
         for final in (owner, dialog):
             titles = iter([owner, dialog, owner, final, owner])
-            with patch.object(lab_native, 'wait_for', verify), patch.object(lab_native, 'send') as send:
-                args = ('putty', Path('.'), 1, 0, {}, lambda name: name == next(titles), None)
+            with (patch.object(lab_native, 'wait_for', verify), patch.object(lab_native, 'send') as send,
+                  patch.object(Path, 'read_text', return_value='trace'),
+                  patch.object(lab_native, 'focused_dialog', side_effect=lambda trace, name: name == next(titles))):
+                args = ('putty', Path('.'), 1, 0, {}, None, None)
                 if final == owner:
                     with self.assertRaisesRegex(RuntimeError, 'dialog did not appear'):
-                        lab_native.exercise(*args)
+                        lab_native.exercise(*args, app=Path("."))
                 else:
-                    lab_native.exercise(*args)
+                    lab_native.exercise(*args, app=Path("."))
                     self.assertEqual([c.args[-1] for c in send.call_args_list], ['alt+a', 'Escape'] * 2)
 
     def test_editor_requires_saved_bytes(self):

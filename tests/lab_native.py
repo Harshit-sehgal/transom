@@ -123,6 +123,10 @@ def prepare(name, home, attempt):
 
 def exercise(name, home, attempt, start, env, window, launch, *, app=None):
     folder = home / 'Downloads'
+
+    def focused(title):
+        return focused_dialog((app / 'last-run.log').read_text(errors='replace'), title)
+
     if name == 'notepadpp':
         lab_documents.edit(env, home, attempt, launch, window, send)
     elif name == 'sumatrapdf':
@@ -139,8 +143,7 @@ def exercise(name, home, attempt, start, env, window, launch, *, app=None):
         send(env, '', 'key', 'F7')
         # On KWin the title can be published before the keyboard enters
         # the dialog. A premature Ctrl+A can leave the default name intact.
-        log = app / 'last-run.log'
-        wait_for(lambda: focused_dialog(log.read_text(errors='replace'), 'Create'),
+        wait_for(lambda: focused('Create'),
                  'new folder dialog did not receive keyboard focus')
         send(env, '', 'key', '--delay', '80', 'ctrl+a', 'd', 'e', 'm', 'o', 'Return')
         wait_for(lambda: (folder / 'demo').is_dir(), 'directory not created in shared folder')
@@ -197,12 +200,12 @@ def exercise(name, home, attempt, start, env, window, launch, *, app=None):
             'keepassxc': ('ctrl+o', 'Open database', 'KeePassXC'),
             'peazip': ('ctrl+shift+n', 'Folder name', 'Downloads'),
         }[name]
-        wait_for(lambda: window(parent), 'main window missing')
+        wait_for(lambda: focused(parent), 'main window missing')
         for _ in range(2):
             send(env, '', 'key', shortcut)
-            wait_for(lambda: window(dialog), 'dialog did not appear')
+            wait_for(lambda: focused(dialog), 'dialog did not appear')
             send(env, '', 'key', 'alt+F4' if name == 'grepwin' else 'Escape')
-            wait_for(lambda: window(parent), 'dialog did not return to the owner')
+            wait_for(lambda: focused(parent), 'dialog did not return to the owner')
     elif name == 'autohotkey':
         wait_for(lambda: window(f'Transom dialog {attempt}'), 'dialog did not open')
         send(env, '', 'key', 'Return')
