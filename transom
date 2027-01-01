@@ -3496,12 +3496,19 @@ def find_library(name):
                           stderr=subprocess.DEVNULL).returncode == 0
 
 
-def ntsync_check(dev='/dev/ntsync', modules='/lib/modules'):
+def ntsync_check(dev='/dev/ntsync', modules='/lib/modules', runtime=None):
     """(level, text) about ntsync, the part of Linux (6.14 and later) that makes locks and events of Windows apps fast, or
     None: this kernel does not have it"""
     if os.path.exists(dev):
-        if not os.access(dev, os.R_OK):
-            return 'warn', f'{dev} cannot be read by you: apps run without the fast locks of the kernel'
+        if not os.access(dev, os.R_OK | os.W_OK):
+            return 'warn', f'{dev} cannot be read and written by you: apps run without the fast locks of the kernel'
+        server = (RUNTIME if runtime is None else Path(runtime)) / 'bin/wineserver'
+        try:
+            data = server.read_bytes()
+        except OSError:
+            data = b''
+        if data.startswith(b'\x7fELF') and b'/dev/ntsync' not in data:
+            return 'warn', f'fast locks of the kernel ({dev}) are available, but the installed Wine runtime was built without ntsync'
         return 'ok', f'fast locks of the kernel ({dev})'
     if glob.glob(f'{modules}/{os.uname().release}/kernel/drivers/misc/ntsync.ko*'):
         return 'warn', ('the kernel has fast locks for Windows apps (ntsync), but they are not switched on. To switch them on, now and at '

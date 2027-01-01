@@ -1714,6 +1714,25 @@ class Run(Base):
             self.assertRegex(self.run_app(self.w.app('b', theme='light'))[0], r'theme\.exe light; ')
             self.assertNotIn('theme.exe', self.run_app(self.w.app('c', theme=False))[0])
 
+    def test_dark_frame_only_on_explicit_dark_theme(self):
+        """TRANSOM_DARK_FRAME=1 is a launch-time static override that cannot clear on live dark->light switches."""
+        app = self.w.app()
+
+        def has_dark_frame(conf):
+            cmd = T.bwrap(app, dict(app.conf, _backend='x11', **conf), app.inside)
+            return any(cmd[i:i + 3] == ['--setenv', 'TRANSOM_DARK_FRAME', '1'] for i in range(len(cmd) - 2))
+
+        with mock.patch.object(T, 'desktop_scheme', return_value=1) as scheme:
+            self.assertTrue(has_dark_frame({'theme': 'dark'}))
+            self.assertTrue(has_dark_frame({'desktop': {'theme': 'dark'}}))
+            self.assertFalse(has_dark_frame({'theme': 'light'}))
+            self.assertFalse(has_dark_frame({'theme': False}))
+            self.assertFalse(has_dark_frame({'desktop': {'theme': 'off'}}))
+            self.assertFalse(has_dark_frame({}))
+            self.assertFalse(has_dark_frame({'theme': 'system'}))
+            self.assertFalse(has_dark_frame({'desktop': {'theme': 'system'}}))
+            scheme.assert_not_called()
+
     def test_hangwatch_line(self):
         app = self.w.app(hangwatch=True)
         line, _ = self.run_app(app)
@@ -2944,6 +2963,18 @@ class Doctor(Base):
             level, text = check()
             self.assertEqual(level, 'warn')
             self.assertIn('cannot be read', text)
+
+        server = T.RUNTIME / 'bin/wineserver'
+        server.write_bytes(b'\x7fELF\x02\x01\x01\x00no-sync-here')
+        level, text = check()
+        self.assertEqual(level, 'warn')
+        self.assertIn('without ntsync', text)
+
+        server.write_bytes(b'\x7fELF\x02\x01\x01\x00/dev/ntsync\x00')
+        self.assertEqual(check()[0], 'ok')
+
+        server.unlink()
+        self.assertEqual(check()[0], 'ok')
 
     def test_wine_is_built_with_ntsync(self):
         """configure leaves ntsync out without an error if the header is not there, and Ubuntu 24.04 does not have it"""
