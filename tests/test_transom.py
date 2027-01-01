@@ -2158,6 +2158,23 @@ class Template(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.install('prepared')[1])
 
+    def test_the_setup_makes_the_template_before_the_first_install(self):
+        cut_off = self.w.base / 'cache/prepare-x/prefix'
+        cut_off.mkdir(parents=True)
+        r = self.w.cli('_prepare')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(cut_off.parent.exists())
+        self.assertFalse(self.install('first')[1])
+
+    def test_install_waits_for_a_template_that_is_coming(self):
+        (self.w.base / 'cache').mkdir(exist_ok=True)
+        fd = os.open(self.w.base / 'cache', os.O_RDONLY)
+        T.fcntl.flock(fd, T.fcntl.LOCK_EX)
+        threading.Timer(0.5, os.close, [fd]).start()
+        start = time.monotonic()
+        T.template_coming()
+        self.assertGreater(time.monotonic() - start, 0.4)
+
     def test_second_prefix_is_the_same_but_for_its_identity(self):
         (one, by_wine), (two, by_wine2) = self.install('one'), self.install('second')
         self.assertEqual((by_wine, by_wine2), (True, False))
@@ -2445,6 +2462,72 @@ class Updates(Base):
         seen = (app.data / 'dev').read_text().split()
         self.assertIn('null', seen)
         self.assertFalse([n for n in seen if n in ('input', 'bus', 'uinput', 'uhid') or n.startswith('hidraw')])
+
+    def test_refresh_does_not_let_wine_do_it_twice(self):
+        app, inf = self.w.app(), self.w.base / 'runtime/share/wine/wine.inf'
+        inf.write_text('a newer wine.inf')
+        os.utime(inf, (1234567890.9, 1234567890.9))
+        T.refresh_prefix(app)
+        self.assertEqual((app.prefix / '.update-timestamp').read_text(), '1234567890\n')
+        self.assertEqual((app.data / 'calls.log').read_text().count('wineboot'), 1)
+
+    def test_prepare_brings_all_apps_up_to_date(self):
+        names, inf = ('a', 'b', 'c', 'half', 'odd', 'nullish', 'listish'), self.w.base / 'runtime/share/wine/wine.inf'
+        apps = {n: self.w.app(n) for n in names}
+        apps['half'].save({**apps['half'].conf, 'installing': True})
+        (apps['a'].data / 'fail-boot').write_text('')
+        inf.write_text('a newer wine.inf')
+        apps['odd'].conf_file.write_text('no JSON')
+        apps['nullish'].conf_file.write_text('null')
+        apps['listish'].conf_file.write_text('[]')
+        r = self.w.cli('_prepare')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for n in 'bc':
+            self.assertEqual(apps[n].conf['runtime'], T.runtime_id())
+        for n in ('a', 'half'):     # at the next start
+            self.assertNotEqual(apps[n].conf['runtime'], T.runtime_id())
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+
+    def test_prepare_recovers_after_mid_prepare_kill_and_stale_lock(self):
+        app = self.w.app('a')
+        (self.w.base / 'runtime/share/wine/wine.inf').write_text('a newer wine.inf')
+        wine = self.w.base / 'runtime/bin/wine'
+        original = wine.read_text()
+        wine.write_text(original.replace('\n', '\ntouch "$HOME/started"; sleep 5\n', 1))
+        p = subprocess.Popen([str(LAUNCHER), '_prepare'], env=self.w.env)
+        try:
+            end = time.time() + 10
+            while not list((self.w.base / 'cache').glob('prepare-*/home/started')) and time.time() < end:
+                time.sleep(0.05)
+            self.assertTrue(list((self.w.base / 'cache').glob('prepare-*')))
+            self.assertEqual((self.w.base / 'cache/prepare.lock').read_text().strip(), str(p.pid))
+            p.kill()
+            p.wait(5)
+        finally:
+            wine.write_text(original)
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+        r = self.w.cli('_prepare')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(list((self.w.base / 'cache').glob('prepare-*')))
+        self.assertTrue((self.w.base / 'cache/prefix.zip').exists())
+        self.assertEqual(app.conf['runtime'], T.runtime_id())
+
+    def test_prepare_stops_after_the_app_it_is_at(self):
+        apps = [self.w.app(n) for n in 'ab']
+        for a in apps:
+            (a.dir / 'last-run.log').write_text('')
+        os.utime(apps[0].dir / 'last-run.log', (1, 1))       # b was used last: it comes first
+        (self.w.base / 'runtime/share/wine/wine.inf').write_text('a newer wine.inf')
+        wine = self.w.base / 'runtime/bin/wine'
+        wine.write_text(wine.read_text().replace('\n', '\ntouch "$HOME/started"; sleep 1\n', 1))
+        p = subprocess.Popen([str(LAUNCHER), '_prepare'], env=self.w.env)
+        end = time.time() + 20
+        while not (apps[1].home / 'started').exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+        self.assertEqual(p.wait(20), 0)
+        self.assertEqual(apps[1].conf['runtime'], T.runtime_id())
+        self.assertNotEqual(apps[0].conf['runtime'], T.runtime_id())
 
     def test_security_refresh_failure_puts_the_registry_back(self):
         app = self.w.app()
