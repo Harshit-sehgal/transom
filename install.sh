@@ -107,11 +107,10 @@ PYTHON
 }
 
 # ---- an app running from the runtime must not be pulled away -------------------------------------------------------
-refuse_if_running() {
+running() { # the process number of an app or launcher that is running, or nothing
   # Read /proc in one process. Match whole arguments so spaces in paths work
   # and never print the command line (it may contain private document names).
-  local pid
-  pid=$(python3 -I - "$base" "$bindir" "$$" <<'PYTHON'
+  python3 -I - "$base" "$bindir" "$$" <<'PYTHON'
 import os, sys
 
 base, bindir, installer = map(os.fsencode, sys.argv[1:])
@@ -137,8 +136,23 @@ for pid in os.listdir(b'/proc'):
     except OSError:
         pass
 PYTHON
-  ) || die "could not check for running apps"
-  [ -z "$pid" ] || die "an app is still running (process $pid). Close the app or manager, then run this again."
+}
+refuse_if_running() {
+  local pid i
+  for i in {1..20}; do
+    # an earlier installation may still be at work on the apps: it stops after the one it is at
+    if [ -x "$base/lib/transom" ]; then TRANSOM_HOME=$base "$base/lib/transom" _prepare stop >/dev/null 2>&1 || true; fi
+    pid=$(running) || die "could not check for running apps"
+    [ -n "$pid" ] || return 0
+    [ ! -e "/proc/$pid" ] || grep -qzx _prepare "/proc/$pid/cmdline" 2>/dev/null || break
+    sleep 0.5 # it has just ended, or _prepare had only just started
+  done
+  die "an app is still running (process $pid). Close the app or manager, then run this again."
+}
+
+# The first start of each app with another runtime would take many seconds: that work is done now, while nobody waits for it.
+prepare_apps() {
+  TRANSOM_HOME=$base setsid "$base/lib/transom" _prepare </dev/null >/dev/null 2>&1 &
 }
 
 # ---- uninstall and rollback --------------------------------------------------------------------------------------
@@ -181,6 +195,7 @@ except (OSError, KeyboardInterrupt):
     raise
 PYTHON
   sync_manager
+  prepare_apps
   say "rolled back; the replaced versions are kept as runtime.prev and lib.prev (run --rollback again to undo)"
   exit 0
 fi
@@ -406,6 +421,7 @@ put lib
 ln -sfn "$base/lib/transom" "$bindir/transom"
 sync_manager
 TRANSOM_HOME=$base "$base/lib/transom" _menu on || say "the menu entries of your apps could not be written again"
+prepare_apps
 say "installed Transom $version in $base"
 case ":$PATH:" in *":$bindir:"*) ;; *) say "add $bindir to your PATH to run 'transom'" ;; esac
 [ -d "$base/runtime.prev" ] && say "the previous version is kept for './install.sh --rollback'"

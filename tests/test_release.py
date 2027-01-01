@@ -174,3 +174,14 @@ touch "$HOME/verified"
         subprocess.run(['bash', INSTALL, '--uninstall'], env=self.env, check=True, capture_output=True)
         self.assertEqual(menu.read_text(), 'owned by another app')
         self.assertEqual(handler.read_text(), 'edited by user')
+
+    def test_the_background_work_does_not_block_an_installation(self):
+        """_prepare that has only just started does not hear "_prepare stop" yet: the installation waits for its end"""
+        launcher = self.base / 'lib/transom'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text('#!/bin/sh\necho "$*" >> "$TRANSOM_HOME/calls"\n[ "$*" != _prepare ] || sleep 2\n')
+        launcher.chmod(0o755)
+        with subprocess.Popen([launcher, '_prepare'], env=self.env) as work:
+            self.install()
+            self.assertIsNotNone(work.poll())
+        self.assertIn('_prepare stop\n', (self.base / 'calls').read_text())
