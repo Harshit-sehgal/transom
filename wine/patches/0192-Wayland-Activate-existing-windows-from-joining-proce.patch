@@ -20,6 +20,12 @@ token, forward same-window foreground and activating ShowWindow requests
 to the driver, and consume the token at most once in winewayland.drv to
 call xdg_activation_v1_activate on the existing toplevel wl_surface.
 
+For new toplevels, consume the process's own valid XDG_ACTIVATION_TOKEN
+first and only clear the shared handoff file when it holds the same token
+(restoring any distinct live token via linkat without overwriting newer
+entries); when claiming the shared handoff file, only unset the process
+environment token if it matches the claimed handoff token.
+
 diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
 index c80226f06bbcde4193460fafc0f1b1ad4da7ee68..f08cd1de492b396b7a1850bbaacfea0e34d83143 100644
 --- a/dlls/ntdll/unix/server.c
@@ -306,7 +312,7 @@ index 28bb137248eb209eda3916b1d017a5d2d9ac8aae..7001deded3127e36e5d9103a1cb684ca
  
      return send_message( hwnd, WM_WINE_SHOWWINDOW, cmd, 0 );
 diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
-index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a09409033 100644
+index 029cd7b57b316ffcf6337272782c90e4989e72e9..8787da141cd03f83c17110fae772a0a61d7fee13 100644
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
 @@ -25,7 +25,13 @@
@@ -323,7 +329,7 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
  #include <unistd.h>
  
  #include "waylanddrv.h"
-@@ -491,6 +497,192 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
+@@ -491,6 +497,244 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
          surface->hwnd);
  }
  
@@ -340,9 +346,9 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
 +    return TRUE;
 +}
 +
++#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
 +static int open_activation_dir(void)
 +{
-+#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
 +    const char *prefix = getenv("WINEPREFIX");
 +    const char *home;
 +    char *config_dir = NULL;
@@ -394,30 +400,19 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
 +        return -1;
 +    }
 +    return dir_fd;
-+#else
-+    return -1;
-+#endif
 +}
 +
-+static BOOL take_handoff_activation_token(char *out, size_t out_size)
++static BOOL claim_handoff_activation_file(int *dir_fd_out, char *claim_name, size_t claim_name_size)
 +{
-+#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
 +    static LONG claim_seq;
-+    char claim_name[64], buf[1120];
-+    char *nl, *tok;
-+    struct timespec ts;
-+    struct stat st;
-+    long long ts_ms, now_ms;
-+    size_t total = 0, tok_len;
-+    int dir_fd, fd;
++    int dir_fd;
 +    LONG seq;
-+    uid_t uid = getuid();
 +
 +    dir_fd = open_activation_dir();
 +    if (dir_fd == -1) return FALSE;
 +
 +    seq = InterlockedIncrement(&claim_seq);
-+    snprintf(claim_name, sizeof(claim_name), ".wayland-act-claim-%u-%u",
++    snprintf(claim_name, claim_name_size, ".wayland-act-claim-%u-%u",
 +             (unsigned int)getpid(), (unsigned int)seq);
 +    if (renameat(dir_fd, "wayland-activation", dir_fd, claim_name) == -1)
 +    {
@@ -425,17 +420,23 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
 +        return FALSE;
 +    }
 +
-+    fd = openat(dir_fd, claim_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-+    unlinkat(dir_fd, claim_name, 0);
-+    close(dir_fd);
-+    if (fd == -1) return FALSE;
++    *dir_fd_out = dir_fd;
++    return TRUE;
++}
++
++static BOOL read_activation_token_fd(int fd, char *out, size_t out_size)
++{
++    char buf[1120];
++    char *nl, *tok;
++    struct timespec ts;
++    struct stat st;
++    long long ts_ms, now_ms;
++    size_t total = 0, tok_len;
++    uid_t uid = getuid();
 +
 +    if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) || st.st_uid != uid ||
 +        (st.st_mode & 077) || st.st_size <= 0 || st.st_size > 1100)
-+    {
-+        close(fd);
 +        return FALSE;
-+    }
 +
 +    while (total < sizeof(buf) - 1)
 +    {
@@ -443,13 +444,11 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
 +        if (n < 0)
 +        {
 +            if (errno == EINTR) continue;
-+            close(fd);
 +            return FALSE;
 +        }
 +        if (n == 0) break;
 +        total += (size_t)n;
 +    }
-+    close(fd);
 +    buf[total] = 0;
 +
 +    errno = 0;
@@ -467,18 +466,77 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
 +
 +    memcpy(out, tok, tok_len + 1);
 +    return TRUE;
++}
++#endif
++
++static BOOL take_handoff_activation_token(char *out, size_t out_size)
++{
++#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
++    char claim_name[64];
++    int dir_fd, fd;
++    BOOL ret;
++
++    if (!claim_handoff_activation_file(&dir_fd, claim_name, sizeof(claim_name)))
++        return FALSE;
++
++    fd = openat(dir_fd, claim_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    unlinkat(dir_fd, claim_name, 0);
++    close(dir_fd);
++    if (fd == -1) return FALSE;
++
++    ret = read_activation_token_fd(fd, out, out_size);
++    close(fd);
++    return ret;
 +#else
 +    return FALSE;
 +#endif
 +}
 +
-+static BOOL consume_activation_token(char *out, size_t out_size)
++static void clear_matching_handoff_activation_token(const char *expected_token)
++{
++#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
++    char claim_name[64], tok[1025];
++    int dir_fd, fd;
++
++    if (!claim_handoff_activation_file(&dir_fd, claim_name, sizeof(claim_name)))
++        return;
++
++    fd = openat(dir_fd, claim_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    if (fd != -1)
++    {
++        if (read_activation_token_fd(fd, tok, sizeof(tok)) &&
++            strcmp(tok, expected_token) != 0)
++        {
++            if (linkat(dir_fd, claim_name, dir_fd, "wayland-activation", 0) == -1 &&
++                errno != EEXIST)
++            {
++                WARN("failed to restore handoff activation token: %d\n", errno);
++            }
++        }
++        close(fd);
++    }
++    unlinkat(dir_fd, claim_name, 0);
++    close(dir_fd);
++#endif
++}
++
++static BOOL consume_activation_token(char *out, size_t out_size, BOOL is_new_toplevel)
 +{
 +    const char *token;
 +
++    if (is_new_toplevel && (token = getenv("XDG_ACTIVATION_TOKEN")) &&
++        valid_activation_token(token) && strlen(token) < out_size)
++    {
++        strcpy(out, token);
++        unsetenv("XDG_ACTIVATION_TOKEN");
++        clear_matching_handoff_activation_token(out);
++        return TRUE;
++    }
++
 +    if (take_handoff_activation_token(out, out_size))
 +    {
-+        unsetenv("XDG_ACTIVATION_TOKEN");
++        if ((token = getenv("XDG_ACTIVATION_TOKEN")) && !strcmp(token, out))
++            unsetenv("XDG_ACTIVATION_TOKEN");
 +        return TRUE;
 +    }
 +
@@ -505,7 +563,7 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
 +        return;
 +    if (NtUserGetWindowLongW(surface->hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
 +        return;
-+    if (!consume_activation_token(token, sizeof(token)))
++    if (!consume_activation_token(token, sizeof(token), is_new_toplevel))
 +        return;
 +
 +    TRACE("hwnd=%p activating surface=%p\n", surface->hwnd, surface);
@@ -516,7 +574,7 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
  /**********************************************************************
   *          wayland_surface_make_toplevel
   *
-@@ -499,7 +691,6 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
+@@ -499,7 +743,6 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
  void wayland_surface_make_toplevel(struct wayland_surface *surface)
  {
      const char *app_id = getenv("TRANSOM_APP_ID");
@@ -524,7 +582,7 @@ index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a
      struct wayland_win_data *parent;
      HWND owner;
      WCHAR text[1024];
-@@ -545,14 +736,7 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+@@ -545,14 +788,7 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
      wl_surface_commit(surface->wl_surface);
      /* Only forward the launcher-provided token for the first normal
       * application window. The compositor decides whether to grant focus. */
