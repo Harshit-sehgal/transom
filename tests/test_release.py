@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 INSTALL = Path(__file__).resolve().parents[1] / 'install.sh'
@@ -174,3 +175,38 @@ touch "$HOME/verified"
         subprocess.run(['bash', INSTALL, '--uninstall'], env=self.env, check=True, capture_output=True)
         self.assertEqual(menu.read_text(), 'owned by another app')
         self.assertEqual(handler.read_text(), 'edited by user')
+
+    def test_the_background_work_does_not_block_an_installation(self):
+        """_prepare that has only just started does not hear "_prepare stop" yet: the installation waits for its end"""
+        launcher = self.base / 'lib/transom'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text('#!/bin/sh\necho "$*" >> "$TRANSOM_HOME/calls"\n[ "$*" != _prepare ] || sleep 2\n')
+        launcher.chmod(0o755)
+        with subprocess.Popen([launcher, '_prepare'], env=self.env) as work:
+            self.install()
+            self.assertIsNotNone(work.poll())
+        self.assertIn('_prepare stop\n', (self.base / 'calls').read_text())
+
+    def test_rollback_stops_background_work_and_restarts_it(self):
+        for name in ('runtime/bin', 'runtime.prev/bin', 'lib', 'lib.prev'):
+            (self.base / name).mkdir(parents=True)
+        shutil.copy('/bin/sleep', self.base / 'runtime/bin/wine')
+        shutil.copy('/bin/sleep', self.base / 'runtime.prev/bin/wine')
+        current = self.base / 'lib/transom'
+        current.write_text('#!/bin/sh\necho "cur:$*" >> "$TRANSOM_HOME/calls"\n'
+                           'if [ "$*" = _prepare ]; then "$TRANSOM_HOME/runtime/bin/wine" 1 & wait; fi\n')
+        current.chmod(0o755)
+        previous = self.base / 'lib.prev/transom'
+        previous.write_text('#!/bin/sh\necho "prev:$*" >> "$TRANSOM_HOME/calls"\n')
+        previous.chmod(0o755)
+        with subprocess.Popen([current, '_prepare'], env=self.env) as work:
+            result = subprocess.run(['bash', INSTALL, '--rollback'], env=self.env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIsNotNone(work.poll())
+        calls = self.base / 'calls'
+        deadline = time.monotonic() + 5
+        while 'prev:_prepare\n' not in calls.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        log = calls.read_text()
+        self.assertIn('cur:_prepare stop\n', log)
+        self.assertIn('prev:_prepare\n', log)
