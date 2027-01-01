@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import lab
@@ -69,6 +70,28 @@ class Expanded(unittest.TestCase):
                 self.assertIn(b'Letter' + b'test' * attempt + b'</text:p>', xml)
             with ZipFile(path, 'w') as archive:
                 archive.writestr('content.xml', xml.replace(b'</text:p>', b'test</text:p>'))
+
+    def test_writer_dismisses_welcome_before_saving(self):
+        path = self.folder / 'letter.odt'
+        lab_expanded.document(path)
+        focus = 'Welcome to LibreOffice!'
+        sent = []
+
+        def send(env, title, *args):
+            nonlocal focus
+            self.assertEqual(title, focus)
+            sent.append(args[-1])
+            if args[-1] == 'Escape':
+                focus = 'letter.odt'
+                return
+            with ZipFile(path) as archive:
+                xml = archive.read('content.xml')
+            with ZipFile(path, 'w') as archive:
+                archive.writestr('content.xml', xml.replace(b'</text:p>', b'test</text:p>'))
+
+        with patch.object(lab_expanded.time, 'sleep'):
+            lab_expanded.writer({}, self.home, 0, time.monotonic(), lambda title: title == focus, send)
+        self.assertEqual(sent, ['Escape', 'ctrl+s'])
 
     def test_expanded_timing_warnings(self):
         for key in ('frame', 'compare', 'database', 'writer'):

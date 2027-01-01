@@ -2,6 +2,7 @@
 The second socket is host-only and accepts explicit paths from transom run.
 """
 import contextlib
+import json
 import os
 from pathlib import Path
 import re
@@ -39,12 +40,33 @@ def local_path(uri):
     return Path(path)
 
 
+def picker_packet(data, backend):
+    """Decode both the original two-field request and the optional owner handle."""
+    flags, = struct.unpack('<I', data[:4])
+    parts = data[4:].decode('utf-16le').split('\0')
+    parent = ''
+    if flags & 8:
+        flags &= ~8
+        if len(parts) != 3:
+            raise ValueError('missing picker parent')
+        parent = parts.pop()
+        if not ((backend == 'x11' and re.fullmatch(r'x11:[1-9a-f][0-9a-f]{0,7}', parent)) or
+                (backend == 'wayland' and re.fullmatch(r'wayland:[ -~]{1,232}', parent))):
+            raise ValueError('invalid picker parent')
+    if flags not in (0, 1, 2, 4, 6, 18) or len(parts) != 2:
+        raise ValueError('invalid picker request')
+    return flags, *parts, parent
+
+
 def choose(bus, name, flags, suggestion, patterns, stopped):
     from gi.repository import Gio, GLib
     token = 't' + secrets.token_hex(12)
     handle = ROOT + '/request/' + bus.get_unique_name()[1:].replace('.', '_') + '/' + token
     options = dict(handle_token=GLib.Variant('s', token), modal=GLib.Variant('b', True))
     save, multi, folder = flags & 1, flags & 2, flags & 4
+    if folder_hint := getattr(stopped, 'folder_hint', None):
+        if folder_hint.is_dir():
+            options['current_folder'] = GLib.Variant('ay', os.fsencode(folder_hint) + b'\0')
     if save:
         if suggestion:
             options['current_name'] = GLib.Variant('s', re.split(r'[/\\]', suggestion)[-1])
@@ -80,7 +102,7 @@ def choose(bus, name, flags, suggestion, patterns, stopped):
     try:
         title = ('Save' if save else 'Open') + ' — ' + name
         answer = bus.call_sync(SERVICE, ROOT, 'org.freedesktop.portal.FileChooser',
-                               'SaveFile' if save else 'OpenFile', GLib.Variant('(ssa{sv})', ('', title, options)),
+                               'SaveFile' if save else 'OpenFile', GLib.Variant('(ssa{sv})', (getattr(stopped, 'parent', ''), title, options)),
                                None, Gio.DBusCallFlags.NONE, 5000, None)
         if answer.unpack()[0] != handle:
             raise ValueError('unexpected portal request')
@@ -162,6 +184,9 @@ class Documents:
 
     def _shared_path(self, path, save, folder):
         self.validate(path, save, folder)
+        if remembered := getattr(self, 'remembered', None):
+            if target := remembered.route(path, save, folder):
+                return target
         for host, guest in self.shares:
             if path.is_relative_to(host):
                 if save and self.readonly and path.is_relative_to(self.readonly.resolve()):
@@ -189,14 +214,21 @@ class Documents:
             raise OSError('document portal failed: ' + method) from error
         return value.unpack()
 
-    def grant(self, path, save=False, folder=False):
+    def grant(self, path, save=False, folder=False, *, expected_fd=None, reviewed=None):
         from gi.repository import GLib
         self.validate(path, save, folder)
+        if remembered := getattr(self, 'remembered', None):
+            if target := remembered.route(path, save, folder):
+                return target
         if self.readonly and path.is_relative_to(self.readonly.resolve()):
             raise ValueError('read-only Downloads')
         with self.lock:
             if self.stop.is_set():
                 raise ValueError('session closed')
+            if reviewed is not None:
+                import remember
+                if remember._inspect(path, self.unsafe) != reviewed:
+                    raise ValueError('file changed after review')
             if path not in self.ids:
                 permissions = ['read', 'write']
                 new = save and not path.exists()
@@ -210,6 +242,10 @@ class Documents:
                     valid = stat.S_ISDIR if new or folder else stat.S_ISREG
                     if not valid(os.fstat(pin).st_mode) or os.path.realpath(fdpath) != str(target):
                         raise ValueError('path changed')
+                    if expected_fd is not None and not os.path.samestat(os.fstat(pin), os.fstat(expected_fd)):
+                        raise ValueError('remembered file changed')
+                    if reviewed is not None and remember._identity(path, pin) != reviewed:
+                        raise ValueError('file changed after review')
                     fd = os.open(fdpath, os.O_PATH)
                 finally:
                     os.close(pin)
@@ -267,9 +303,15 @@ class Documents:
             targets.append(self._shared_path(path, save, folder))
         with self.delivery():
             reply = bytearray()
+            parent = None
             for path, target in zip(paths, targets):
                 request.check()
                 guest = target or self.grant(path, save, folder)
+                if flags & 16:
+                    # OPENFILENAME stores one directory for the whole batch.
+                    if parent is not None and Path(guest).parent != parent:
+                        raise ValueError('select files in one shared folder')
+                    parent = Path(guest).parent
                 reply.extend(('Z:' + guest.replace('/', '\\') + '\0').encode('utf-16le'))
                 if len(reply) + 2 > REPLY_LIMIT:
                     raise ValueError('too many files selected')
@@ -278,7 +320,16 @@ class Documents:
 
     def deliver_open(self, conn, data):
         """Grant a host-side Open With selection until the launcher queues it."""
-        paths = [Path(os.fsdecode(raw)) for raw in data[1:].split(b'\0')]
+        reviewed = {}
+        if data.startswith(b'\0\0'):
+            # A second NUL cannot begin a legacy absolute path. Older brokers reject this packet.
+            rows = json.loads(data[2:])
+            if not isinstance(rows, dict) or not rows or not all(isinstance(v, list) for v in rows.values()):
+                raise ValueError('invalid review')
+            reviewed = {Path(k): v for k, v in rows.items()}
+            paths = list(reviewed)
+        else:
+            paths = [Path(os.fsdecode(raw)) for raw in data[1:].split(b'\0')]
         for path in paths:
             self.validate(path, False, False)
         with self.delivery():
@@ -286,7 +337,8 @@ class Documents:
             for path in paths:
                 if self.stop.is_set():
                     raise ConnectionAbortedError('session closed')
-                targets.append(os.fsencode(self.grant(path)))
+                guest = self.grant(path, reviewed=reviewed[path]) if reviewed else self.grant(path)
+                targets.append(os.fsencode(guest))
             reply = b'\0'.join(targets)
             if len(reply) > REPLY_LIMIT:
                 raise ValueError('too many files')
@@ -321,15 +373,16 @@ class Documents:
                     if not data or len(data) > 8192:
                         raise ValueError('invalid request length')
                     if picker:
-                        flags, = struct.unpack('<I', data[:4])
-                        if flags not in (0, 1, 2, 4, 6):
-                            raise ValueError('invalid picker flags')
-                        suggestion, patterns = data[4:].decode('utf-16le').split('\0')
-                        title = self.app.name if self.mount else self.app.name + ' (shared folders only)'
+                        flags, suggestion, patterns, parent = picker_packet(data, getattr(self, 'backend', None))
+                        title = self.app.name if self.mount else self.app.name + ' (shared files and folders only)'
                         requested = True
                         request = PickerRequest(self.stop, conn)
+                        request.parent = parent
+                        request.folder_hint = getattr(self, 'last_folder', None)
                         paths = choose(self.bus, title, flags, suggestion, patterns, request)
                         self.deliver_picker(conn, flags, paths, request)
+                        if paths:
+                            self.last_folder = paths[0] if flags & 4 else paths[0].parent
                     elif data.startswith(b'\0'):
                         self.deliver_open(conn, data)
                     else:
@@ -359,8 +412,10 @@ class Documents:
             self.ids.clear()
 
 
-def start(app, unsafe, downloads):
-    if app.conf.get('desktop', {}).get('file_picker') != 'native' or not os.getenv('DBUS_SESSION_BUS_ADDRESS'):
+def start(app, unsafe, downloads, *, picker=None, require_documents=False, backend=None):
+    if picker is None:
+        picker = app.conf.get('desktop', {}).get('file_picker') == 'native'
+    if not (picker or require_documents) or not os.getenv('DBUS_SESSION_BUS_ADDRESS'):
         return None
     try:
         from gi.repository import GLib
@@ -369,10 +424,11 @@ def start(app, unsafe, downloads):
     view = None
     try:
         view = Documents(app, unsafe, downloads)
+        view.backend = backend
         if view.mount:
             view.listen('documents', False)
         from desktop import introspect
-        if 'org.freedesktop.portal.FileChooser' in introspect(SERVICE, ROOT):
+        if picker and 'org.freedesktop.portal.FileChooser' in introspect(SERVICE, ROOT):
             view.listen('picker', True)
         return view if view.listeners else None
     except (OSError, GLib.Error, ValueError):
@@ -393,10 +449,15 @@ def forward(inside, path):
 
 
 @contextlib.contextmanager
-def forward_batch(inside, paths):
+def forward_batch(inside, paths, *, reviewed=None):
     """Only commit new grants after the caller writes the complete FIFO command."""
     paths = list(dict.fromkeys(paths))
-    request = b'\0' + b'\0'.join(os.fsencode(path) for path in paths)
+    if reviewed is not None:
+        if set(paths) != set(reviewed):
+            raise ValueError('file selection changed after review')
+        request = b'\0\0' + json.dumps({str(p): reviewed[p] for p in paths}).encode()
+    else:
+        request = b'\0' + b'\0'.join(os.fsencode(path) for path in paths)
     if not paths or len(request) > 8192:
         raise ValueError('invalid document selection size')
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:

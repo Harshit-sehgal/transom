@@ -14,7 +14,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
-import documents
+import documents, remember
 
 
 # Keep the same sandbox and bind mount for the entire lifetime of the grants.
@@ -109,8 +109,20 @@ def exercise(root, mount):
     try:
         with running(*guest, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
             expect(child, 'ready')
-            with documents.forward_batch(app.inside, [source]) as paths:
+            reviewed = {p: remember._inspect(p, view.unsafe) for p in (source, secret)}
+            changed = home / 'replacement.txt'
+            changed.write_bytes(secret.read_bytes())
+            changed.replace(secret)
+            try:
+                with documents.forward_batch(app.inside, [source, secret], reviewed=reviewed):
+                    raise AssertionError('stale file approved')
+            except ValueError:
+                pass
+            assert not view.ids, 'stale batch should roll back the first grant'
+            with documents.forward_batch(app.inside, [source], reviewed={source: reviewed[source]}) as paths:
                 opened = paths[source]
+            with documents.forward_batch(app.inside, [source]) as paths:
+                assert paths[source] == opened
             created = view.selection(output, save=True, folder=False)
             print(json.dumps([str(opened), created]), file=child.stdin, flush=True)
             expect(child, 'written')
@@ -128,6 +140,75 @@ def exercise(root, mount):
     finally:
         if not view.stop.is_set():
             view.close()
+
+
+def remembered_files(root, mount):
+    """Keep just one document accessible across two independent portal sessions."""
+    home = root / 'home'
+    source = home / 'persistent.txt'
+    source.write_text('original')
+    app = SimpleNamespace(name='editor', inside=root, dir=root, conf={})
+    unsafe = lambda path: not path.is_relative_to(home)
+    remember._store(app, {source: dict(access='rw', id='a' * 24, identity=remember._inspect(source, unsafe))})
+    target = remember.GUEST / ('a' * 24) / source.name
+    for attempt in (0, 1):
+        view = documents.start(app, unsafe, None, require_documents=True)
+        assert view and view.mount == mount / 'by-app' / view.identity
+        grants = remember.Session(app, unsafe, print)
+        try:
+            grants.prepare(view)
+            assert not grants.fds and grants.portal == {source}
+            assert view.selection(source, True, False) == str(target)
+            assert len(view.ids) == 1
+            code = """
+from pathlib import Path
+import sys
+doc = Path(sys.argv[1])
+assert not (doc.parent / 'private.txt').exists()
+if sys.argv[2] == '0':
+    assert doc.read_text() == 'original'
+    temporary = doc.with_name('.save.tmp')
+    temporary.write_text('edited')
+    temporary.replace(doc)
+assert doc.read_text() == 'edited'
+"""
+            subprocess.run(['setpriv', '--ambient-caps=-all', '--inh-caps=-all',
+                            'bwrap', '--unshare-all', '--die-with-parent', '--clearenv',
+                            '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+                            '--dev', '/dev', '--proc', '/proc', *grants.mounts,
+                            '/usr/bin/python3', '-IBc', code, target, str(attempt)], check=True, timeout=12)
+            assert source.read_text() == 'edited'
+            grants.finish()
+            assert remember._load(app)[source]['identity'] == remember._inspect(source, unsafe)
+        finally:
+            grants.close()
+            view.close()
+        assert not view.pending_delete
+    remember._store(app, {})
+    assert not remember.Session(app, unsafe, print)
+
+    # A prompt's single-use access gets a fresh portal grant and no stored permission.
+    app.reviewed_files = {source: remember._inspect(source, unsafe)}
+    view = documents.start(app, unsafe, None, require_documents=True)
+    grants = remember.Session(app, unsafe, print)
+    try:
+        grants.prepare(view)
+        guest = grants.reviewed_target(source)
+        assert guest == view.selection(source, True, False)
+        assert guest.startswith('/run/transom-documents/')
+        assert not grants.mounts and len(view.ids) == 1
+        sandboxed = view.mount / view.ids[source] / source.name
+        temporary = sandboxed.with_name('replace-once.txt')
+        temporary.write_text('one session')
+        temporary.replace(sandboxed)
+        assert source.read_text() == 'one session'
+        assert not (sandboxed.parent / 'private.txt').exists()
+        grants.finish()
+        assert not remember._load(app)
+    finally:
+        grants.close()
+        view.close()
+    assert not view.pending_delete
 
 
 def session(root, libexec, runtime=None, gtk=False):
@@ -165,6 +246,7 @@ def session(root, libexec, runtime=None, gtk=False):
         if not mount.is_mount():
             raise RuntimeError('private Documents FUSE mount unavailable')
         exercise(root, mount)
+        remembered_files(root, mount)
         if runtime:
             if gtk:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))

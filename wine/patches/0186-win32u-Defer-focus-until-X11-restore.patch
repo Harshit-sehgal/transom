@@ -1,0 +1,27 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] win32u: Defer focus until the window is restored on X11
+
+When another app took focus during minimization, an X11 restore can
+activate the old window before clearing WS_MINIMIZE. Assigning focus
+at that point delivers WM_SETFOCUS too early for the parent to pass
+focus on to an edit control. The subsequent SetFocus during restore
+then sees the parent already focused and sends no new WM_SETFOCUS.
+
+Keep the requested activation but let the normal restore assign focus
+after it clears WS_MINIMIZE. This also covers window managers that
+iconify windows while switching workspaces.
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2248,7 +2248,9 @@
+         switch (LOWORD(state_cmd))
+         {
+         case SC_RESTORE:
+-            if (HIWORD(state_cmd)) NtUserSetActiveWindow( hwnd );
++            /* Activate first, but leave focus to the restore. SetFocus on a child
++             * cannot succeed while its parent is still minimized. */
++            if (HIWORD(state_cmd)) set_active_window( hwnd, NULL, FALSE, FALSE, 0 );
+ 
+             /* make the win32 window restore to the current host window config */
+             set_window_normal_placement( hwnd, window_rect );

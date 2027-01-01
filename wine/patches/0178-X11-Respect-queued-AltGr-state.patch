@@ -1,0 +1,88 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winex11: Translate AltGr chords with the queued keyboard state
+
+X events can run ahead of the Windows message loop. Looking only at the
+last X event loses a released AltGr or applies a later chord to an
+earlier character. Map the Level3 keys when initializing the layout and
+use the Windows keyboard state when translating a physical chord. Only
+remove the physical modifier when it has a corresponding virtual key.
+
+diff --git a/dlls/winex11.drv/keyboard.c b/dlls/winex11.drv/keyboard.c
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -236,6 +236,9 @@
+ }
+ 
+ static int NumLockMask, ScrollLockMask, AltGrMask; /* mask in the XKeyEvent state */
++static BYTE level3_mask, level3_keys[256];
++static unsigned int level3_count;
++static BOOL level3_pressed;
+ 
+ static pthread_mutex_t kbd_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static struct list xkb_layouts = LIST_INIT( xkb_layouts );
+@@ -1588,6 +1591,15 @@
+ 
+     scan = keyc2scan( event->keycode, event->state );
+     vkey = EVENT_event_to_vkey(xic,event);
++
++    /* These modifiers belong to the last X event, which can be ahead of
++     * TranslateMessage. Remove physical AltGr only for keys whose queued
++     * state can restore it. Keep other sources of Level3, such as latches. */
++    if (level3_pressed) AltGrMask &= ~level3_mask;
++    if (keysym == XK_ISO_Level3_Shift)
++        level3_pressed = event->type == KeyPress && memchr( level3_keys, vkey & 0xff, level3_count );
++    else if (!(event->state & level3_mask)) level3_pressed = FALSE;
++
+     /* X returns keycode 0 for composed characters */
+     if (!vkey && ascii_chars) vkey = VK_NONAME;
+ 
+@@ -2162,6 +2174,7 @@
+     XFree( XGetKeyboardMapping( display, min_keycode, max_keycode + 1 - min_keycode, &keysyms_per_keycode ) );
+ 
+     mmp = XGetModifierMapping( display );
++    level3_mask = 0;
+     kcp = mmp->modifiermap;
+     for (int i = 0; i < 8; i += 1) /* There are 8 modifier keys */
+     {
+@@ -2169,7 +2182,9 @@
+         {
+             for (int k = 0; *kcp && k < keysyms_per_keycode; k += 1)
+             {
+-                if (XkbKeycodeToKeysym( display, *kcp, 0, k ) == XK_Num_Lock)
++                if (!k && XkbKeycodeToKeysym( display, *kcp, 0, k ) == XK_ISO_Level3_Shift)
++                    level3_mask |= 1 << i;
++                else if (XkbKeycodeToKeysym( display, *kcp, 0, k ) == XK_Num_Lock)
+                 {
+                     NumLockMask = 1 << i;
+                     TRACE_(key)( "NumLockMask is %x\n", NumLockMask );
+@@ -2235,6 +2250,19 @@
+ 
+     init_keycode_mappings( display );
+ 
++    /* The modifier map can list a virtual key while Right Alt has a different keycode. */
++    level3_pressed = FALSE;
++    level3_count = 0;
++    for (int i = min_keycode; level3_mask && i <= max_keycode; i++)
++    {
++        unsigned int consumed;
++        KeySym sym;
++
++        if (!(keyc2vkey[i] & 0xff)) continue;
++        if (XkbLookupKeySym( display, i, xkb_group << 13, &consumed, &sym ) && sym == XK_ISO_Level3_Shift)
++            level3_keys[level3_count++] = keyc2vkey[i] & 0xff;
++    }
++
+     pthread_mutex_unlock( &kbd_mutex );
+ }
+ 
+@@ -2835,6 +2863,10 @@
+     TRACE_(key)("AltGrMask = %04x\n", AltGrMask);
+     e.state |= AltGrMask;
+ 
++    /* Restore physical AltGr from the message being translated. */
++    for (unsigned int i = 0; i < level3_count; i++)
++        if (lpKeyState[level3_keys[i]] & 0x80) e.state |= level3_mask;
++
+     TRACE_(key)("(%04X, %04X) : faked state = 0x%04x\n",
+ 		virtKey, scanCode, e.state);
+ 

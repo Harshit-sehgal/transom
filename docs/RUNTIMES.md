@@ -1,5 +1,53 @@
 # Testing and selecting Wine builds
 
+## Add a verified release without switching apps
+
+Choose an exact published Transom version from a trusted announcement. Replace
+`X.Y.Z` with its version number, omitting the `v` prefix. Install a current
+GitHub CLI with `gh attestation verify` support, sign in to github.com and
+install `zstd`. Choose a new local ID such as `trial`.
+
+    transom runtime install trial X.Y.Z
+    transom runtime list
+
+This downloads the release manifest from `Harshit-sehgal/transom`. It requires
+GitHub build provenance matching that repository, its release workflow and the
+exact tag, with self-hosted runners excluded. Transom then downloads the
+matching build information and runtime, verifies both SHA-256 digests, checks the
+runtime content stamp and installs it under `$TRANSOM_HOME/runtimes/trial`.
+The application launcher and default runtime remain unchanged. An existing ID,
+even a missing one still referenced by an app or rollback snapshot, cannot be
+reused. Installing a build never starts Wine or changes an app's selection.
+
+An old release without the required attestation and content stamp, a test build,
+an incompatible host or a failed check stops installation. This command accepts
+only explicit release versions. It ignores installer mirror and repository
+overrides. See [release provenance](RELEASE.md) for the trust assumptions.
+The separate `runtime add` command below is for independent, trusted local builds.
+
+### Use a cached attestation
+
+If the GitHub attestation service is unavailable from your installation host,
+download the attestation for the release's `SHA256SUMS` on a host that can
+reach the service. Run these commands in a clean directory with a current,
+authenticated GitHub CLI.
+
+    version=X.Y.Z
+    gh release download "v$version" --repo Harshit-sehgal/transom --pattern SHA256SUMS
+    gh attestation download SHA256SUMS --repo Harshit-sehgal/transom
+
+Copy the resulting `sha256:<digest>.jsonl` file to the installation host. Use
+its actual path in the following command.
+
+    transom runtime install trial X.Y.Z --bundle /path/to/bundle.jsonl
+
+GitHub CLI verifies the downloaded manifest against the supplied bundle with
+the same release workflow, tag and runner policy. In this mode the repository
+name is checked against the signing certificate as issued. Keep the bundle for
+the exact release you intend to install. A missing, invalid or mismatched bundle
+stops installation without retrying the attestation API. The release assets
+still come from GitHub, and GitHub CLI may fetch Sigstore trust material.
+
 ## Keep an app on a local build
 
 Existing apps follow the runtime installed by `install.sh`. Local runtimes are optional.
@@ -15,6 +63,8 @@ Use a trusted, unpacked Transom runtime directory containing `bin/wine`, `bin/wi
 `add` copies the build to `$TRANSOM_HOME/runtimes/trial` (by default under
 `~/.local/share/transom`). IDs are local names. The reserved ID `default` follows the installer.
 `list` validates installed builds and shows the apps using each one, including rollback references.
+`list --json` is a faster inventory of declared identities for the Manager. Use ordinary
+`list` for full content validation. Switching validates the runtime again.
 Treat the copies as immutable. Pinned builds do not receive automatic runtime upgrades.
 Application updates still use the selected build.
 
@@ -140,3 +190,26 @@ reads schema 1 and 2. A failed required check prevents the run passing. Five or 
 samples in both runs enable warnings for median regressions over 15% in reopening, opening
 a second document, rendering the first page and the four timings above. Compare on the same boot, architecture,
 kernel, lab revision and display setup. Timing warnings alone do not fail a release.
+
+## Select a tested build
+
+    transom runtime recommend putty
+    transom runtime use putty --recommended
+    transom runtime rollback putty
+
+The first command is read-only. The second requires an explicit request, checks
+the choice again under the normal migration locks and keeps the usual rollback
+snapshot if it switches. If the current build already passed, it stays in use.
+Import reports only from sources you trust. A report describes a tested workload
+and does not establish runtime provenance or performance on your hardware.
+
+Transom requires an enabled reviewed installer with the same ID, version and
+SHA-256, a successful workflow in the local compatibility database, and an
+installed runtime with matching validated contents. X11 uses Xvfb evidence.
+Wayland uses the matching nested compositor for GNOME, KDE or Weston. Automatic
+desktop launches take priority over explicitly selected native workflows when
+choosing between other builds. The latest matching failure disqualifies a build
+until a newer passing report arrives. A missing match leaves the app alone.
+
+The Manager checks the same evidence when you choose a runtime. It places a
+recommended alternative first and still requires review before migration.

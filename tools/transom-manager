@@ -9,22 +9,28 @@ import threading
 import time
 
 
-INSTALLERS = ('.exe', '.msi', '.zip', '.msix', '.appx', '.msixbundle', '.appxbundle')
+MANAGER = Path(__file__).resolve()
+sys.path.insert(0, str(MANAGER.parents[1] / 'lib'))
+import installer
+
+INSTALLERS = installer.TYPES
 ARCHIVE = '.transom.tar.gz'
 APP_NAME = re.compile('[a-z0-9][a-z0-9_-]{0,39}')
 RUNTIME_ID = re.compile('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}')
-LAUNCHER = Path(__file__).resolve().parents[1] / 'transom'
+LAUNCHER = MANAGER.parents[1] / 'transom'
 SECTIONS = {'Desktop': ('desktop', 'show'), 'Permissions': ('permissions', 'show'),
             'Compatibility profile': ('profile', 'show'), 'Diagnostics': ('diagnose',)}
 DESKTOP = {
     'display': ('Display', ('auto', 'x11', 'wayland')),
     'file_picker': ('File picker', ('auto', 'wine', 'native')),
     'theme': ('Theme', ('system', 'light', 'dark', 'off')),
+    'wpf_rendering': ('WPF rendering', ('system', 'software')),
     'scaling': ('Scale', ('system', '100', '125', '150', '175', '200')),
     'window_identity': ('Window grouping', ('off', 'on')),
     'tray': ('Tray integration', ('off', 'on')),
 }
 PERMISSIONS = {
+    'ask_documents': ('Ask before sharing unshared files', (False, True)),
     'downloads': ('Downloads', (False, 'ro', 'rw')),
     'network': ('Network', (False, True)),
     'notifications': ('Notifications', (False, True)),
@@ -57,7 +63,8 @@ def invoke(*args, timeout=20):
     if args == ('doctor',) and p.returncode == 1 and any(line.startswith('FAIL ') for line in p.stdout.splitlines()):
         return p.stdout
     if p.returncode:
-        raise RuntimeError(p.stderr.strip()[-500:] or 'Transom could not complete the request.')
+        reason = p.stderr.strip() or (p.stdout.strip() if args[0] == 'update' else '')
+        raise RuntimeError(reason[-500:] or 'Transom could not complete the request.')
     return p.stdout
 
 
@@ -120,12 +127,82 @@ def describe(name):
             sections[title] = checked(name, title, snapshot.get(field))
         except RuntimeError as exc:
             sections[title] = {'unavailable': str(exc)}
+    lifecycle = snapshot.get('lifecycle')
+    if (isinstance(lifecycle, dict) and isinstance(lifecycle.get('identity'), str)
+            and lifecycle['identity'].isprintable() and lifecycle['identity']
+            and isinstance(lifecycle.get('updates'), bool)):
+        sections['Lifecycle'] = lifecycle
     runtime = snapshot.get('runtime')
     if (isinstance(runtime, dict) and isinstance(runtime.get('selection'), str)
             and RUNTIME_ID.fullmatch(runtime['selection'])
             and all(isinstance(runtime.get(key), bool) for key in ('rollback', 'pending'))):
         sections['Runtime'] = runtime
     return sections
+
+
+def documents(name):
+    """Read private paths on request only. Keep them out of diagnostics."""
+    check_name(name)
+    rows = query('documents', 'list', name)
+    if not isinstance(rows, list) or any(
+            not isinstance(r, dict) or not isinstance(r.get('path'), str) or not r['path'].isprintable()
+            or not Path(r['path']).is_absolute() or r.get('access') not in ('ro', 'rw')
+            or r.get('status') not in ('active', 'missing', 'changed', 'unavailable') for r in rows):
+        raise RuntimeError('Invalid document permissions.')
+    return rows
+
+
+def update_document(name, path, access):
+    check_name(name)
+    if (not isinstance(path, str) or not path.isprintable() or not Path(path).is_absolute()
+            or access not in ('ro', 'rw', None)):
+        raise RuntimeError('Choose a local file and an access mode.')
+    if access is None:
+        invoke('documents', 'revoke', name, path)
+    else:
+        invoke('documents', 'remember', name, access, path)
+    rows = [r for r in documents(name) if r['path'] == path]
+    wanted = [dict(path=path, access=access, status='active')] if access else []
+    if rows != wanted:
+        raise RuntimeError('Could not verify the change. Review this app’s remembered files.')
+
+
+def pending_copies():
+    rows = query('documents', 'pending')
+    if not isinstance(rows, list):
+        raise RuntimeError('Unexpected working copy list.')
+    choices = []
+    for item in rows:
+        if not isinstance(item, dict) or item.get('status') not in ('ready', 'missing', 'unavailable'):
+            raise RuntimeError('Unexpected working copy status.')
+        if item['status'] == 'unavailable':
+            continue
+        check_name(item.get('app'))
+        if (not isinstance(item.get('id'), str) or not re.fullmatch('[a-f0-9]{24}', item['id'])
+                or not isinstance(item.get('original'), str) or not item['original'].isprintable()
+                or not Path(item['original']).is_absolute() or not isinstance(item.get('files'), list)
+                or item.get('source') not in ('active', 'changed', 'missing', 'unavailable')):
+            raise RuntimeError('Invalid working copy details.')
+        for member in item['files']:
+            if (isinstance(member, str) and member.isprintable() and member not in ('', '.', '..')
+                    and Path(member).name == member):
+                choices.append((item['id'], item['app'], item['original'], item['source'], member))
+    return choices
+
+
+def recover_copy(choice, path):
+    if not isinstance(path, str) or not path.isprintable() or not Path(path).is_absolute():
+        raise RuntimeError('Choose a new local file.')
+    if choice not in pending_copies():
+        raise RuntimeError('Working copy changed. Review the list again.')
+    token, _, _, _, member = choice
+    result = invoke('documents', 'recover', token, path, '--file', member, timeout=None)
+    try:
+        info = json.loads(result)
+    except ValueError:
+        info = None
+    if not isinstance(info, dict) or info.get('id') != token or info.get('recovered') != path:
+        raise RuntimeError('Could not confirm recovery. Check the destination before trying again.')
 
 
 def transfer(action, name, path, portable=False):
@@ -156,6 +233,27 @@ def transfer(action, name, path, portable=False):
         raise RuntimeError('App could not be confirmed. Refresh to check the result.')
 
 
+def manage(name, previous, action):
+    check_name(name)
+    snapshot = describe(name)
+    current = snapshot.get('Lifecycle')
+    if not current or current != previous:
+        raise RuntimeError('App changed since review. Refresh and choose the app again.')
+    if snapshot['Diagnostics'].get('issues', True):
+        raise RuntimeError('Close the app and resolve issues in Health first.')
+    if action == 'update' and current['updates']:
+        result = invoke('update', name, timeout=None).strip()
+        if not result:
+            raise RuntimeError('No update status received. Refresh to check the app.')
+        return result[-500:]
+    if action == 'remove':
+        invoke('remove', name, '--yes', '--if-instance', current['identity'], timeout=None)
+        if any(app['name'] == name for app in apps()):
+            raise RuntimeError('The app is still present. Check its status before retrying.')
+        return f'Removed {name}.'
+    raise RuntimeError('Unsupported application action.')
+
+
 def runtime_results(health):
     """Ignore malformed reports. Evidence is advisory and never drives the runtime picker."""
     rows = health.get('tested_runtimes')
@@ -174,18 +272,82 @@ def runtime_results(health):
         yield f'{ident} · {desktop} · {date} · build {build[:12]}'
 
 
-def runtime_choices():
+def compatibility_results(health):
+    reports = health.get('compatibility')
+    if not isinstance(reports, list):
+        return
+    for report in reports:
+        if not isinstance(report, dict):
+            continue
+        desktop, rating, tested, checks = (report.get(k) for k in ('desktop', 'rating', 'tested', 'checks'))
+        if (not all(isinstance(v, str) and v.isprintable() and 0 < len(v) <= 100 for v in (desktop, rating))
+                or type(tested) is not int or not 0 < tested < 10**10
+                or not isinstance(checks, dict) or not checks
+                or not all(isinstance(k, str) and re.fullmatch('[a-z_]{1,80}', k)
+                           and v in ('passed', 'failed', 'blocked', 'untested') for k, v in checks.items())):
+            continue
+        date = time.strftime('%Y-%m-%d', time.gmtime(tested))
+        details = ', '.join(f'{k.replace("_", " ")} ({v})' for k, v in checks.items())
+        yield f'{rating} · {desktop} · {date}', details
+
+
+def launch_timings(health):
+    timings = health.get('timings_ms')
+    if isinstance(timings, dict):
+        for key, title in [('configuration', 'Configuration'), ('preparation', 'Preparation'),
+                           ('sandbox_setup', 'Sandbox setup')]:
+            value = timings.get(key)
+            if type(value) is int and 0 <= value < 10**10:
+                yield title, f'{value:,} ms'
+
+
+def runtime_builds():
     entries = query('runtime', 'list', '--json')
     if not isinstance(entries, list):
         raise RuntimeError('Unexpected runtime list.')
-    choices = []
+    choices = {}
     for entry in entries:
         if (not isinstance(entry, dict) or not isinstance(entry.get('id'), str)
                 or not RUNTIME_ID.fullmatch(entry['id']) or 'build' not in entry):
             raise RuntimeError('Unexpected runtime details.')
         if entry['build']:
-            choices.append(entry['id'])
+            choices[entry['id']] = entry['build']
     return choices
+
+
+def runtime_choices():
+    return list(runtime_builds())
+
+
+def ranked_runtimes(name):
+    """A recommendation is optional and never authorizes a migration."""
+    check_name(name)
+    builds = runtime_builds()
+    try:
+        result = query('runtime', 'recommend', name)
+    except RuntimeError:
+        return list(builds), None
+    if isinstance(result, dict):
+        choice = result.get('recommended')
+        if (isinstance(choice, str) and choice in builds and builds[choice] == result.get('build')
+                and re.fullmatch('[0-9a-f]{64}', str(builds[choice]))):
+            return [choice, *(item for item in builds if item != choice)], choice
+    return list(builds), None
+
+
+def valid_release(slot, version):
+    import runtime_distribution
+    return bool(RUNTIME_ID.fullmatch(slot) and slot != 'default' and len(version) <= 96
+                and runtime_distribution.VERSION.fullmatch(version))
+
+
+def download_runtime(slot, version):
+    if not valid_release(slot, version):
+        raise RuntimeError('Give a new runtime ID and an explicit release version without the v prefix.')
+    result = invoke('runtime', 'install', slot, version, timeout=None).split()
+    if (len(result) != 2 or result[0] != slot or not re.fullmatch('[0-9a-f]{64}', result[1])
+            or runtime_builds().get(slot) != result[1]):
+        raise RuntimeError('Could not confirm the installed runtime. Refresh and check the runtime list.')
 
 
 def switch_runtime(name, previous, action, target=None):
@@ -247,9 +409,14 @@ def change(name, section, key, old, value):
         raise RuntimeError('Transom could not verify this change. Refresh and check the setting.')
 
 
-def launch(name, finished=None):
+def launch(name, finished=None, *, compatibility=False):
     check_name(name)
-    process = subprocess.Popen([LAUNCHER, 'run', name], start_new_session=True)
+    args = ['--display', 'x11'] if compatibility else []
+    spawn(['run', name, *args], finished)
+
+
+def spawn(args, finished):
+    process = subprocess.Popen([LAUNCHER, *args], start_new_session=True)
 
     def monitor():
         status = process.wait()
@@ -258,7 +425,7 @@ def launch(name, finished=None):
     threading.Thread(target=monitor, daemon=True).start()
 
 
-def activate(application, Gtk, GLib):
+def activate(application, Gtk, GLib, initial=None):
     if application.get_active_window():
         application.get_active_window().present()
         return
@@ -292,12 +459,16 @@ def activate(application, Gtk, GLib):
     listing.set_placeholder(text('No matching apps', 'dim-label'))
     install = Gtk.Button(label='Install from file…', name='install')
     restore = Gtk.Button(label='Restore backup…', name='restore')
+    integration = Gtk.Button(label='File manager integration…', name='installer-handler')
     checks = Gtk.Button(label='System checks', name='doctor')
     sidebar.append(install)
     sidebar.append(restore)
+    recover_file = Gtk.Button(label='Recover a file…', name='recover-file')
+    sidebar.append(recover_file)
     sidebar.append(search)
     sidebar.append(Gtk.ScrolledWindow(child=listing, vexpand=True, min_content_width=205,
                                      hscrollbar_policy=Gtk.PolicyType.NEVER))
+    sidebar.append(integration)
     sidebar.append(checks)
     main = column(18)
     main.set_hexpand(True)
@@ -357,7 +528,7 @@ def activate(application, Gtk, GLib):
         spinner.start()
         sidebar.set_sensitive(not write)
         refresh.set_sensitive(not write)
-        for control in (install, restore, checks):
+        for control in (install, restore, checks, integration, recover_file):
             control.set_sensitive(False)
         stack.set_sensitive(False)
         run.set_sensitive(False)
@@ -370,7 +541,7 @@ def activate(application, Gtk, GLib):
             spinner.stop()
             sidebar.set_sensitive(True)
             refresh.set_sensitive(True)
-            for control in (install, restore, checks):
+            for control in (install, restore, checks, integration, recover_file):
                 control.set_sensitive(True)
             stack.set_sensitive(loaded)
             run.set_sensitive(loaded)
@@ -389,7 +560,7 @@ def activate(application, Gtk, GLib):
                     GLib.idle_add(done, None, str(exc))
         threading.Thread(target=worker, daemon=True).start()
 
-    def ask(title, message, action, accepted, controls=()):
+    def ask(title, message, action, accepted, controls=(), cancelled=None):
         token = generation
         dialog = Gtk.MessageDialog(transient_for=window, modal=True, text=title,
                                    secondary_text=message, destroy_with_parent=True)
@@ -401,8 +572,12 @@ def activate(application, Gtk, GLib):
 
         def response(widget, result):
             widget.destroy()
-            if result == Gtk.ResponseType.ACCEPT and token == generation:
+            if token != generation:
+                return
+            if result == Gtk.ResponseType.ACCEPT:
                 accepted()
+            elif cancelled:
+                cancelled()
 
         dialog.connect('response', response)
         dialog.present()
@@ -461,7 +636,108 @@ def activate(application, Gtk, GLib):
                     f'Allow this app to read, change and delete files throughout this folder?\n\n{path}')
         choose_path('Share a folder', Gtk.FileChooserAction.SELECT_FOLDER, selected_folder)
 
-    def file_action(action):
+    def document_controls(page, editable):
+        name = selected
+        entries = column(0)
+
+        def apply(path, access):
+            def save():
+                update_document(name, path, access)
+                return describe(name)
+
+            message = 'File permission saved.' if access else 'File permission revoked.'
+            load('Applying change…', save, lambda data: render(data, message), write=True)
+
+        def remember(path):
+            write = Gtk.CheckButton(label='Allow changes to this file')
+            ask(f'Remember a file for {name}?',
+                f'This app will be able to read the file on future launches. '
+                f'Checking the box also allows editing or replacing the file.\n\n{path}',
+                'Remember', lambda: apply(path, 'rw' if write.get_active() else 'ro'), [write])
+
+        def revoke(path):
+            ask(f'Revoke access for {name}?', f'Access through this permission will end. '
+                f'The original file stays on disk.\n\n{path}', 'Revoke', lambda: apply(path, None))
+
+        def show(rows):
+            while entries.get_first_child():
+                entries.remove(entries.get_first_child())
+            for item in rows:
+                button = Gtk.Button(label='Revoke…', name='revoke-file')
+                button.connect('clicked', lambda _, path=item['path']: revoke(path))
+                row(entries, f"{item['path']}\n{label(item['access'])} · {item['status']}", button)
+            feedback('Choose the file again to change or renew access.' if rows else 'No remembered files.')
+
+        add = Gtk.Button(label='Remember file…', name='remember-file', sensitive=editable)
+        add.connect('clicked', lambda *_: choose_path('Remember a file', Gtk.FileChooserAction.OPEN, remember))
+        row(page, 'Single-file access', add)
+        review = Gtk.Button(label='Review remembered files', name='review-files')
+        review.connect('clicked', lambda *_: load('Checking files…', lambda: documents(name), show))
+        page.append(review)
+        page.append(entries)
+
+        def open_copy(path):
+            def open_document():
+                def finished(code):
+                    feedback('Check Recover a file for edits.' if not code else
+                             'The app did not finish normally. Check Recover a file before trying again.', bool(code))
+                try:
+                    spawn(['documents', 'stage', name, path], lambda code: GLib.idle_add(finished, code))
+                    feedback('Editing a working copy. Close the app and choose Recover a file to export changes.')
+                except (OSError, RuntimeError) as exc:
+                    feedback(str(exc), True)
+            ask(f'Open a working copy in {name}?',
+                'Only the copy is edited. After closing the app, choose Recover a file to save your edits '
+                f'to a new location. The private copy stays on disk until discarded.\n\n{path}',
+                'Open copy', open_document)
+
+        stage = Gtk.Button(label='Open a copy…', name='stage-document', sensitive=editable)
+        stage.connect('clicked', lambda *_: choose_path('Open a working copy', Gtk.FileChooserAction.OPEN, open_copy))
+        row(page, 'Edit a private copy of an unshared file', stage)
+
+    def recover(*_):
+        def review(choices):
+            if not choices:
+                feedback('No files ready to recover. Close apps using working copies and check again.')
+                return
+            picker = Gtk.DropDown.new_from_strings([f'{app} · {member} · original {state} · {token[:8]}'
+                                                    for token, app, _, state, member in choices])
+            picker.set_name('copy-picker')
+
+            def choose():
+                choice = choices[picker.get_selected()]
+                token, app, original, state, member = choice
+
+                def target(path):
+                    def apply():
+                        load('Recovering file…', lambda: recover_copy(choice, path),
+                             lambda _: feedback('Recovered to a new file. The working copy was kept.'), write=True)
+                    message = (f'App · {app}\nOriginal · {original} ({state})\nWorking copy · {member}\n'
+                               f'Destination · {path}\n\nExisting files cannot be overwritten.')
+                    ask('Save recovered file?', message, 'Save', apply)
+                choose_path('Recover to a new file', Gtk.FileChooserAction.SAVE, target, 'recovered-' + member)
+
+            feedback('Select a working copy to export.')
+            ask('Recover a file?', 'Only available files are shown. Additional files can include temporary '
+                'data created by the editor. Review changed or missing originals carefully.', 'Choose destination',
+                choose, [picker])
+        load('Checking working copies…', pending_copies, review)
+
+    def register(*_):
+        def review(enabled):
+            prompt = ('Remove Install with Transom from the Open With menu?' if enabled else
+                      'Offer Install with Transom in Open With for Windows packages and ZIP archives? '
+                      'Choose it as the default in your file manager if you want double-click installation. '
+                      'You must confirm each installation.')
+            def apply():
+                load('Updating file manager integration…', lambda: installer.handler(MANAGER, not enabled),
+                     lambda new: feedback('Installer enabled in Open With.' if new else 'Installer removed from Open With.'),
+                     write=True)
+            feedback('Installer is ' + ('enabled' if enabled else 'disabled') + ' in Open With.')
+            ask('File manager integration', prompt, 'Disable' if enabled else 'Enable', apply)
+        load('Checking file manager integration…', lambda: installer.handler(MANAGER), review)
+
+    def file_action(action, initial_path=None):
         name = selected
         backup = action == 'backup'
         title, progress, finished = {
@@ -470,7 +746,7 @@ def activate(application, Gtk, GLib):
             'install': ('Install', 'Installing… Finish setup and close any windows the installer opens.', 'App installed.'),
         }[action]
 
-        def review(path):
+        def review(path, inspection=None):
             file = Path(path)
             if backup:
                 message = (f'Back up {name} to a new file? Keep it private. It may contain sign-ins and '
@@ -480,8 +756,8 @@ def activate(application, Gtk, GLib):
                            'They contain executable code, data and permissions. Enter the original app name. '
                            'Existing apps cannot be overwritten.')
             else:
-                message = ('Only install software you trust. Review access under Permissions before running the app. '
-                           'If setup opens the app, close it to finish the installation.')
+                message = inspection.details()
+                feedback('Review the package and confirm installation.')
             controls = []
             portable = Gtk.CheckButton(label='Portable app (skip setup)')
             if not backup:
@@ -499,7 +775,11 @@ def activate(application, Gtk, GLib):
 
                 def execute():
                     try:
-                        transfer(action, app_id, path, is_portable)
+                        if inspection:
+                            with installer.staged(inspection) as source:
+                                transfer(action, app_id, source, is_portable)
+                        else:
+                            transfer(action, app_id, path, is_portable)
                         return finished, False
                     except RuntimeError as exc:
                         return str(exc), True
@@ -511,15 +791,25 @@ def activate(application, Gtk, GLib):
                     reload(preferred=name if error else app_id, message=message, error=error)
                 load(progress, execute, complete, write=True)
 
-            button = ask(f'{title} app?', f'{message}\n\n{path}', title, accept, controls)
+            button = ask(f'{title} app?', f'{message}\n\n{path}', title, accept, controls,
+                         cancelled=window.close if initial_path else None)
             if not backup:
                 def validate(*_):
                     button.set_sensitive(bool(APP_NAME.fullmatch(entry.get_text())))
                 entry.connect('changed', validate)
                 validate()
 
-        choose_path(f'{title} app', Gtk.FileChooserAction.SAVE if backup else Gtk.FileChooserAction.OPEN,
-                    review, name + ARCHIVE if backup else None, installer=action == 'install')
+        def selected_file(path):
+            if action == 'install':
+                load('Checking local package…', lambda: installer.inspect(path), lambda result: review(path, result))
+            else:
+                review(path)
+
+        if initial_path:
+            selected_file(initial_path)
+        else:
+            choose_path(f'{title} app', Gtk.FileChooserAction.SAVE if backup else Gtk.FileChooserAction.OPEN,
+                        selected_file, name + ARCHIVE if backup else None, installer=action == 'install')
 
     def report(caption, *args):
         def show(result):
@@ -573,12 +863,44 @@ def activate(application, Gtk, GLib):
             rollback.connect('clicked', lambda *_: review('rollback'))
             row(page, 'Previous environment available', rollback)
         else:
-            def populate(choices):
+            def prompt_download(*_):
+                slot = Gtk.Entry(placeholder_text='New runtime ID', name='runtime-id')
+                version = Gtk.Entry(placeholder_text='X.Y.Z', name='runtime-version')
+
+                def accept():
+                    target, release = slot.get_text(), version.get_text()
+
+                    def fetch():
+                        download_runtime(target, release)
+                        return describe(name)
+                    load('Downloading and verifying runtime…', fetch,
+                         lambda data: render(data, f'Installed {target}. Choose a runtime to review switching.'),
+                         write=True)
+
+                submit = ask('Download an official runtime?',
+                             'Transom uses GitHub CLI and zstd to download and verify the release. '
+                             'This will not switch any apps. Close running apps first.',
+                             'Download', accept,
+                             (text('Unused runtime ID'), slot, text('Release version without the v prefix'), version))
+
+                def validate(*_):
+                    submit.set_sensitive(valid_release(slot.get_text(), version.get_text()))
+                slot.connect('changed', validate)
+                version.connect('changed', validate)
+                validate()
+
+            def populate(ranked):
+                choices, recommended = ranked
                 available = [item for item in choices if item != runtime['selection']]
                 if not available:
-                    feedback('No other runtime is installed. Add a trusted build with transom runtime add ID DIRECTORY.')
+                    feedback('No other runtime is installed. Download an official release or use transom runtime add ID DIRECTORY.')
                     return
-                feedback('Choose a runtime to review migration.')
+                if recommended == runtime['selection']:
+                    feedback('Your current runtime passed the matching local workflow.')
+                elif recommended:
+                    feedback(f'{recommended} passed the matching local workflow. Review before switching.')
+                else:
+                    feedback('Choose a runtime to review migration.')
                 choose.set_visible(False)
                 picker = Gtk.DropDown.new_from_strings(available)
                 apply = Gtk.Button(label='Review…')
@@ -589,8 +911,11 @@ def activate(application, Gtk, GLib):
                 page.append(line)
 
             choose = Gtk.Button(label='Choose runtime…', sensitive=editable, name='runtimes')
-            choose.connect('clicked', lambda *_: load('Reading installed runtimes…', runtime_choices, populate))
+            choose.connect('clicked', lambda *_: load('Reading installed runtimes…', lambda: ranked_runtimes(name), populate))
             page.append(choose)
+            download = Gtk.Button(label='Download runtime…', name='download-runtime', sensitive=editable)
+            download.connect('clicked', prompt_download)
+            page.append(download)
 
     def row(page, title, control):
         box = Gtk.Box(spacing=10)
@@ -603,7 +928,8 @@ def activate(application, Gtk, GLib):
         if old not in values:
             pages[section].append(text(f'{caption} has an unsupported value.'))
             return
-        picker = Gtk.DropDown.new_from_strings([label(v) for v in values])
+        labels = ['Off', 'On'] if key == 'ask_documents' else [label(v) for v in values]
+        picker = Gtk.DropDown.new_from_strings(labels)
         picker.set_name(key)
         picker.set_selected(values.index(old))
         picker.set_sensitive(editable)
@@ -616,13 +942,58 @@ def activate(application, Gtk, GLib):
             widget.set_selected(values.index(old))
             value = values[index]
             message = f'{caption} will change from {label(old)} to {label(value)}.'
-            if section == 'Permissions' and value and not (old == 'rw' and value == 'ro'):
+            if key == 'ask_documents':
+                message = ('Ask before giving this app access to an unshared file.' if value else
+                           'Open selected unshared files with the default temporary access policy.')
+            elif section == 'Permissions' and value and not (old == 'rw' and value == 'ro'):
                 message += ' This grants access to the app on future launches.'
+            if key == 'wpf_rendering' and value == 'software':
+                message += ' This can help blank WPF windows and may increase CPU usage.'
             if key == 'display' and value == 'wayland':
                 message += ' This gives the app direct access to the Wayland compositor.'
             confirm(section, key, old, value, message)
         picker.connect('notify::selected', choose)
         row(pages[section], caption, picker)
+
+    def lifecycle_controls(page, lifecycle, editable):
+        name = selected
+        page.append(text('Manage app', 'title-3'))
+        if lifecycle.get('version'):
+            page.append(text(f'Installed version · {lifecycle["version"]}'))
+
+        def confirm_action(action):
+            def apply():
+                if action == 'remove' and prompt.get_text() != name:
+                    feedback('Removal cancelled. The app name did not match.', True)
+                    return
+                def execute():
+                    try:
+                        return manage(name, lifecycle, action), False
+                    except RuntimeError as exc:
+                        return str(exc), True
+                load('Updating app…' if action == 'update' else 'Removing app…', execute,
+                     lambda data: reload(preferred=name, message=data[0], error=data[1]), write=True)
+
+            if action == 'update':
+                ask(f'Update {name}?', 'Check for updates online and install available updates for this app. '
+                    'Back up important app data first. Close setup windows when finished.', 'Update', apply)
+            else:
+                prompt = Gtk.Entry(placeholder_text=name, name='remove-confirm')
+                button = ask(f'Remove {name}?', 'This permanently deletes the Windows environment, app data, '
+                             f'sign-ins, settings and snapshots. Back up first. Type {name} to confirm.',
+                             'Remove', apply, [prompt])
+                button.add_css_class('destructive-action')
+                button.set_sensitive(False)
+                prompt.connect('changed', lambda w: button.set_sensitive(w.get_text() == name))
+        if lifecycle['updates']:
+            update = Gtk.Button(label='Update…', name='update', sensitive=editable)
+            update.connect('clicked', lambda *_: confirm_action('update'))
+            row(page, 'Check and install available updates', update)
+        else:
+            page.append(text('No managed update source enabled.', 'dim-label'))
+        remove = Gtk.Button(label='Remove…', name='remove', sensitive=editable)
+        remove.connect('clicked', lambda *_: confirm_action('remove'))
+        row(page, 'App and private Windows data', remove)
 
     def render(data, message='', error=False):
         nonlocal loaded
@@ -670,7 +1041,7 @@ def activate(application, Gtk, GLib):
         effective = data['Desktop'].get('effective', {})
         if effective:
             desktop.append(text('Effective settings', 'title-3'))
-            for key, caption in [('display', 'Display'), ('file_picker', 'File picker'), ('file_scope', 'File access'),
+            for key, caption in [('display', 'Display'), ('selection', 'Display choice'), ('file_picker', 'File picker'), ('file_scope', 'File access'),
                                  ('window_identity', 'Window grouping'), ('tray', 'Tray integration'),
                                  ('active_display', 'Running session')]:
                 if key not in effective or (key == 'active_display' and not effective[key]):
@@ -684,6 +1055,7 @@ def activate(application, Gtk, GLib):
             for reason in effective.get('reasons', []):
                 desktop.append(text(reason, 'warning'))
         permissions = pages['Permissions']
+        document_controls(permissions, editable)
         shared = data['Permissions'].get('share')
         if isinstance(shared, list):
             add = Gtk.Button(label='Share folder…', sensitive=editable)
@@ -698,7 +1070,18 @@ def activate(application, Gtk, GLib):
         page.append(text('Diagnostics', 'title-3'))
         for problem in problems:
             page.append(text(str(problem), 'warning'))
-        if not problems:
+        if health.get('failure'):
+            page.append(text(f'Last launch · {health["failure"]}', 'warning'))
+        if health.get('advice'):
+            page.append(text(health['advice'], selectable=True))
+        if health.get('failure') in ('DISPLAY_UNAVAILABLE', 'GRAPHICS_INITIALIZATION_FAILED') and editable:
+            fallback = Gtk.Button(label='Open once with X11…', name='fallback')
+            fallback.connect('clicked', lambda *_: ask(
+                f'Open {selected} with X11?', 'Launch the app without reopening any document from Transom. '
+                'This uses X11 or XWayland for this launch and leaves your saved settings alone. '
+                'Shared X11 gives the app access to other X11 windows.', 'Open', lambda: start(compatibility=True)))
+            page.append(fallback)
+        if not problems and not health.get('failure'):
             page.append(text('No blocking issues found.'))
         hints = health.get('hints')
         if isinstance(hints, list):
@@ -711,8 +1094,24 @@ def activate(application, Gtk, GLib):
         backup.connect('clicked', lambda *_: file_action('backup'))
         row(page, 'Last launch', logs)
         row(page, 'App data and settings', backup)
+        if 'Lifecycle' in data:
+            lifecycle_controls(page, data['Lifecycle'], editable)
         if 'Runtime' in data:
             runtime_controls(page, data['Runtime'], editable)
+        timings = list(launch_timings(health))
+        if timings:
+            page.append(text('Last launch preparation', 'title-3'))
+            for caption, duration in timings:
+                row(page, caption, text(duration, 'dim-label'))
+        reports = list(compatibility_results(health))
+        if reports:
+            page.append(text('Compatibility on this runtime', 'title-3'))
+            page.append(text('Imported local reports for this exact package and runtime. '
+                             'These results never change your settings.', 'dim-label'))
+            for summary, details in reports:
+                expander = Gtk.Expander(label=summary)
+                expander.set_child(text(details, selectable=True))
+                page.append(expander)
         results = list(runtime_results(health))
         if results:
             page.append(text('Tested runtimes', 'title-3'))
@@ -749,7 +1148,7 @@ def activate(application, Gtk, GLib):
             selected = None
             generation += 1
             spinner.stop()
-            for control in (install, restore, checks):
+            for control in (install, restore, checks, integration, recover_file):
                 control.set_sensitive(True)
             run.set_sensitive(False)
             title.set_text('Windows apps')
@@ -801,18 +1200,19 @@ def activate(application, Gtk, GLib):
                 feedback(message or ('No matching apps. Try another search.' if items else 'No apps installed.'), error)
         load('Refreshing apps…', apps, populate)
 
-    def start(*_):
+    def start(*_, compatibility=False):
         token, name = generation, selected
 
         def finished(code):
             if generation == token:
                 if code:
-                    feedback(f'Launch exited with status {code}. Check transom logs {name}.', True)
+                    reload(preferred=name, message=f'Launch exited with status {code}. Review Health.', error=True)
+                    stack.set_visible_child_name('Health')
                 else:
                     feedback(f'Launch request completed for {name}. Refresh to check its status.')
 
         try:
-            launch(name, lambda code: GLib.idle_add(finished, code))
+            launch(name, lambda code: GLib.idle_add(finished, code), compatibility=compatibility)
             feedback(f'Starting {name}…')
         except (OSError, RuntimeError) as exc:
             feedback(f'Could not start Transom. {exc}', True)
@@ -821,6 +1221,8 @@ def activate(application, Gtk, GLib):
     refresh.connect('clicked', reload)
     run.connect('clicked', start)
     checks.connect('clicked', lambda *_: report('System checks', 'doctor'))
+    integration.connect('clicked', register)
+    recover_file.connect('clicked', recover)
     install.connect('clicked', lambda *_: file_action('install'))
     restore.connect('clicked', lambda *_: file_action('restore'))
     listing.set_filter_func(lambda entry: search.get_text().casefold() in
@@ -828,16 +1230,24 @@ def activate(application, Gtk, GLib):
     search.connect('search-changed', filter_apps)
     listing.connect('row-selected', select)
     window.present()
-    reload()
+    if initial:
+        file_action('install', initial)
+    else:
+        reload()
 
 
 def main():
     try:
         import gi
         gi.require_version('Gtk', '4.0')
-        from gi.repository import GLib, Gtk
+        from gi.repository import Gio, GLib, Gtk
     except (ImportError, ValueError):
         sys.exit('Transom Manager requires GTK 4 and PyGObject for Python 3.')
+    if len(sys.argv) == 3 and sys.argv[1] == '--open-installer' and Path(sys.argv[2]).is_absolute():
+        # Independent review windows avoid dropping a request while the main manager is busy.
+        application = Gtk.Application(application_id='org.transom.Installer', flags=Gio.ApplicationFlags.NON_UNIQUE)
+        application.connect('activate', activate, Gtk, GLib, sys.argv[2])
+        return application.run(sys.argv[:1])
     application = Gtk.Application(application_id='org.transom.Manager')
     application.connect('activate', activate, Gtk, GLib)
     return application.run(sys.argv)

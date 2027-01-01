@@ -28,11 +28,12 @@ class Profiles(Base):
         return json.loads(out.getvalue())
 
     def test_reviewed_installers_only(self):
-        self.assertEqual(len(profiles._PROFILES), 2)
+        for name in ('notepadpp', 'notepad4', 'sumatrapdf'):
+            self.assertEqual(profiles.defaults({'portable_source': self.fixtures[name]})['display'], 'wayland')
         for name in ('putty', '7zip'):
             src = self.fixtures[name]
             conf = {'winget': src}
-            self.assertEqual(profiles.defaults(conf), {'file_picker': 'wine'})
+            self.assertEqual(profiles.defaults(conf), {'display': 'wayland', 'file_picker': 'wine'})
             for field in self.source:
                 other = src.copy()
                 del other[field]
@@ -186,6 +187,12 @@ class Profiles(Base):
         self.assertNotIn('private path', str(result))
         self.assertIn('window driver', result['hints'][0])
         self.assertEqual(result['tested_runtimes'], [dict(id='default', build=build, desktop='xvfb', tested=1234)])
+        (self.app.dir / 'last-run.log').write_text(
+            '0030:err:module:import_dll Library VCRUNTIME140.dll (which is needed by private.exe) not found')
+        advice = self.command('diagnose')['hints']
+        self.assertEqual(len(advice), 1)
+        self.assertIn('Visual C++', advice[0])
+        self.assertNotIn('private.exe', advice[0])
         row['ok'] = False
         checks['reopen'] = 'failed'
         row['passed'].remove('reopen')

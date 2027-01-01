@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 dist/
+*.exe
+*.o
+.pytest_cache/

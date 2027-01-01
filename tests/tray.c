@@ -32,6 +32,10 @@ int main(void)
     icon.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     lstrcpyW(icon.szTip, L"Transom \u2605");
     if (!icon.hWnd || !Shell_NotifyIconW(NIM_ADD, &icon)) return 1;
+    icon.uFlags = NIF_INFO;
+    lstrcpyW(icon.szInfoTitle, L"Test notification");
+    lstrcpyW(icon.szInfo, L"<document> saved");
+    if (!Shell_NotifyIconW(NIM_MODIFY, &icon)) return 3;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) DispatchMessageW(&msg);
     Shell_NotifyIconW(NIM_DELETE, &icon);
     return 0;

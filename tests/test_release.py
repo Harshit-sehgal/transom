@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -157,9 +158,19 @@ touch "$HOME/verified"
         self.env['TRANSOM_MENU'] = str(menu.parent)
         self.install('--manager')
         self.assertIn(f'Exec="{self.base}/lib/tools/transom-manager"', menu.read_text())
+        handler = menu.with_name('org.transom.Installer.desktop')
+        self.assertFalse(handler.exists())
+        subprocess.run([sys.executable, '-I', '-c',
+                        'import sys; sys.path.insert(0, sys.argv[1]); import installer; '
+                        'installer.handler(installer.Path(sys.argv[2]), True)',
+                        INSTALL.parent / 'lib', self.base / 'lib/tools/transom-manager'], env=self.env, check=True)
+        self.assertIn('--open-installer %f', handler.read_text())
         subprocess.run(['bash', INSTALL, '--uninstall'], env=self.env, check=True, capture_output=True)
         self.assertFalse(menu.exists())
+        self.assertFalse(handler.exists())
         menu.write_text('owned by another app')
+        handler.write_text('edited by user')
         self.install('--manager')
         subprocess.run(['bash', INSTALL, '--uninstall'], env=self.env, check=True, capture_output=True)
         self.assertEqual(menu.read_text(), 'owned by another app')
+        self.assertEqual(handler.read_text(), 'edited by user')

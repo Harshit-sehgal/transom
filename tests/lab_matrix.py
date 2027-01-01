@@ -36,7 +36,7 @@ def command(name, app, home, run, attempt):
         restored = prefix + r'\restored.txt'
         run('-dq', packed, *dest, restored)
         ok = (folder / 'restored.txt').read_bytes() == path.read_bytes() == (text + '\n').encode()
-    elif name in ('jq', 'yq'):
+    elif name in ('jq', 'yq', 'gojq'):
         path.write_text('{"value":"' + text + '"}')
         ok = text in run('-r', '.value', source).splitlines()
     elif name == 'sd':
@@ -60,6 +60,83 @@ def command(name, app, home, run, attempt):
         ok = 'sample.txt' in run('sample', prefix)
     elif name == 'eza':
         ok = 'sample.txt' in run('--color=never', prefix).splitlines()
+    elif name == 'coreutils':
+        import hashlib
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        ok = any(line.lstrip('\\').startswith(digest + ' ') for line in run(source).splitlines())
+    elif name == 'ruff':
+        py = folder / 'sample.py'
+        py.write_text(f'value="{text}"\n')
+        run('format', '--isolated', prefix + r'\sample.py')
+        ok = py.read_text() == f'value = "{text}"\n'
+    elif name == 'pastel':
+        colour = f'#12{attempt:02x}56'
+        ok = colour in run('format', 'hex', colour).lower().splitlines()
+    elif name == 'numbat':
+        output = run('--pretty-print', 'never', '-e', f'({attempt} + 2) * 13')
+        ok = str((attempt + 2) * 13) in output.splitlines()
+    elif name == 'hexyl':
+        ok = path.read_bytes().hex() in ''.join(run('--plain', source).split())
+    elif name == 'diskus':
+        # Windows Diskus measures allocated blocks. Use whole 64 KiB chunks.
+        path.write_bytes(text.encode().ljust(65536 * (1 + attempt), b'x'))
+        ok = str(path.stat().st_size) in run('--directories=excluded', prefix).splitlines()
+    elif name == 'typos':
+        path.write_text(f'teh code {attempt}\n')
+        run('--isolated', '--write-changes', source)
+        ok = path.read_text() == f'the code {attempt}\n'
+    elif name == 'typst':
+        path.write_text(f'= {text}\n')
+        run('compile', source, prefix + r'\output.pdf')
+        pdf = (folder / 'output.pdf').read_bytes()
+        ok = pdf.startswith(b'%PDF-') and pdf.rstrip().endswith(b'%%EOF')
+    elif name == 'pandoc':
+        path.write_text(f'# {text}\n')
+        ok = f'>{text}</h1>' in run('-f', 'markdown', '-t', 'html', source)
+    elif name == 'glow':
+        path.write_text(f'# {text}\n')
+        ok = text in run('-s', 'notty', source)
+    elif name == 'mdbook':
+        src = folder / 'src'
+        src.mkdir()
+        (src / 'SUMMARY.md').write_text('# Summary\n\n- [First](first.md)\n')
+        (src / 'first.md').write_text(f'# {text}\n')
+        run('build', prefix)
+        ok = text in (folder / 'book/first.html').read_text()
+    elif name == 'dust':
+        ok = 'sample.txt' in run('-c', '-f', prefix)
+    elif name == 'dua':
+        ok = 'sample.txt' in run('aggregate', source)
+    elif name == 'task':
+        job = folder / 'Taskfile.yml'
+        job.write_text(f'version: "3"\ntasks:\n  probe{attempt}:\n    cmds: [echo ok]\n')
+        ok = f'probe{attempt}' in run('--taskfile', prefix + r'\Taskfile.yml', '--list-all')
+    elif name == 'zoxide':
+        run('add', prefix)
+        ok = prefix.lower() in run('query', '--list').lower()
+    elif name == 'xh':
+        # Render an HTTP request locally. No network connection.
+        ok = text in run('--offline', '--print=H', 'GET', 'https://example.invalid/' + text)
+    elif name == 'vivid':
+        theme = ('molokai', 'one-dark')[attempt % 2]
+        rules = run('generate', theme)
+        ok = 'di=' in rules and 'ln=' in rules and '*.py=' in rules
+    elif name == 'hyperfine':
+        import json
+        cmd = f'cmd /c echo {text}'
+        run('--shell', 'none', '--runs', '1', '--export-json', prefix + r'\timing.json', cmd)
+        try:
+            timing, = json.loads((folder / 'timing.json').read_text())['results']
+            sample, = timing['measurements']
+            ok = timing['command'] == cmd and sample['exit_code'] == 0 and 'time_wall_clock' in sample
+        except (TypeError, KeyError, ValueError):
+            ok = False
+    elif name == 'nushell':
+        result = run('--no-config-file', '-c', f"'{text}' | str uppercase")
+        ok = text.upper() in result.splitlines()
+    elif name == 'gdu':
+        files = run('--non-interactive', '--show-apparent-size', '--log-file', prefix + r'\report.log', prefix)
+        ok = f'{path.stat().st_size} B sample.txt' in files
     else:
         raise ValueError('unknown command workflow')
     if not ok:
@@ -68,11 +145,12 @@ def command(name, app, home, run, attempt):
 
 def inputs(name, home, attempt):
     folder = home / 'Downloads'
-    if name in ('notepad4', 'bowpad', 'gvim', 'litexl'):
+    if name in ('notepad4', 'bowpad', 'gvim', 'litexl', 'notepad3', 'textadept'):
         path = folder / f'letter {attempt}.txt'
         path.write_text(f'sample {attempt}\n')
         args = ['-u', 'NONE', '-U', 'NONE', '--noplugin'] if name == 'gvim' else []
-        return ['--', *args, path.as_uri()]
+        entry = ['notepad3'] if name == 'notepad3' else []
+        return [*entry, '--', *args, path.as_uri()]
     if name == 'sqlitebrowser':
         from contextlib import closing
         import sqlite3
@@ -88,7 +166,7 @@ def inputs(name, home, attempt):
     if name in ('peazip', 'doublecmd', 'windirstat'):
         (folder / f'sample {attempt}.txt').write_text('sample')
         return ['--', folder.as_uri()]
-    if name == 'libresprite':
+    if name in ('libresprite', 'nomacs'):
         from PIL import Image
         path = folder / f'sprite {attempt}.png'
         Image.new('RGB', (128, 128), '#345678').save(path)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests of lib/winget.py and of installing and updating apps from the winget catalogue. A small web server on this
 computer stands in for Microsoft's, with a catalogue made here; the installers are shell scripts for the fake Wine."""
-import contextlib, errno, hashlib, http.server, io, json, os, re, sqlite3, struct, sys, threading, time, unittest, zipfile, zlib
+import contextlib, errno, hashlib, http.server, io, os, re, sqlite3, struct, sys, threading, time, unittest, zipfile, zlib
 from pathlib import Path
 from unittest import mock
 

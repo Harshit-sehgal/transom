@@ -3,6 +3,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import struct
+import time
 import subprocess
 
 OPTIONS = {
@@ -11,9 +14,11 @@ OPTIONS = {
     'display': ('auto', 'wayland', 'x11'),
     'file_picker': ('auto', 'native', 'wine'),
     'theme': ('system', 'light', 'dark', 'off'),
+    'warm_start': ('off', 'on'),
+    'wpf_rendering': ('system', 'software'),
     'scaling': ('system', '100', '125', '150', '175', '200'),
 }
-DEFAULTS = dict(network=True, downloads='rw', notifications=True, camera=False, microphone=False, printers=False)
+DEFAULTS = dict(network=True, downloads='rw', notifications=True, camera=False, microphone=False, printers=False, ask_documents=False)
 FOLDERS = dict(DESKTOP='Desktop', DOCUMENTS='Documents', PICTURES='Pictures', MUSIC='Music', VIDEOS='Videos')
 # Only a user can opt an entry into these associations. Never make it the default.
 MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'application/pdf',
@@ -24,7 +29,7 @@ MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'app
 
 def features(metadata):
     return {key: metadata.get('desktop_api') == '2' and metadata.get(key) == '1'
-            for key in ('graphics', 'wayland', 'wayland_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'clipboard', 'desktop_tray')}
+            for key in ('graphics', 'wayland', 'wayland_drag', 'x11_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'picker_parent', 'picker_multi', 'custom_frame', 'appearance', 'activation', 'bitmap_clipboard', 'clipboard', 'desktop_tray')}
 
 
 def wayland_socket(run):
@@ -41,6 +46,54 @@ def wayland_socket(run):
     except OSError:
         pass
     return None
+
+
+def wayland_protocols(run):
+    """Read registry globals on a private connection, without binding any device.
+
+    Send wl_display.get_registry(new_id=2) and sync(new_id=3). Wayland headers
+    are native-endian object id and (byte count << 16 | opcode). Bound both
+    time and bytes so a stalled compositor cannot block an automatic launch.
+    """
+    path = wayland_socket(run)
+    if not path:
+        return {}
+    names = {}
+    deadline = time.monotonic() + 0.5
+    try:
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(0.5)
+            conn.connect(str(path))
+            conn.sendall(struct.pack('=6I', 1, 12 << 16 | 1, 2, 1, 12 << 16, 3))
+            data = b''
+            total = 0
+            while total < 256 * 1024 and time.monotonic() < deadline:
+                conn.settimeout(max(0.001, deadline - time.monotonic()))
+                chunk = conn.recv(8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                data += chunk
+                while len(data) >= 8:
+                    obj, word = struct.unpack_from('=II', data)
+                    size, opcode = word >> 16, word & 0xffff
+                    if size < 8 or size % 4:
+                        return {}
+                    if size > len(data):
+                        break
+                    msg, data = data[:size], data[size:]
+                    if obj == 3 and opcode == 0 and size == 12:
+                        return names
+                    if obj == 2 and opcode == 0 and size >= 24:
+                        length, = struct.unpack_from('=I', msg, 12)
+                        if not 2 <= length <= size - 20 or msg[15 + length]:
+                            return {}
+                        name = msg[16:15 + length].decode('ascii')
+                        version, = struct.unpack_from('=I', msg, size - 4)
+                        names[name] = max(names.get(name, 0), version)
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def drivers(root):
@@ -89,7 +142,8 @@ def capabilities(root, run):
     return dict(desktop=os.getenv('XDG_CURRENT_DESKTOP') or 'unknown',
                 session=os.getenv('XDG_SESSION_TYPE') or ('wayland' if wayland_socket(run) else 'x11' if x else 'headless'),
                 x11=bool(x and Path('/tmp/.X11-unix/X' + x[1]).is_socket()),
-                wayland=bool(wayland_socket(run)), drivers=drivers(root), wayland_missing=wayland_missing(root),
+                wayland=bool(wayland_socket(run)), wayland_protocols=wayland_protocols(run),
+                drivers=drivers(root), wayland_missing=wayland_missing(root),
                 dbus=(run / 'bus').is_socket() or bool(portal),
                 portals=[k for k in ('FileChooser', 'OpenURI', 'Settings', 'Notification', 'Print', 'ScreenCast', 'Screenshot')
                          if 'org.freedesktop.portal.' + k in portal],
@@ -210,6 +264,18 @@ def prepare(app, conf, line):
         marker.write_text('pending')
         conf['_applied'][marker] = key + backend
         commands.append(r"wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d " + backend + " /f")
+    # This flag affects every WPF program sharing the prefix. Never change
+    # an untouched prefix. Re-enable acceleration when an override is cleared.
+    wpf = conf.get('desktop', {}).get('wpf_rendering', 'system')
+    if wpf not in OPTIONS['wpf_rendering']:
+        raise ValueError('unsupported WPF rendering mode')
+    marker = app.dir / 'desktop-wpf'
+    if (wpf == 'software' or marker.exists()) and (
+            not marker.exists() or marker.read_text() != key + wpf):
+        marker.write_text('pending')
+        conf['_applied'][marker] = key + wpf
+        flag = '1' if wpf == 'software' else '0'
+        commands.append(r"wine reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d " + flag + " /f")
     scale_marker = app.dir / 'desktop-scaled'
     if (scale != 'system' or scale_marker.exists()) and (
             not scale_marker.exists() or scale_marker.read_text() != key + scale):
@@ -269,3 +335,11 @@ for name in sys.argv[1:]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [name for name in needed if name in result.stdout.splitlines()]
+
+
+def warm_allowed(conf, work, extra_ro, extra_rw):
+    # A work process or a portal session can hold a transient file grant.
+    # Never keep a device or a one-off file alive after the app closes.
+    return (not work and conf.get('desktop', {}).get('warm_start') == 'on'
+            and not (extra_ro or extra_rw or conf.get('_documents') or conf.get('_remembered')
+                     or conf.get('_picker') or conf.get('camera') or conf.get('microphone')))
