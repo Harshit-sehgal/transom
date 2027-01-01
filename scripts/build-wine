@@ -75,6 +75,10 @@ fi
       exit 1
     }
   done
+  grep -q "^#define HAVE_LINUX_NTSYNC_H 1" "$work/build/include/config.h" || {
+    echo "build-wine: Wine was configured without ntsync (wine/ntsync.h)" >&2
+    exit 1
+  }
   run make -j"$cpus"
   run make install DESTDIR=/w/stage
 } 2>&1 | tee "$work/logs/build.log" | tail -n 5

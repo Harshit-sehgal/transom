@@ -2845,7 +2845,10 @@ class Doctor(Base):
 
     def test_ntsync(self):
         dev, module = self.w.root / 'ntsync', self.w.root / 'modules' / os.uname().release / 'kernel/drivers/misc/ntsync.ko.zst'
-        check = lambda: T.ntsync_check(str(dev), str(self.w.root / 'modules'))
+
+        def check():
+            return T.ntsync_check(str(dev), str(self.w.root / 'modules'))
+
         self.assertIsNone(check())                                      # an older kernel: nothing to say
         module.parent.mkdir(parents=True)
         module.touch()
@@ -2854,6 +2857,10 @@ class Doctor(Base):
         self.assertIn('modprobe ntsync', text)
         dev.touch()
         self.assertEqual(check()[0], 'ok')
+        with mock.patch.object(T.os, 'access', return_value=False):
+            level, text = check()
+            self.assertEqual(level, 'warn')
+            self.assertIn('cannot be read', text)
 
     def test_wine_is_built_with_ntsync(self):
         """configure leaves ntsync out without an error if the header is not there, and Ubuntu 24.04 does not have it"""
