@@ -472,8 +472,9 @@ def download(x, folder, progress=None):
     if out.is_file() and digest(out) == sha:
         return out
     attempt, bad, pause, moved = 0, 0, 1, time.monotonic()
+    best = part.stat().st_size if part.is_file() else 0     # a server that always starts again can send less than the last time
     while True:
-        have = start = part.stat().st_size if part.is_file() else 0
+        have = part.stat().st_size if part.is_file() else 0
         # some servers only answer a program that looks like a browser or like winget
         head = {"User-Agent": "winget-cli transom", **({"Range": f"bytes={have}-"} if have else {})}
         try:
@@ -500,6 +501,7 @@ def download(x, folder, progress=None):
         except urllib.error.HTTPError as e:
             if e.code == 416:       # the part is as long as the file or longer
                 part.unlink(missing_ok=True)
+                best = 0
             attempt += 1
             if attempt == 3 or e.code in (401, 403, 404, 410):
                 raise CatalogueError(f"{urllib.parse.urlsplit(x['InstallerUrl']).hostname} answered with error {e.code}") from e
@@ -507,9 +509,9 @@ def download(x, folder, progress=None):
         except ValueError as e:
             raise CatalogueError(f"network error: {e}") from e
         except (OSError, http.client.HTTPException) as e:
-            # the connection dropped: as long as each new one brings something, or comes back soon, the download goes on
-            if have > start:
-                moved, pause = time.monotonic(), 1
+            # the connection dropped: as long as it gets further than ever before, or comes back soon, the download goes on
+            if have > best:
+                best, moved, pause = have, time.monotonic(), 1
             hopeless = isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError) or getattr(e, "errno", 0) in (ENOSPC, EDQUOT)
             if hopeless or time.monotonic() - moved > OUTAGE:
                 raise CatalogueError(f"network error: {e}") from e
@@ -520,6 +522,7 @@ def download(x, folder, progress=None):
             os.replace(part, out)
             return out
         part.unlink()
+        best = 0
         bad += 1
         if bad == 2:
             raise CatalogueError("the downloaded installer is not the one that the catalogue describes (its SHA-256 is another one). "

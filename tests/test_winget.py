@@ -278,6 +278,12 @@ class Catalogue(base.Base):
         with mock.patch.object(W, 'OUTAGE', 0.2), mock.patch.object(W.time, 'sleep', lambda s: threading.Event().wait(0.1)):
             with self.assertRaises(W.CatalogueError):
                 W.download(x, folder)
+        # nor does it when each second try brings more than the one before it
+        x, folder, sent = self.lossy(size, [size // 2, size // 4] * 50, ranges=False)
+        with mock.patch.object(W, 'OUTAGE', 0.2), mock.patch.object(W.time, 'sleep', lambda s: threading.Event().wait(0.1)):
+            with self.assertRaises(W.CatalogueError):
+                W.download(x, folder)
+        self.assertLess(len(sent), 20)
         with mock.patch.object(W.urllib.request, 'urlopen', side_effect=OSError(errno.ENOSPC, 'full')) as u:
             with self.assertRaises(W.CatalogueError):
                 W.download(x, folder)
