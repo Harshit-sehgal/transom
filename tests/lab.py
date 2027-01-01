@@ -55,10 +55,10 @@ def rss(pid):
     """Sample total RSS of the launcher tree. Shared pages can count more than once."""
     total = 0
     children = {}
-    for stat in Path('/proc').glob('[0-9]*/stat'):
+    for stat_path in Path('/proc').glob('[0-9]*/stat'):
         try:
-            parent = stat.read_text(errors='replace').rsplit(')', 1)[1].split()[1]
-            children.setdefault(parent, []).append(stat.parent.name)
+            parent = stat_path.read_text(errors='replace').rsplit(')', 1)[1].split()[1]
+            children.setdefault(parent, []).append(stat_path.parent.name)
         except (OSError, IndexError):
             continue
     pending = [str(pid)]
@@ -403,7 +403,7 @@ def dependencies(name, *, interactive=False, automatic=False):
     if name in ('libresprite', 'nomacs'):
         from PIL import Image
     if name in ('sumatrapdf', 'vlc') or interactive and name in ('libresprite', 'nomacs'):
-        from PIL import Image, ImageGrab
+        from PIL import Image
         require(getattr(Image.core, 'HAVE_XCB', False), 'Pillow requires XCB for rendering checks')
 
 

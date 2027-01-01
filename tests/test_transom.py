@@ -6,7 +6,7 @@
 They use their own X display (Xvfb) and a folder in ~/code/transom-test; they never touch ~/.local/share/winapp,
 ~/.local/share/transom, ~/.wine or the real menu. Tests marked "security" fail when the fix they cover is taken out.
 """
-import atexit, configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
+import atexit, configparser, contextlib, io, json, os, shutil, signal, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
 import random, re, shlex, types, unittest, zipfile, zlib
 from itertools import permutations
 from importlib.machinery import SourceFileLoader
@@ -183,7 +183,7 @@ def fake_omaha(versions, fail=None, installer_fail=False):
     def fetch(update, recipe, dest, progress=None):
         m.calls.append(('fetch', str(dest)))
         path = Path(dest) / 'fake.exe'
-        path.write_text(FAKE_INSTALLER.replace('$1"; shift', f'$1"; shift') if False else FAKE_INSTALLER)
+        path.write_text(FAKE_INSTALLER)
         return path
     m.check, m.fetch = check, fetch
     return m
@@ -603,7 +603,6 @@ class SafeFiles(Base):
         sysdir = app.prefix / 'drive_c/windows/system32'
         sysdir.mkdir(parents=True)
         (sysdir / 'd3dcompiler_47.dll').symlink_to(victim)
-        cab = self.w.root / 'sdk.cab'
         dll = b'DLLDATA'
 
         def fake_run(cmd, **kw):
@@ -770,7 +769,6 @@ class Cmdline(Base):
     def test_downloads_modes(self):
         app = self.w.app()
         dl = str(self.w.home / 'Downloads')
-        mode = lambda conf: [a for a in self.pairs(self.cmd(app, conf={**app.conf, **conf}), '--bind') + self.pairs(self.cmd(app, conf={**app.conf, **conf}), '--ro-bind') if a[0] == dl]
         c = self.cmd(app)
         self.assertIn(['--bind', dl, str(app.home / 'Downloads')], [c[i:i + 3] for i in range(len(c))])
         c = self.cmd(app, conf={**app.conf, 'downloads': 'ro'})
@@ -897,7 +895,7 @@ class Cmdline(Base):
 
     def test_camera_only_when_asked(self):
         app = self.w.app()
-        video = glob_video = __import__('glob').glob('/dev/video*')
+        video = __import__('glob').glob('/dev/video*')
         for conf, expect in (({}, False), ({'camera': 'no'}, False), ({'camera': True}, True)):
             c = self.cmd(app, conf={**app.conf, **conf})
             self.assertEqual(any(v in c for v in video), expect and bool(video))
@@ -1465,7 +1463,7 @@ class Run(Base):
         with self.assertRaises(SystemExit) as cm:
             T.cmd_run(['nothere'])
         self.assertIn('not installed', str(cm.exception))
-        app = self.w.app(installing=True)
+        self.w.app(installing=True)
         with self.assertRaises(SystemExit) as cm:
             T.cmd_run(['demo'])
         self.assertIn('not installed completely', str(cm.exception))
@@ -1504,16 +1502,114 @@ class Run(Base):
         app, output = self.stopped_run('echo closing', 'APPLICATION_EXITED')
         self.assertNotIn('ended right after', output)
         self.assertIn('closing', (app.dir / 'last-run.log').read_text())
+        summary = json.loads((app.dir / 'session-result.json').read_text())
+        self.assertEqual((summary['exit_code'], summary['stop']), (137, 'close'))
         # A new launch cannot inherit the previous session's Stop request.
         app.save(dict(app.conf, entries={'demo': {'title': 'Demo', 'line': '(exit 137)'}}))
         failure = self.w.cli('run', 'demo')
         self.assertEqual(failure.returncode, 137)
         self.assertIn('ended right after', failure.stderr)
+        after = json.loads((app.dir / 'session-result.json').read_text())
+        self.assertEqual((after['exit_code'], after['stop']), (137, ''))
 
     def test_stop_preserves_a_crash_warning(self):
         app, output = self.stopped_run('echo Unhandled page fault', 'APPLICATION_CRASHED')
         self.assertIn('ended right after', output)
         self.assertIn('Unhandled page fault', (app.dir / 'last-run.log').read_text())
+        summary = json.loads((app.dir / 'session-result.json').read_text())
+        self.assertEqual((summary['failure'], summary['exit_code'], summary['stop']), ('APPLICATION_CRASHED', 137, 'close'))
+
+    def test_close_app_bounds_wineboot_and_preserves_higher_stage(self):
+        app = self.w.app()
+        sent = []
+        def fake_send(target, line):
+            sent.append(line)
+            return len(sent) == 1
+        with mock.patch.object(T, 'send_line', side_effect=fake_send), mock.patch.object(T.time, 'sleep'):
+            self.assertTrue(T.close_app(app))
+        self.assertEqual(sent[0], 'timeout 10 wineboot -e -f; wineserver -k')
+        self.assertEqual((app.inside / 'stopped').read_text(), 'close')
+        for higher in ('wineserver_kill', 'sigterm'):
+            (app.inside / 'stopped').write_text(higher)
+            with mock.patch.object(T, 'send_line', return_value=False):
+                self.assertFalse(T.close_app(app))
+            self.assertEqual((app.inside / 'stopped').read_text(), higher)
+
+    def test_lock_app_sigterm_escalation_records_diagnostics_and_cleans_session(self):
+        for initial_log, want_failure in (
+            ('guest running\n', 'APPLICATION_EXITED'),
+            ('Unhandled page fault\n', 'APPLICATION_CRASHED'),
+        ):
+            with self.subTest(want_failure=want_failure):
+                app = self.w.app(f'stuck-{want_failure.lower()}')
+                app.inside.mkdir(parents=True, exist_ok=True)
+                (app.dir / 'last-run.log').write_text(initial_log)
+                for name in T.SESSION_FILES:
+                    (app.inside / name).write_text('stale')
+                (app.inside / 'pid').write_text('99999')
+                (app.inside / 'backend').write_text('wayland')
+                holder = open(app.inside / 'lock', 'w')
+                T.fcntl.flock(holder, T.fcntl.LOCK_EX | T.fcntl.LOCK_NB)
+                self.addCleanup(holder.close)
+                observed = []
+                def fake_send(target, line):
+                    observed.append(('send', line, (app.inside / 'stopped').read_text()))
+                    return True
+                def fake_kill(pid, sig):
+                    observed.append(('kill', pid, sig, (app.inside / 'stopped').read_text()))
+                    holder.close()
+                orig_read_bytes = Path.read_bytes
+                def fake_read_bytes(path):
+                    if str(path) == '/proc/99999/cmdline':
+                        return b'python3\x00transom\x00run\x00demo\x00'
+                    return orig_read_bytes(path)
+                with mock.patch.object(T, 'send_line', side_effect=fake_send), \
+                        mock.patch.object(T.time, 'sleep'), \
+                        mock.patch.object(T.os, 'kill', side_effect=fake_kill), \
+                        mock.patch.object(Path, 'read_bytes', fake_read_bytes):
+                    lock = T.lock_app(app)
+                    lock.close()
+                self.assertEqual(observed[0], ('send', 'wineserver -k', 'wineserver_kill'))
+                self.assertEqual(observed[-1], ('kill', 99999, signal.SIGTERM, 'sigterm'))
+                self.assertEqual(sum(1 for e in observed if e[0] == 'send'), 5)
+                log_text = (app.dir / 'last-run.log').read_text()
+                self.assertIn('[transom] stop: sent SIGTERM to launcher', log_text)
+                self.assertIn(initial_log.strip(), log_text)
+                summary = json.loads((app.dir / 'session-result.json').read_text())
+                self.assertEqual(summary['failure'], want_failure)
+                self.assertEqual(summary['exit_code'], -signal.SIGTERM)
+                self.assertEqual(summary['stop'], 'sigterm')
+                self.assertEqual(summary['backend'], 'wayland')
+                for name in T.SESSION_FILES:
+                    self.assertFalse((app.inside / name).exists(), name)
+
+    def test_legacy_empty_stopped_file_compatibility(self):
+        app = self.w.app(entries={'demo': {'title': 'Demo', 'line': 'wine hold.exe; (exit 137)'}})
+        self.assertEqual(T.read_stop_stage(app), '')
+        app.inside.mkdir(parents=True, exist_ok=True)
+        (app.inside / 'stopped').write_text('')
+        self.assertEqual(T.read_stop_stage(app), 'close')
+        (app.inside / 'stopped').write_text('../bogus')
+        self.assertEqual(T.read_stop_stage(app), '')
+        (app.inside / 'stopped').unlink()
+        with subprocess.Popen([str(LAUNCHER), 'run', 'demo'], env=self.w.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as proc:
+            try:
+                end = time.monotonic() + 10
+                while not (app.data / 'running').exists() and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertTrue((app.data / 'running').exists(), proc.poll())
+                # Legacy caller touches an empty stopped marker before killing wineserver.
+                (app.inside / 'stopped').touch()
+                self.assertTrue(T.send_line(app, 'wineserver -k'))
+                output, _ = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 137)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertNotIn('ended right after', output)
+        summary = json.loads((app.dir / 'session-result.json').read_text())
+        self.assertEqual((summary['failure'], summary['exit_code'], summary['stop']), ('APPLICATION_EXITED', 137, 'close'))
 
     def watched_document(self):
         (T.RUNTIME / 'shim').mkdir(exist_ok=True)
@@ -2184,10 +2280,6 @@ class Updates(Base):
 
     def test_install_a_recipe(self):
         self.omaha.check = lambda recipe, version, timeout=20: self.omaha.Update('1.0.0.0') if version == '0.0.0.0' else None
-        script = textwrap.dedent('''#!/bin/sh
-            [ -n "$FAKE_NO_MENU" ] && exit 0
-        ''')
-        r = self.w.cli.__self__  # (in-process: the fake module lives here)
         with mock.patch.object(T, 'need_tools'):
             T.cmd_install(['fake', '--name', 'fakeapp'])
         conf = json.loads((self.w.base / 'apps/fakeapp/app.json').read_text())
@@ -2662,7 +2754,8 @@ class Hostile(Base):
     @needs_bwrap
     @needs_x
     def test_starts_right_after_an_end(self):
-        app, bad = self.w.app(), []
+        self.w.app()
+        bad = []
 
         def go():
             for _ in range(8):
@@ -2751,7 +2844,7 @@ class Everyday(Base):
 
     def test_offline_is_not_a_failure(self):
         self.w.recipe()
-        app = self.w.app(recipe='fake')
+        self.w.app(recipe='fake')
         omaha = fake_omaha('2.0.0.0', fail='network error: no route')
         with mock.patch.dict(sys.modules, {'omaha': omaha}), mock.patch.object(T, 'notify') as notify:
             for _ in range(59):
