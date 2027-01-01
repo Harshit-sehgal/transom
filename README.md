@@ -11,7 +11,7 @@ Transom installs and runs Windows apps on Linux, each one in its own sandbox, an
 
 ![Transom installs Notepad++ with one command and opens it. A Python file is written and saved there, and runs in the Linux terminal. Then WinMerge, IrfanView, ShareX, 7-Zip and HandBrake, each in its own sandbox](docs/demo.gif)
 
-Real recordings of Transom 0.2.1, with animation around them. The parts that are sped up say so; this installation took 24 seconds.
+Real recordings from an earlier release (Transom 0.2.1), with animation around them. The parts that are sped up say so; that installation took 24 seconds.
 
 It is an alternative to plain Wine, Bottles and similar tools. What is different:
 
@@ -22,8 +22,18 @@ It is an alternative to plain Wine, Bottles and similar tools. What is different
   apps, downloads the installer from its publisher and checks it.
 - **The parts of Windows that an app needs.** WebView2, the Windows App SDK, .NET and Visual C++ runtimes are fetched from Microsoft
   when an app asks for them, and are kept up to date with it.
-- **Updates.** Transom looks for new versions every few hours and installs them, as Windows would.
-- **A sandbox.** An app sees your Downloads folder and nothing else of your home folder.
+- **Native Wayland and Linux file portals.** 24 reviewed apps automatically use native Wayland (with clipboard, drag and drop,
+  per-monitor scaling and window activation), and reviewed editors and viewers use native Linux file dialogs through
+  `xdg-desktop-portal`. See [Desktop integration](docs/DESKTOP.md).
+- **Fast kernel sync (`ntsync`).** On Linux 6.14 and later, the runtime is built to use `/dev/ntsync` for faster Windows locks
+  and events.
+- **Fast installs and updates.** Transom reuses an automatic clean prefix template (`transom prepare`), refreshes prefixes in
+  the background when the runtime updates, caches the `winget` catalogue, resumes interrupted downloads, and checks for new app
+  versions every few hours.
+- **A sandbox.** Each app gets its own Wine folder and [bubblewrap](https://github.com/containers/bubblewrap) sandbox. By
+  default it sees your Downloads folder and nothing else of your home folder.
+- **Optional GTK 4 manager and attested releases.** Install the desktop UI with `install.sh --manager`, or require GitHub
+  build provenance attestations with `install.sh --verify` ([docs/RELEASE.md](docs/RELEASE.md)).
 
 What is in it:
 
@@ -34,14 +44,26 @@ What is in it:
 - **A launcher** in Python with no dependencies outside the standard library. It gives every app its own Wine folder and
   its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox, adds it to the app menu, and installs updates.
 
-It is not an emulator and has no Windows in it, so you need no Windows licence. The app itself is not included either: it
-is downloaded from its publisher when you install it, and the publisher's terms apply to it.
+Transom is free software: the launcher is LGPL-2.1-or-later and the patched runtime as a whole is LGPL-3.0-or-later
+(`COPYING.LIB`, `COPYING.LESSER`, `COPYING`, [NOTICE.md](NOTICE.md)). It is not an emulator and has no Windows in it, so you
+need no Windows licence. The app itself is not included either: it is downloaded from its publisher when you install it, and
+the publisher's terms apply to it.
+
+## How it compares to Wine, Bottles and Lutris
+
+| | Transom | Plain Wine | Bottles | Lutris |
+|---|---|---|---|---|
+| **Sandbox per app** | Separate Wine prefix + `bubblewrap` sandbox + D-Bus/audio filters per app | Manual prefixes; full access to your home folder by default | Separate prefixes; Flatpak sandbox covers Bottles as a whole | Separate prefixes; no built-in per-app filesystem sandbox |
+| **App & runtime installs** | `winget` catalogue by name + local installers; fetches WebView2, Windows App SDK, .NET and VC++ | Manual installers and `winetricks` | Local installers, community installers and dependency list | Community install scripts and game store integrations |
+| **Wine runtime** | Wine 11.22 + `wine-uwp` + 192 patches (WinUI 3/MSIX, Wayland, file portals, `ntsync`) | Upstream Wine | Managed Wine / Soda / Proton runners | Managed Wine / Proton / emulator runners |
+| **Updates** | Checks `winget`, recipes and Microsoft runtimes automatically | Manual | Manual / app's own updater | Store / app updaters |
+| **Trade-offs** | Built for desktop apps, CLI-first (optional GTK 4 manager); young and not made for games | Full manual control, no extra layer | Mature GUI and broad presets; no `winget` or UWP/WinUI 3 runtime | Built for games and stores, not desktop app sandboxing |
 
 ## What you need
 
 - A PC with an Intel or AMD processor (x86-64).
 - glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39, or anything later. Arch works too.
-- X11 or XWayland. Native Wayland is also available on compatible runtimes. See [Desktop integration](docs/DESKTOP.md).
+- X11/XWayland or native Wayland (selected automatically for 24 reviewed apps, or per app with `--display wayland`). See [Desktop integration](docs/DESKTOP.md).
 - `bubblewrap`, `xdg-dbus-proxy`, `python3`, `openssl`, `cabextract`, `zstd`, `curl` and `fontconfig`. The installer names
   the ones that are missing, with the command that adds them.
 - About 1 GB for the runtime, and 1 to 3 GB for each app.
@@ -129,12 +151,16 @@ updates; `transom auto-update off` stops it.
 If an app is open, the new version is used at its next start.
 
 **Settings** are in `~/.local/share/transom/apps/NAME/app.json`. They take effect at the next start. An app follows the light or dark
-style of the desktop, also while it is open.
+style of the desktop, also while it is open. Most access, desktop and runtime options can be changed without editing JSON by hand:
+
+- `transom desktop set NAME KEY VALUE`: `display`, `file-picker`, `scaling`, `theme`, `tray`, `warm-start`, `window-identity`, `wpf-rendering` ([docs/DESKTOP.md](docs/DESKTOP.md)).
+- `transom permissions ...`: `downloads`, folder grants (`share`), `network`, `microphone`, `camera`, `printers`, `notifications` ([docs/DESKTOP.md](docs/DESKTOP.md#manage-access)).
+- `transom runtime ...`: pin or switch an app's Wine build, roll back, or recover ([docs/RUNTIMES.md](docs/RUNTIMES.md)).
 
 | setting | default | what it does |
 |---|---|---|
-| `"downloads"` | `"rw"` | your Downloads folder: `"rw"`, `"ro"` (read only) or `false` |
-| `"share"` | `[]` | more folders the app may read and write |
+| `"downloads"` | `"rw"` | your Downloads folder: `"rw"`, `"ro"` (read only) or `false` (`transom permissions`) |
+| `"share"` | `[]` | more folders the app may read and write (`transom permissions grant` / `revoke`) |
 | `"microphone"` | `false` | `true` lets the app record sound (the Aside recipe sets it, for voice input) |
 | `"camera"` | `false` | `true` lets the app use the camera |
 | `"network"` | `true` | `false`: no network at all |
@@ -142,16 +168,20 @@ style of the desktop, also while it is open.
 | `"printers"` | `false` | `true` lets the app print. It can then also use the settings of the print system (CUPS) that your user may change |
 | `"updates"` | `true` | `false`: Transom never updates this app |
 | `"notifications"` | `true` | `false`: no desktop notices |
-| `"theme"` | the desktop's | `"dark"` or `"light"`: keep these colours; `false`: leave the app's Windows setting alone |
+| `"theme"` | the desktop's | `"dark"` or `"light"`: keep these colours (also sets a dark resize border for custom-caption apps); `false`: leave the app's Windows setting alone (`transom desktop set NAME theme ...`) |
 | `"browser"` | `false` | `true`: offer the app as a web browser in the desktop's settings |
 | `"args"`, `"env"` | empty | extra arguments and environment variables for every start |
-| `"ntsync"` | `true` | `false`: run without the fast locks of the kernel, if an app hangs with them |
+| `"hangwatch"` | `false` | `true`: write thread stacks to the log when a window stops answering, for debugging hangs |
+| `"ntsync"` | `true` | `false`: run without the fast locks of the kernel (`/dev/ntsync`), if an app hangs with them |
 | `"block_hosts"` | `[]` | host names that the app cannot look up |
+| `"desktop"` | `{}` | nested desktop preferences (`display`, `file_picker`, `scaling`, `theme`, `tray`, `warm_start`, `window_identity`, `wpf_rendering`); manage with `transom desktop set` |
 
 ## What works
 
-Tested on 2026-12-23 with this runtime. "Runs" means that it installed, started and showed its normal window. It does not
-mean that every function was tried.
+The table below was originally smoke-tested on 2026-12-23 on the earlier runtime; "Runs" means that it installed, started and
+showed its normal window, not that every function was tried. The current 192-patch runtime is verified continuously in CI with
+unit tests, Wayland/X11 desktop probes (file portals, clipboard, drag and drop, scaling, tray, window activation) and an
+automated compatibility lab covering 24 reviewed apps ([docs/DESKTOP.md](docs/DESKTOP.md), [docs/RUNTIMES.md](docs/RUNTIMES.md)).
 
 | Kind | Apps that run |
 |---|---|
@@ -221,6 +251,7 @@ To add an app that updates itself through the same system as Chromium (Omaha 4),
 
 ## Licence
 
-The launcher is LGPL-2.1-or-later. The runtime as a whole is LGPL-3.0-or-later. [NOTICE.md](NOTICE.md) lists every part and
-where it comes from. Transom is not affiliated with Aside, WineHQ, CodeWeavers or Microsoft. Please do not report problems
-with it to them.
+The launcher is LGPL-2.1-or-later (`COPYING.LIB`, `LICENSE`). The patched runtime as a whole is LGPL-3.0-or-later
+(`COPYING.LESSER`, `COPYING`) because one Wine patch derives from an LGPL-3.0-or-later source. [NOTICE.md](NOTICE.md) lists
+every part and where it comes from. Transom is not affiliated with Aside, WineHQ, CodeWeavers or Microsoft. Please do not
+report problems with it to them.
