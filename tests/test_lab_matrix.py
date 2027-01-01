@@ -20,7 +20,7 @@ class Matrix(unittest.TestCase):
     def test_suite_scope(self):
         self.assertEqual(len(lab.profiles(expanded=True)), 8)
         self.assertEqual(lab.profiles(matrix=True), lab.APPS)
-        self.assertGreaterEqual(len(lab.APPS), 25)
+        self.assertGreaterEqual(len(lab.APPS), 60)
         self.assertEqual(list(lab.profiles(apps=['jq', '7zip', 'jq'])), ['jq', '7zip'])
         for name, profile in lab.APPS.items():
             with self.subTest(profile=name):
@@ -46,6 +46,15 @@ class Matrix(unittest.TestCase):
         lab_matrix.command('jq', self.home, self.home, lambda *a: 'input-0\n', 0)
         with self.assertRaisesRegex(RuntimeError, 'unexpected results'):
             lab_matrix.command('jq', self.home, self.home, lambda *a: 'input-0\n', 1)
+
+    def test_command_rejects_unverified_output(self):
+        for attempt, name in enumerate(('coreutils', 'ruff', 'hyperfine')):
+            with self.subTest(app=name):
+                def stale(*args):
+                    (self.home / f'Downloads/run {attempt}/timing.json').write_text('{"results":[]}')
+                    return '0' * 64 + '  sample.txt'
+                with self.assertRaisesRegex(RuntimeError, 'unexpected results'):
+                    lab_matrix.command(name, self.home, self.home, stale, attempt)
 
     def test_command_does_not_claim_window_checks(self):
         profile = lab.APPS['jq']

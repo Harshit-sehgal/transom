@@ -1,0 +1,28 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Match scan codes to the active layout and cancel Alt menus on focus loss
+
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+index d2f6b4f..8891261 100644
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -637,6 +637,9 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
+ 
+     if (hkl == keyboard_hkl) return;
+     keyboard_hkl = hkl;
++    /* Hardware scan codes are resolved on the Wayland event thread before
++     * the server delivers them to the foreground application. */
++    NtUserActivateKeyboardLayout(hkl, 0);
+ 
+     pthread_mutex_lock(&text_input->mutex);
+     ime = text_input->focused_hwnd == keyboard->focused_hwnd;
+@@ -671,6 +674,10 @@ static void release_all_keys(HWND hwnd)
+ 
+     NtUserGetAsyncKeyboardState(state);
+ 
++    /* The compositor may consume Tab while switching applications. Cancel
++     * the pending Alt menu before synthesizing the release on focus loss. */
++    if (state[VK_MENU] & 0x80) NtUserPostMessage(hwnd, WM_CANCELMODE, 0, 0);
++
+     for (vkey = 1; vkey < 256; vkey++)
+     {
+         /* Skip mouse buttons. */

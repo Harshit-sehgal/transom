@@ -2,6 +2,7 @@
 The second socket is host-only and accepts explicit paths from transom run.
 """
 import contextlib
+import json
 import os
 from pathlib import Path
 import re
@@ -213,7 +214,7 @@ class Documents:
             raise OSError('document portal failed: ' + method) from error
         return value.unpack()
 
-    def grant(self, path, save=False, folder=False, *, expected_fd=None):
+    def grant(self, path, save=False, folder=False, *, expected_fd=None, reviewed=None):
         from gi.repository import GLib
         self.validate(path, save, folder)
         if remembered := getattr(self, 'remembered', None):
@@ -224,6 +225,10 @@ class Documents:
         with self.lock:
             if self.stop.is_set():
                 raise ValueError('session closed')
+            if reviewed is not None:
+                import remember
+                if remember._inspect(path, self.unsafe) != reviewed:
+                    raise ValueError('file changed after review')
             if path not in self.ids:
                 permissions = ['read', 'write']
                 new = save and not path.exists()
@@ -239,6 +244,8 @@ class Documents:
                         raise ValueError('path changed')
                     if expected_fd is not None and not os.path.samestat(os.fstat(pin), os.fstat(expected_fd)):
                         raise ValueError('remembered file changed')
+                    if reviewed is not None and remember._identity(path, pin) != reviewed:
+                        raise ValueError('file changed after review')
                     fd = os.open(fdpath, os.O_PATH)
                 finally:
                     os.close(pin)
@@ -313,7 +320,16 @@ class Documents:
 
     def deliver_open(self, conn, data):
         """Grant a host-side Open With selection until the launcher queues it."""
-        paths = [Path(os.fsdecode(raw)) for raw in data[1:].split(b'\0')]
+        reviewed = {}
+        if data.startswith(b'\0\0'):
+            # A second NUL cannot begin a legacy absolute path. Older brokers reject this packet.
+            rows = json.loads(data[2:])
+            if not isinstance(rows, dict) or not rows or not all(isinstance(v, list) for v in rows.values()):
+                raise ValueError('invalid review')
+            reviewed = {Path(k): v for k, v in rows.items()}
+            paths = list(reviewed)
+        else:
+            paths = [Path(os.fsdecode(raw)) for raw in data[1:].split(b'\0')]
         for path in paths:
             self.validate(path, False, False)
         with self.delivery():
@@ -321,7 +337,8 @@ class Documents:
             for path in paths:
                 if self.stop.is_set():
                     raise ConnectionAbortedError('session closed')
-                targets.append(os.fsencode(self.grant(path)))
+                guest = self.grant(path, reviewed=reviewed[path]) if reviewed else self.grant(path)
+                targets.append(os.fsencode(guest))
             reply = b'\0'.join(targets)
             if len(reply) > REPLY_LIMIT:
                 raise ValueError('too many files')
@@ -432,10 +449,15 @@ def forward(inside, path):
 
 
 @contextlib.contextmanager
-def forward_batch(inside, paths):
+def forward_batch(inside, paths, *, reviewed=None):
     """Only commit new grants after the caller writes the complete FIFO command."""
     paths = list(dict.fromkeys(paths))
-    request = b'\0' + b'\0'.join(os.fsencode(path) for path in paths)
+    if reviewed is not None:
+        if set(paths) != set(reviewed):
+            raise ValueError('file selection changed after review')
+        request = b'\0\0' + json.dumps({str(p): reviewed[p] for p in paths}).encode()
+    else:
+        request = b'\0' + b'\0'.join(os.fsencode(path) for path in paths)
     if not paths or len(request) > 8192:
         raise ValueError('invalid document selection size')
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:

@@ -1,0 +1,247 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winex11: Wait for Mutter to expose a Wayland drag target
+
+Mutter maps its XDND 5 window after an X11 drag has acquired the
+selection. Start the negotiation over its Xwayland guard or window
+frame. Only enter a matching overlay. Continue to require an accepted
+copy, button release, selection ownership and a completed transfer.
+
+Handle a retained selection after an incoming copy on this thread and
+a proxy that disappears at the same point on refusal. Bound the wait
+for a missing proxy when the pointer stops moving. Retain the existing
+direct XDND 5 path on X11.
+
+diff --git a/dlls/winex11.drv/clipboard.c b/dlls/winex11.drv/clipboard.c
+--- a/dlls/winex11.drv/clipboard.c
++++ b/dlls/winex11.drv/clipboard.c
+@@ -2317,16 +2317,49 @@
+     void *bytes;
+     size_t size;
+     unsigned long position;
+-    DWORD released;
+-    BOOL pending, accepted, dropped, sent;
++    DWORD released, last_motion;
++    BOOL pending, accepted, dropped, sent, primed;
+ };
+ 
++/* Mutter's Xwayland guard covers native Wayland surfaces. A source
++ * leaving the window frame must own XdndSelection before Mutter maps
++ * its XDND 5 proxy. Keep direct X11 targets on their usual path. */
++static BOOL xdnd_overlay( Window win )
++{
++    XWindowAttributes attrs;
++    return XGetWindowAttributes( gdi_display, win, &attrs ) &&
++           attrs.class == InputOnly && attrs.override_redirect;
++}
++
++static BOOL xdnd_mutter_guard( Window win )
++{
++    char *name = NULL;
++    BOOL ret;
++
++    pthread_once( &xdnd_check_once, xdnd_check_server );
++    if (!xdnd_xwayland || win == root_window) return FALSE;
++    if (!xdnd_overlay( win ))
++    {
++        XClassHint hint = {0};
++        if (!XGetClassHint( gdi_display, win, &hint )) return FALSE;
++        ret = hint.res_class && !strcmp( hint.res_class, "mutter-x11-frames" );
++        XFree( hint.res_name );
++        XFree( hint.res_class );
++        return ret;
++    }
++    if (!XFetchName( gdi_display, win, &name ) || !name) return FALSE;
++    ret = !strcmp( name, "mutter guard window" );
++    XFree( name );
++    return ret;
++}
++
+ static Window xdnd_target( unsigned long *position, BOOL *pressed )
+ {
+     Window win = root_window, root, child;
+     unsigned int mask, i;
+     int x, y, dummy;
+ 
++    *pressed = FALSE;
+     for (i = 0; i < 12; i++)
+     {
+         unsigned long count, remaining;
+@@ -2335,7 +2368,13 @@
+         int format;
+         BOOL supported;
+ 
+-        if (!XQueryPointer( gdi_display, win, &root, &child, &x, &y, &dummy, &dummy, &mask ) || !child) break;
++        if (!XQueryPointer( gdi_display, win, &root, &child, &x, &y, &dummy, &dummy, &mask )) break;
++        if (!child)
++        {
++            *position = ((unsigned int)x << 16) | (y & 0xffff);
++            *pressed = (mask & Button1Mask) && xdnd_mutter_guard( win );
++            break;
++        }
+         win = child;
+         if (XGetWindowProperty( gdi_display, win, x11drv_atom(XdndAware), 0, 1, False, XA_ATOM,
+                                 &type, &format, &count, &remaining, &property ) != Success) break;
+@@ -2376,7 +2415,7 @@
+     struct xdnd_source *src = thread->outgoing;
+     XEvent event;
+ 
+-    if (!src->dropped) xdnd_send( src, x11drv_atom(XdndLeave), 0, 0, 0, 0 );
++    if (src->target && !src->dropped) xdnd_send( src, x11drv_atom(XdndLeave), 0, 0, 0, 0 );
+     XDestroyWindow( gdi_display, src->owner );  /* release only our own selection */
+     XSync( gdi_display, False );
+     while (XCheckIfEvent( gdi_display, &event, xdnd_source_event, (XPointer)&src->owner )) {}
+@@ -2385,6 +2424,16 @@
+     thread->outgoing = NULL;
+ }
+ 
++static void xdnd_enter( struct xdnd_source *src, Window target, unsigned long position )
++{
++    src->target = target;
++    src->accepted = FALSE;
++    src->position = position;
++    src->pending = TRUE;
++    xdnd_send( src, x11drv_atom(XdndEnter), WINE_XDND_VERSION << 24, src->types[0], src->types[1], src->types[2] );
++    xdnd_send( src, x11drv_atom(XdndPosition), 0, position, CurrentTime, x11drv_atom(XdndActionCopy) );
++}
++
+ static BOOL xdnd_begin( struct x11drv_thread_data *thread, const struct x11_drag_params *params,
+                         Window target, unsigned long position )
+ {
+@@ -2409,7 +2458,6 @@
+         src->bytes = export_unicode_text( data, len * sizeof(WCHAR), &src->size );
+     }
+     if (!src->bytes || !src->size || src->size > 1024 * 1024) goto failed;
+-    src->target = target;
+     src->owner = XCreateSimpleWindow( gdi_display, root_window, 0, 0, 1, 1, 0, 0, 0 );
+     if (!src->owner) goto failed;
+     put_property( gdi_display, src->owner, XInternAtom( gdi_display, "XdndActionList", False ),
+@@ -2417,10 +2465,13 @@
+     XSetSelectionOwner( gdi_display, x11drv_atom(XdndSelection), src->owner, CurrentTime );
+     if (XGetSelectionOwner( gdi_display, x11drv_atom(XdndSelection) ) != src->owner) goto failed;
+     thread->outgoing = src;
+-    xdnd_send( src, x11drv_atom(XdndEnter), WINE_XDND_VERSION << 24, src->types[0], src->types[1], src->types[2] );
+-    xdnd_send( src, x11drv_atom(XdndPosition), 0, position, CurrentTime, copy );
+-    src->position = position;
+-    src->pending = TRUE;
++    if (target) xdnd_enter( src, target, position );
++    else
++    {
++        src->primed = TRUE;
++        src->position = position;
++        src->last_motion = NtGetTickCount();
++    }
+     return TRUE;
+ failed:
+     if (src->owner) XDestroyWindow( gdi_display, src->owner );
+@@ -2471,6 +2522,7 @@
+     unsigned int i;
+     unsigned long position;
+     BOOL pressed;
++    Window target;
+ 
+     if (released && !src->released) src->released = NtGetTickCount();
+     if (src->released && NtGetTickCount() - src->released > 4000) return 0;
+@@ -2478,9 +2530,9 @@
+     {
+         if (event.type == SelectionClear) return 0;
+         if (event.type == SelectionRequest) xdnd_reply( src, &event.xselectionrequest );
+-        if (event.type != ClientMessage || event.xclient.format != 32 ||
++        if (!src->target || event.type != ClientMessage || event.xclient.format != 32 ||
+             event.xclient.data.l[0] != src->target) continue;
+-        if (event.xclient.message_type == x11drv_atom(XdndStatus) && src->pending)
++        if (event.xclient.message_type == x11drv_atom(XdndStatus) && (src->pending || src->primed))
+         {
+             src->pending = FALSE;
+             src->accepted = (event.xclient.data.l[1] & 1) && event.xclient.data.l[4] == x11drv_atom(XdndActionCopy);
+@@ -2491,7 +2543,30 @@
+     }
+     if (i == 32) return 0; /* Never carry queued requests across the drop boundary. */
+     if (src->dropped) return 1;
+-    if (xdnd_target( &position, &pressed ) != src->target) return released ? 0 : 3;
++    target = xdnd_target( &position, &pressed );
++    if (!src->target)
++    {
++        if (released) return 0;
++        if (!pressed) return 3;
++        /* A release over the desktop may be consumed by the compositor.
++         * Bound a stationary wait, but allow time to reach the target. */
++        if (position != src->position) src->last_motion = NtGetTickCount();
++        src->position = position;
++        if (!target && NtGetTickCount() - src->last_motion > 4000) return 0;
++        if (target)
++        {
++            if (!xdnd_overlay( target )) return 3;
++            xdnd_enter( src, target, position );
++        }
++        return 1;
++    }
++    if (target != src->target)
++    {
++        /* On refusal Mutter can remove the proxy without forwarding a
++         * ButtonRelease. Do not start another drag at the same position. */
++        if (src->primed && !target && pressed && position == src->position) return 0;
++        return released ? 0 : 3;
++    }
+     if (src->pending) return 1;
+     if (position != src->position)
+     {
+@@ -2513,8 +2588,8 @@
+ {
+     const struct x11_drag_params *params = args;
+     struct x11drv_thread_data *thread = x11drv_thread_data();
+-    unsigned long position;
+-    Window target;
++    unsigned long position = 0;
++    Window target, owner;
+     BOOL pressed;
+     int state;
+ 
+@@ -2526,7 +2601,13 @@
+         if (state != 1) cancel_xdnd_source( thread );
+         return state;
+     }
+-    if (thread->outgoing || !(target = xdnd_target( &position, &pressed )) || !pressed ||
+-        XGetSelectionOwner( gdi_display, x11drv_atom(XdndSelection) )) return 0;
+-    return !params->op || xdnd_begin( thread, params, target, position );
++    target = xdnd_target( &position, &pressed );
++    if (thread->outgoing || !pressed) return 0;
++    owner = XGetSelectionOwner( gdi_display, x11drv_atom(XdndSelection) );
++    /* Mutter can retain the selection after a completed Wayland-to-X11 copy.
++     * Never replace an unrelated owner. */
++    if (owner && (target || owner != thread->finished_xdnd)) return 0;
++    if (!params->op) return 1;
++    thread->finished_xdnd = None;
++    return xdnd_begin( thread, params, target, position );
+ }
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -1426,6 +1426,7 @@
+     size_t size;
+     int version;
+ 
++    x11drv_thread_data()->finished_xdnd = None;
+     version = (event->data.l[1] & 0xFF000000) >> 24;
+ 
+     TRACE( "ver(%d) check-XdndTypeList(%ld) data=%ld,%ld,%ld,%ld,%ld\n",
+@@ -1567,7 +1568,8 @@
+     e.data.l[0] = event->window;
+     e.data.l[1] = !!effect;
+     e.data.l[2] = drop_effect_to_xdnd_action( effect );
+-    XSendEvent( event->display, event->data.l[0], False, NoEventMask, (XEvent *)&e );
++    if (XSendEvent( event->display, event->data.l[0], False, NoEventMask, (XEvent *)&e ) &&
++        effect == DROPEFFECT_COPY) x11drv_thread_data()->finished_xdnd = event->data.l[0];
+ }
+ 
+ 
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -419,6 +419,7 @@
+     HWND     last_xic_hwnd;        /* last xic window */
+     XFontSet font_set;             /* international text drawing font set */
+     struct xdnd_source *outgoing;  /* active OLE copy from this thread */
++    Window   finished_xdnd;        /* source of the last completed XDND copy */
+     Window   selection_wnd;        /* window used for selection interactions */
+     unsigned long warp_serial;     /* serial number of last pointer warp request */
+     Window   clip_window;          /* window used for cursor clipping */

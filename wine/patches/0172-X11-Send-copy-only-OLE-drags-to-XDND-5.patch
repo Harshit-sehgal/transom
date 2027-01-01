@@ -1,0 +1,743 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winex11: Send copy-only OLE drags to direct XDND 5 targets
+
+Use the existing OLE source tracker and share Wayland's Unicode and
+filtered file encoders. Only export on release after an explicit copy
+acknowledgment. A successful operation needs both a selection read and
+a copy confirmation. Keep CLIPBOARD and PRIMARY untouched. Return to
+Windows OLE tracking if the pointer leaves an external target.
+
+Require the launcher's TRANSOM_SHARED map even for text. Only send
+to trusted X11 displays. XDND cannot authenticate other X11 clients
+on the display. Do not negotiate moves, links, or older protocols.
+
+diff --git a/dlls/ole32/ole2.c b/dlls/ole32/ole2.c
+--- a/dlls/ole32/ole2.c
++++ b/dlls/ole32/ole2.c
+@@ -67,7 +67,7 @@
+   BOOL         inTrackCall;
+   HRESULT      returnValue;
+ 
+-  int (__cdecl *wayland_drag)(UINT, UINT, void *, UINT);
++  int (__cdecl *external_drag)(UINT, UINT, void *, UINT);
+   BOOL         external;
+   DWORD        drag_start;
+   BOOL       escPressed;
+@@ -752,7 +752,7 @@
+   DWORD       *pdwEffect)    /* [out] ptr to effects of the source */
+ {
+   TrackerWindowInfo trackerInfo = {0};
+-  HMODULE wayland;
++  HMODULE driver;
+   HWND            hwndTrackWindow;
+   MSG             msg;
+   HCURSOR         cursor;
+@@ -769,8 +769,13 @@
+    * Setup the drag n drop tracking window.
+    */
+ 
+-  if ((dwOKEffect & DROPEFFECT_COPY) && (wayland = GetModuleHandleW(L"winewayland.drv")))
+-      trackerInfo.wayland_drag = (void *)GetProcAddress(wayland, "__wine_wayland_drag");
++  if (dwOKEffect & DROPEFFECT_COPY)
++  {
++      if ((driver = GetModuleHandleW(L"winewayland.drv")))
++          trackerInfo.external_drag = (void *)GetProcAddress(driver, "__wine_wayland_drag");
++      else if ((driver = GetModuleHandleW(L"winex11.drv")))
++          trackerInfo.external_drag = (void *)GetProcAddress(driver, "__wine_x11_drag");
++  }
+ 
+   trackerInfo.dataObject        = pDataObject;
+   trackerInfo.dropSource        = pDropSource;
+@@ -837,7 +842,7 @@
+       }
+     }
+ 
+-    if (trackerInfo.external) trackerInfo.wayland_drag(3, 0, NULL, 0);
++    if (trackerInfo.external) trackerInfo.external_drag(3, 0, NULL, 0);
+ 
+     /* re-post the quit message to outer message loop */
+     if (msg.message == WM_QUIT)
+@@ -2290,7 +2295,7 @@
+ 
+ /* Only hand off after a real pointer grab crosses the surface edge.
+  * GetData must run on the OLE thread. Never use the clipboard as scratch space. */
+-static BOOL track_wayland_drag(TrackerWindowInfo *info)
++static BOOL track_external_drag(TrackerWindowInfo *info)
+ {
+     static const WORD formats[] = {CF_HDROP, CF_UNICODETEXT};
+     unsigned int i;
+@@ -2299,16 +2304,22 @@
+     {
+         BOOL cancel = info->escPressed || (info->returnValue != S_OK && info->returnValue != DRAGDROP_S_DROP)
+                       || GetTickCount() - info->drag_start > 60000;
+-        int state = info->wayland_drag(cancel ? 3 : 2, 0, NULL, 0);
++        int state = info->external_drag(cancel ? 3 : 2, info->returnValue == DRAGDROP_S_DROP, NULL, 0);
+         if (state == 1) return TRUE;
+         info->external = FALSE;
++        if (state == 3) /* The pointer returned to normal OLE tracking before release. */
++        {
++            info->curTargetHWND = NULL;
++            *info->pdwEffect = DROPEFFECT_NONE;
++            return FALSE;
++        }
+         info->returnValue = state == 2 ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
+         drag_end(info);
+         *info->pdwEffect = state == 2 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+         return TRUE;
+     }
+     if (info->returnValue != S_OK || !(info->dwKeyState & MK_LBUTTON) ||
+-        info->wayland_drag(0, 0, NULL, 0) != 1) return FALSE;
++        info->external_drag(0, 0, NULL, 0) != 1) return FALSE;
+ 
+     for (i = 0; i < ARRAY_SIZE(formats); ++i)
+     {
+@@ -2321,7 +2332,7 @@
+             void *data;
+             if (size && size <= 1024 * 1024 && (data = GlobalLock(medium.hGlobal)))
+             {
+-                info->external = info->wayland_drag(1, formats[i], data, size) == 1;
++                info->external = info->external_drag(1, formats[i], data, size) == 1;
+                 GlobalUnlock(medium.hGlobal);
+             }
+         }
+@@ -2331,7 +2342,7 @@
+     }
+     if (!info->external)
+     {
+-        info->wayland_drag = NULL;
++        info->external_drag = NULL;
+         return FALSE;
+     }
+     if (info->curDragTarget)
+@@ -2379,7 +2390,7 @@
+                                                            trackerInfo->escPressed,
+                                                            trackerInfo->dwKeyState);
+ 
+-  if (trackerInfo->wayland_drag && track_wayland_drag(trackerInfo))
++  if (trackerInfo->external_drag && track_external_drag(trackerInfo))
+   {
+     trackerInfo->inTrackCall = FALSE;
+     return;
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -37,6 +37,7 @@
+ #include "shellapi.h"
+ #include "shlobj.h"
+ #include "wine/debug.h"
++#include "wine/transom_export.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(clipboard);
+ 
+@@ -199,27 +200,6 @@
+     return NULL;
+ }
+ 
+-static void *export_unicode_text(void *data, size_t size, size_t *ret_size)
+-{
+-    DWORD byte_count;
+-    size_t len = 0, i, j;
+-    char *bytes;
+-
+-    /* Clipboard allocations may include padding after the terminating NUL.
+-     * Export just the string, and use LF for Linux text consumers. */
+-    while (len < size / sizeof(WCHAR) && ((WCHAR *)data)[len]) ++len;
+-    RtlUnicodeToUTF8N(NULL, 0, &byte_count, data, len * sizeof(WCHAR));
+-    if (!(bytes = malloc(byte_count))) return NULL;
+-    RtlUnicodeToUTF8N(bytes, byte_count, &byte_count, data, len * sizeof(WCHAR));
+-    for (i = j = 0; i < byte_count; ++i)
+-    {
+-        if (bytes[i] == '\r' && i + 1 < byte_count && bytes[i + 1] == '\n') continue;
+-        bytes[j++] = bytes[i];
+-    }
+-    *ret_size = j;
+-    return bytes;
+-}
+-
+ static void *export_data(void *data, size_t size, size_t *ret_size)
+ {
+     *ret_size = size;
+@@ -306,43 +286,6 @@
+     return ret;
+ }
+ 
+-/* Host and guest path pairs come from the launcher. No requests for new
+- * grants are made on clipboard reads or drops. */
+-static char *translate_file(const char *path, BOOL exporting)
+-{
+-    const char *pairs = getenv("TRANSOM_SHARED");
+-    char *copy, *next, *host, *guest, *result = NULL;
+-    if (!pairs || !path || *path != '/' || strstr(path, "/../") || strstr(path, "/./") ||
+-        strchr(path, '\\') || strchr(path, '\n') || strchr(path, '\r')) return NULL;
+-    if (!(copy = strdup(pairs))) return NULL;
+-    next = copy;
+-    while ((host = strsep(&next, "\n")) && (guest = strsep(&next, "\n")))
+-    {
+-        const char *from = exporting ? guest : host;
+-        const char *to = exporting ? host : guest;
+-        size_t n = strlen(from);
+-        if (n && !strncmp(path, from, n) && (!path[n] || path[n] == '/'))
+-        {
+-            char *resolved;
+-            const char *local;
+-            if (asprintf(&result, "%s%s", to, path + n) < 0) break;
+-            /* A lexical prefix alone must not turn a symlink or dot component
+-             * into a path to a host file outside the shared directory. */
+-            local = exporting ? path : result;
+-            resolved = realpath(local, NULL);
+-            if (!resolved || strcmp(local, resolved))
+-            {
+-                free(result);
+-                result = NULL;
+-            }
+-            free(resolved);
+-            break;
+-        }
+-    }
+-    free(copy);
+-    return result;
+-}
+-
+ static void *import_files(void *data, size_t size, size_t *ret_size)
+ {
+     char *copy, *line, *next;
+@@ -399,46 +342,6 @@
+     memset((char *)drop + len, 0, sizeof(WCHAR));
+     *ret_size = len + sizeof(WCHAR);
+     return drop;
+-}
+-
+-static void *export_files(void *data, size_t size, size_t *ret_size)
+-{
+-    const DROPFILES *drop = data;
+-    WCHAR *name, *end;
+-    char *ret = NULL;
+-    size_t len = 0;
+-    if (size < sizeof(*drop) || !drop->fWide || drop->pFiles < sizeof(*drop) ||
+-        drop->pFiles >= size || drop->pFiles % 2) return NULL;
+-    name = (WCHAR *)((char *)data + drop->pFiles);
+-    end = (WCHAR *)data + size/2;
+-    while (name < end && *name)
+-    {
+-        char *host, *tmp, *local = NULL;
+-        WCHAR *nul = name;
+-        const unsigned char *p;
+-        while (nul < end && *nul) nul++;
+-        if (nul == end) break;
+-        if (!ntdll_get_unix_file_name(name, &local, FILE_OPEN) && (host = translate_file(local, TRUE)))
+-        {
+-            if (len + 10 + 3*strlen(host) <= 8*1024*1024 &&
+-                (tmp = realloc(ret, len + 10 + 3*strlen(host))))
+-            {
+-                ret = tmp;
+-                memcpy(ret + len, "file://", 7);
+-                len += 7;
+-                for (p = (unsigned char *)host; *p; p++)
+-                    if (isalnum(*p) || strchr("/-_.~", *p)) ret[len++] = *p;
+-                    else len += sprintf(ret+len, "%%%02X", *p);
+-                memcpy(ret+len, "\r\n", 2);
+-                len += 2;
+-            }
+-            free(host);
+-        }
+-        free(local);
+-        name = nul + 1;
+-    }
+-    *ret_size = len;
+-    return ret;
+ }
+ 
+ /* Accept only packed, uncompressed 24/32-bit DIBs. The Win32 clipboard
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1162,6 +1162,7 @@
+ 	wine/strmbase.h \
+ 	wine/svcctl.idl \
+ 	wine/test.h \
++	wine/transom_export.h \
+ 	wine/unixlib.h \
+ 	wine/vulkan.h \
+ 	wine/vulkan_driver.h \
+diff --git a/include/wine/transom_export.h b/include/wine/transom_export.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/transom_export.h
+@@ -0,0 +1,124 @@
++/*
++ * Shared Unix-side clipboard and drag encoders
++ *
++ * Copyright 2025 Alexandros Frantzis for Collabora Ltd
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_TRANSOM_EXPORT_H
++#define __WINE_TRANSOM_EXPORT_H
++
++#include <ctype.h>
++
++static void *export_unicode_text(void *data, size_t size, size_t *ret_size)
++{
++    DWORD byte_count;
++    size_t len = 0, i, j;
++    char *bytes;
++
++    /* Clipboard allocations may include padding after the terminating NUL.
++     * Export just the string, and use LF for Linux text consumers. */
++    while (len < size / sizeof(WCHAR) && ((WCHAR *)data)[len]) ++len;
++    RtlUnicodeToUTF8N(NULL, 0, &byte_count, data, len * sizeof(WCHAR));
++    if (!(bytes = malloc(byte_count))) return NULL;
++    RtlUnicodeToUTF8N(bytes, byte_count, &byte_count, data, len * sizeof(WCHAR));
++    for (i = j = 0; i < byte_count; ++i)
++    {
++        if (bytes[i] == '\r' && i + 1 < byte_count && bytes[i + 1] == '\n') continue;
++        bytes[j++] = bytes[i];
++    }
++    *ret_size = j;
++    return bytes;
++}
++
++/* Host and guest path pairs come from the launcher. No requests for new
++ * grants are made on clipboard reads or drops. */
++static char *translate_file(const char *path, BOOL exporting)
++{
++    const char *pairs = getenv("TRANSOM_SHARED");
++    char *copy, *next, *host, *guest, *result = NULL;
++    if (!pairs || !path || *path != '/' || strstr(path, "/../") || strstr(path, "/./") ||
++        strchr(path, '\\') || strchr(path, '\n') || strchr(path, '\r')) return NULL;
++    if (!(copy = strdup(pairs))) return NULL;
++    next = copy;
++    while ((host = strsep(&next, "\n")) && (guest = strsep(&next, "\n")))
++    {
++        const char *from = exporting ? guest : host;
++        const char *to = exporting ? host : guest;
++        size_t n = strlen(from);
++        if (n && !strncmp(path, from, n) && (!path[n] || path[n] == '/'))
++        {
++            char *resolved;
++            const char *local;
++            if (asprintf(&result, "%s%s", to, path + n) < 0) break;
++            /* A lexical prefix alone must not turn a symlink or dot component
++             * into a path to a host file outside the shared directory. */
++            local = exporting ? path : result;
++            resolved = realpath(local, NULL);
++            if (!resolved || strcmp(local, resolved))
++            {
++                free(result);
++                result = NULL;
++            }
++            free(resolved);
++            break;
++        }
++    }
++    free(copy);
++    return result;
++}
++
++static void *export_files(void *data, size_t size, size_t *ret_size)
++{
++    const DROPFILES *drop = data;
++    WCHAR *name, *end;
++    char *ret = NULL;
++    size_t len = 0;
++    if (size < sizeof(*drop) || !drop->fWide || drop->pFiles < sizeof(*drop) ||
++        drop->pFiles >= size || drop->pFiles % 2) return NULL;
++    name = (WCHAR *)((char *)data + drop->pFiles);
++    end = (WCHAR *)data + size/2;
++    while (name < end && *name)
++    {
++        char *host, *tmp, *local = NULL;
++        WCHAR *nul = name;
++        const unsigned char *p;
++        while (nul < end && *nul) nul++;
++        if (nul == end) break;
++        if (!ntdll_get_unix_file_name(name, &local, FILE_OPEN) && (host = translate_file(local, TRUE)))
++        {
++            if (len + 10 + 3*strlen(host) <= 8*1024*1024 &&
++                (tmp = realloc(ret, len + 10 + 3*strlen(host))))
++            {
++                ret = tmp;
++                memcpy(ret + len, "file://", 7);
++                len += 7;
++                for (p = (unsigned char *)host; *p; p++)
++                    if (isalnum(*p) || strchr("/-_.~", *p)) ret[len++] = *p;
++                    else len += sprintf(ret+len, "%%%02X", *p);
++                memcpy(ret+len, "\r\n", 2);
++                len += 2;
++            }
++            free(host);
++        }
++        free(local);
++        name = nul + 1;
++    }
++    *ret_size = len;
++    return ret;
++}
++
++#endif
+diff --git a/dlls/winex11.drv/drag.h b/dlls/winex11.drv/drag.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/winex11.drv/drag.h
+@@ -0,0 +1,8 @@
++/* Keep this call layout identical for WoW64. */
++enum { X11_UNIX_INIT, X11_UNIX_DRAG, X11_UNIX_COUNT };
++
++struct x11_drag_params
++{
++    ULONGLONG data;
++    UINT size, format, op; /* Poll passes the OLE release flag in format. */
++};
+diff --git a/dlls/winex11.drv/dllmain.c b/dlls/winex11.drv/dllmain.c
+--- a/dlls/winex11.drv/dllmain.c
++++ b/dlls/winex11.drv/dllmain.c
+@@ -22,11 +22,18 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wine/unixlib.h"
++#include "drag.h"
++
++__declspec(dllexport) int __cdecl __wine_x11_drag( UINT op, UINT format, void *data, UINT size )
++{
++    struct x11_drag_params params = {(ULONG_PTR)data, size, format, op};
++    return WINE_UNIX_CALL( X11_UNIX_DRAG, &params );
++}
+ 
+ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+ {
+     if (reason != DLL_PROCESS_ATTACH) return TRUE;
+ 
+     DisableThreadLibraryCalls( instance );
+-    return !__wine_init_unix_call();
++    return !__wine_init_unix_call() && !WINE_UNIX_CALL( X11_UNIX_INIT, NULL );
+ }
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -418,6 +418,7 @@
+     XIM      xim;                  /* input method */
+     HWND     last_xic_hwnd;        /* last xic window */
+     XFontSet font_set;             /* international text drawing font set */
++    struct xdnd_source *outgoing;  /* active OLE copy from this thread */
+     Window   selection_wnd;        /* window used for selection interactions */
+     unsigned long warp_serial;     /* serial number of last pointer warp request */
+     Window   clip_window;          /* window used for cursor clipping */
+@@ -718,6 +719,9 @@
+ extern struct x11drv_win_data *get_win_data( HWND hwnd );
+ extern void release_win_data( struct x11drv_win_data *data );
+ extern void set_window_parent( struct x11drv_win_data *data, Window parent );
++extern NTSTATUS x11_drag( void *args );
++extern HWND hwnd_from_window( Display *display, Window window );
++extern void cancel_xdnd_source( struct x11drv_thread_data *data );
+ extern Window X11DRV_get_whole_window( HWND hwnd );
+ extern Window get_dummy_parent(void);
+ 
+diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -44,6 +44,7 @@
+ #include "ntstatus.h"
+ 
+ #include "x11drv.h"
++#include "drag.h"
+ #include "winreg.h"
+ #include "xcomposite.h"
+ #include "wine/server.h"
+@@ -629,7 +630,7 @@
+ /***********************************************************************
+  *           X11DRV process initialisation routine
+  */
+-NTSTATUS __wine_unix_lib_init(void)
++static NTSTATUS x11_init( void *args )
+ {
+     Display *display;
+     void *libx11 = dlopen( SONAME_LIBX11, RTLD_NOW|RTLD_GLOBAL );
+@@ -690,6 +691,13 @@
+     return STATUS_SUCCESS;
+ }
+ 
++const unixlib_entry_t __wine_unix_call_funcs[] = { x11_init, x11_drag };
++C_ASSERT( ARRAY_SIZE(__wine_unix_call_funcs) == X11_UNIX_COUNT );
++#ifdef _WIN64
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] = { x11_init, x11_drag };
++C_ASSERT( ARRAY_SIZE(__wine_unix_call_wow64_funcs) == X11_UNIX_COUNT );
++#endif
++
+ 
+ /***********************************************************************
+  *           ThreadDetach (X11DRV.@)
+@@ -700,6 +708,7 @@
+ 
+     if (data)
+     {
++        if (data->outgoing) cancel_xdnd_source( data );
+         if (data->xim) XCloseIM( data->xim );
+         if (data->font_set) XFreeFontSet( data->display, data->font_set );
+         if (data->net_supported) XFree( data->net_supported );
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -388,7 +388,7 @@
+ }
+ 
+ /* returns the HWND for the X11 window, or the desktop window if it isn't a Wine window */
+-static HWND hwnd_from_window( Display *display, Window window )
++HWND hwnd_from_window( Display *display, Window window )
+ {
+     HWND hwnd, desktop = NtUserGetDesktopWindow();
+     HWND *list;
+diff --git a/dlls/winex11.drv/clipboard.c b/dlls/winex11.drv/clipboard.c
+--- a/dlls/winex11.drv/clipboard.c
++++ b/dlls/winex11.drv/clipboard.c
+@@ -92,6 +92,8 @@
+ #include "shlwapi.h"
+ #include "wine/list.h"
+ #include "wine/debug.h"
++#include "wine/transom_export.h"
++#include "drag.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(clipboard);
+ 
+@@ -2251,3 +2253,229 @@
+     request_selection_contents( event->display, TRUE );
+     return FALSE;
+ }
++
++/* Outgoing OLE copies use their own short-lived XdndSelection owner.
++ * Only the OLE thread polls this window. No clipboard state is involved.
++ * Require XDND 5 to distinguish a completed copy from a refused drop.
++ * As with any X11 selection, peers on this display are mutually trusted. */
++struct xdnd_source
++{
++    Window owner, target;
++    Atom types[3];
++    unsigned int count;
++    void *bytes;
++    size_t size;
++    unsigned long position;
++    DWORD released;
++    BOOL pending, accepted, dropped, sent;
++};
++
++static Window xdnd_target( unsigned long *position, BOOL *pressed )
++{
++    Window win = root_window, root, child;
++    unsigned int mask, i;
++    int x, y, dummy;
++
++    for (i = 0; i < 12; i++)
++    {
++        unsigned long count, remaining;
++        unsigned char *property = NULL;
++        Atom type;
++        int format;
++        BOOL supported;
++
++        if (!XQueryPointer( gdi_display, win, &root, &child, &x, &y, &dummy, &dummy, &mask ) || !child) break;
++        win = child;
++        if (XGetWindowProperty( gdi_display, win, x11drv_atom(XdndAware), 0, 1, False, XA_ATOM,
++                                &type, &format, &count, &remaining, &property ) != Success) break;
++        supported = type == XA_ATOM && format == 32 && count == 1 && *(unsigned long *)property >= 5;
++        XFree( property );
++        if (!supported) continue;
++        if (hwnd_from_window( thread_display(), win ) != NtUserGetDesktopWindow()) break;
++        *position = ((unsigned int)x << 16) | (y & 0xffff);
++        *pressed = (mask & Button1Mask) != 0;
++        return win;
++    }
++    return None;
++}
++
++static void xdnd_send( struct xdnd_source *src, Atom message, long a, long b, long c, long d )
++{
++    XEvent event = {0};
++    event.xclient.type = ClientMessage;
++    event.xclient.window = src->target;
++    event.xclient.message_type = message;
++    event.xclient.format = 32;
++    event.xclient.data.l[0] = src->owner;
++    event.xclient.data.l[1] = a;
++    event.xclient.data.l[2] = b;
++    event.xclient.data.l[3] = c;
++    event.xclient.data.l[4] = d;
++    XSendEvent( gdi_display, src->target, False, NoEventMask, &event );
++    XFlush( gdi_display );
++}
++
++static Bool xdnd_source_event( Display *display, XEvent *event, XPointer ptr )
++{
++    return event->xany.window == *(Window *)ptr;
++}
++
++void cancel_xdnd_source( struct x11drv_thread_data *thread )
++{
++    struct xdnd_source *src = thread->outgoing;
++    XEvent event;
++
++    if (!src->dropped) xdnd_send( src, x11drv_atom(XdndLeave), 0, 0, 0, 0 );
++    XDestroyWindow( gdi_display, src->owner );  /* release only our own selection */
++    XSync( gdi_display, False );
++    while (XCheckIfEvent( gdi_display, &event, xdnd_source_event, (XPointer)&src->owner )) {}
++    free( src->bytes );
++    free( src );
++    thread->outgoing = NULL;
++}
++
++static BOOL xdnd_begin( struct x11drv_thread_data *thread, const struct x11_drag_params *params,
++                        Window target, unsigned long position )
++{
++    void *data = (void *)(ULONG_PTR)params->data;
++    struct xdnd_source *src;
++    Atom copy = x11drv_atom(XdndActionCopy);
++
++    if (!data || !params->size || params->size > 1024 * 1024 || !(src = calloc( 1, sizeof(*src) ))) return FALSE;
++    if (params->format == CF_HDROP)
++    {
++        src->types[src->count++] = x11drv_atom(text_uri_list);
++        src->bytes = export_files( data, params->size, &src->size );
++    }
++    else if (params->format == CF_UNICODETEXT)
++    {
++        size_t count = params->size / sizeof(WCHAR), len = 0;
++        while (len < count && ((WCHAR *)data)[len]) ++len;
++        if (!len || len == count) goto failed;
++        src->types[src->count++] = x11drv_atom(UTF8_STRING);
++        src->types[src->count++] = XInternAtom( gdi_display, "text/plain;charset=utf-8", False );
++        src->types[src->count++] = x11drv_atom(text_plain);
++        src->bytes = export_unicode_text( data, len * sizeof(WCHAR), &src->size );
++    }
++    if (!src->bytes || !src->size || src->size > 1024 * 1024) goto failed;
++    src->target = target;
++    src->owner = XCreateSimpleWindow( gdi_display, root_window, 0, 0, 1, 1, 0, 0, 0 );
++    if (!src->owner) goto failed;
++    put_property( gdi_display, src->owner, XInternAtom( gdi_display, "XdndActionList", False ),
++                  XA_ATOM, 32, &copy, 1 );
++    XSetSelectionOwner( gdi_display, x11drv_atom(XdndSelection), src->owner, CurrentTime );
++    if (XGetSelectionOwner( gdi_display, x11drv_atom(XdndSelection) ) != src->owner) goto failed;
++    thread->outgoing = src;
++    xdnd_send( src, x11drv_atom(XdndEnter), WINE_XDND_VERSION << 24, src->types[0], src->types[1], src->types[2] );
++    xdnd_send( src, x11drv_atom(XdndPosition), 0, position, CurrentTime, copy );
++    src->position = position;
++    src->pending = TRUE;
++    return TRUE;
++failed:
++    if (src->owner) XDestroyWindow( gdi_display, src->owner );
++    free( src->bytes );
++    free( src );
++    return FALSE;
++}
++
++static void xdnd_reply( struct xdnd_source *src, const XSelectionRequestEvent *request )
++{
++    XEvent reply = {0};
++    Atom prop = request->property ? request->property : request->target;
++    unsigned int i;
++
++    if (request->send_event || !request->requestor) return;
++    reply.xselection.type = SelectionNotify;
++    reply.xselection.requestor = request->requestor;
++    reply.xselection.selection = request->selection;
++    reply.xselection.target = request->target;
++    reply.xselection.time = request->time;
++    if (request->selection == x11drv_atom(XdndSelection))
++    {
++        if (request->target == x11drv_atom(TARGETS))
++        {
++            put_property( gdi_display, request->requestor, prop, XA_ATOM, 32, src->types, src->count );
++            reply.xselection.property = prop;
++        }
++        else if (src->dropped && !src->sent &&
++                 XGetSelectionOwner( gdi_display, request->selection ) == src->owner)
++        {
++            for (i = 0; i < src->count; i++) if (request->target == src->types[i])
++            {
++                put_property( gdi_display, request->requestor, prop, request->target, 8, src->bytes, src->size );
++                reply.xselection.property = prop;
++                src->sent = TRUE;
++                break;
++            }
++        }
++    }
++    XSendEvent( gdi_display, request->requestor, False, NoEventMask, &reply );
++    XFlush( gdi_display );
++}
++
++/* 0 cancels, 1 polls again, 2 confirms a copy, 3 returns to native OLE. */
++static int xdnd_poll( struct xdnd_source *src, BOOL released )
++{
++    XEvent event;
++    unsigned int i;
++    unsigned long position;
++    BOOL pressed;
++
++    if (released && !src->released) src->released = NtGetTickCount();
++    if (src->released && NtGetTickCount() - src->released > 4000) return 0;
++    for (i = 0; i < 32 && XCheckIfEvent( gdi_display, &event, xdnd_source_event, (XPointer)&src->owner ); i++)
++    {
++        if (event.type == SelectionClear) return 0;
++        if (event.type == SelectionRequest) xdnd_reply( src, &event.xselectionrequest );
++        if (event.type != ClientMessage || event.xclient.format != 32 ||
++            event.xclient.data.l[0] != src->target) continue;
++        if (event.xclient.message_type == x11drv_atom(XdndStatus) && src->pending)
++        {
++            src->pending = FALSE;
++            src->accepted = (event.xclient.data.l[1] & 1) && event.xclient.data.l[4] == x11drv_atom(XdndActionCopy);
++        }
++        if (event.xclient.message_type == x11drv_atom(XdndFinished) && src->dropped)
++            return src->sent && (event.xclient.data.l[1] & 1) &&
++                   event.xclient.data.l[2] == x11drv_atom(XdndActionCopy) ? 2 : 0;
++    }
++    if (i == 32) return 0; /* Never carry queued requests across the drop boundary. */
++    if (src->dropped) return 1;
++    if (xdnd_target( &position, &pressed ) != src->target) return released ? 0 : 3;
++    if (src->pending) return 1;
++    if (position != src->position)
++    {
++        src->position = position;
++        src->pending = TRUE;
++        xdnd_send( src, x11drv_atom(XdndPosition), 0, position, CurrentTime, x11drv_atom(XdndActionCopy) );
++    }
++    else if (released)
++    {
++        if (pressed || !src->accepted ||
++            XGetSelectionOwner( gdi_display, x11drv_atom(XdndSelection) ) != src->owner) return 0;
++        src->dropped = TRUE;
++        xdnd_send( src, x11drv_atom(XdndDrop), 0, CurrentTime, 0, 0 );
++    }
++    return 1;
++}
++
++NTSTATUS x11_drag( void *args )
++{
++    const struct x11_drag_params *params = args;
++    struct x11drv_thread_data *thread = x11drv_thread_data();
++    unsigned long position;
++    Window target;
++    BOOL pressed;
++    int state;
++
++    if (!thread || !getenv( "TRANSOM_SHARED" )) return 0;
++    if (params->op >= 2)
++    {
++        if (!thread->outgoing) return 0;
++        state = params->op == 2 ? xdnd_poll( thread->outgoing, params->format ) : 0;
++        if (state != 1) cancel_xdnd_source( thread );
++        return state;
++    }
++    if (thread->outgoing || !(target = xdnd_target( &position, &pressed )) || !pressed ||
++        XGetSelectionOwner( gdi_display, x11drv_atom(XdndSelection) )) return 0;
++    return !params->op || xdnd_begin( thread, params, target, position );
++}

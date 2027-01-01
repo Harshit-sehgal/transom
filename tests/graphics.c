@@ -12,16 +12,27 @@ static int opengl(HWND window)
         .iPixelType = PFD_TYPE_RGBA, .cColorBits = 24};
     HDC dc = GetDC(window);
     HGLRC ctx;
-    unsigned char pixel[4];
+    unsigned char pixel[4] = {0xff, 0, 0xff, 0};
+    GLint viewport[4] = {-1, -1, -1, -1};
+    GLenum error;
     int format = ChoosePixelFormat(dc, &pfd);
     if (!format || !SetPixelFormat(dc, format, &pfd)) return 10;
     ctx = wglCreateContext(dc);
     if (!ctx || !wglMakeCurrent(dc, ctx)) return 11;
+    /* A cached renderer name can survive a lost host GL context. Check
+     * live state before the app switches contexts or swaps buffers. */
+    glGetIntegerv(GL_VIEWPORT, viewport);
     printf("OpenGL renderer: %s\n", glGetString(GL_RENDERER));
     glClearColor(0, 1, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
-    if (glGetError() || pixel[0] || pixel[1] != 255 || pixel[2]) return 12;
+    error = glGetError();
+    if (error || viewport[2] <= 8 || viewport[3] <= 8 || pixel[0] || pixel[1] != 255 || pixel[2])
+    {
+        fprintf(stderr, "OpenGL error %#x, viewport %d x %d, RGBA %u %u %u %u\n",
+                error, viewport[2], viewport[3], pixel[0], pixel[1], pixel[2], pixel[3]);
+        return 12;
+    }
     if (!SwapBuffers(dc)) return 13;
     wglMakeCurrent(NULL, NULL);
     wglDeleteContext(ctx);

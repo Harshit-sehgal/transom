@@ -22,7 +22,8 @@ class Hotplug(unittest.TestCase):
         subprocess.run(['x86_64-w64-mingw32-gcc', Path(__file__).with_name('drop.c'), '-o',
                         app.home / 'drop.exe', '-lole32', '-lgdi32', '-lshcore'], check=True)
         config = world.root / 'sway.conf'
-        config.write_text('xwayland disable\noutput * mode 1280x800\n')
+        config.write_text('xwayland disable\noutput * mode 1280x800\n'
+                          'for_window [title="^Transom outputs$"] floating enable\n')
         env = dict(os.environ, WLR_BACKENDS='headless', WLR_HEADLESS_OUTPUTS='1',
                    WLR_RENDERER='pixman', WLR_LIBINPUT_NO_DEVICES='1')
         for key in ('SWAYSOCK', 'I3SOCK', 'DISPLAY', 'DBUS_SESSION_BUS_ADDRESS'):
@@ -43,8 +44,10 @@ class Hotplug(unittest.TestCase):
         def change(*args):
             subprocess.run(['swaymsg', '-s', ipc[0], '-q', *args], check=True, timeout=5)
 
-        def expect(*dpi):
+        def expect(*dpi, moved=None):
             expected = sorted(f'{n} {n}' for n in dpi)
+            if moved:
+                expected.insert(0, ' '.join([str(moved)] * 4))
             path = downloads / 'changes'
             latest = []
             for _ in range(450):
@@ -52,7 +55,10 @@ class Hotplug(unittest.TestCase):
                     self.fail(f'probe exited {task.result()} {T.read_log(app)[-600:]}')
                 if path.exists():
                     samples = path.read_text().split('\n\n')[:-1]
-                    latest = [sorted(row.splitlines()) for row in samples[-3:]]
+                    latest = []
+                    for row in samples[-3:]:
+                        window, *outputs = row.splitlines()
+                        latest.append(([window] if moved else []) + sorted(outputs))
                     if latest == [expected] * 3:
                         return
                 time.sleep(.1)
@@ -69,12 +75,30 @@ class Hotplug(unittest.TestCase):
                 expect(96, 120)
                 change('output', 'HEADLESS-2', 'scale', '2')
                 expect(96, 192)
+                # Check the compositor move against the window DPI, its
+                # current monitor on both axes, and the WM_DPICHANGED DPI.
+                change('[title="^Transom outputs$"] move container to output HEADLESS-2')
+                expect(96, 192, moved=192)
+                change('[title="^Transom outputs$"] move container to output HEADLESS-1')
+                expect(96, 192, moved=96)
                 change('output', 'HEADLESS-2', 'disable')
                 expect(96)
                 change('output', 'HEADLESS-2', 'enable')
                 expect(96, 192)
                 change('output', 'HEADLESS-2', 'scale', '1.5')
                 expect(96, 144)
+                # A different output reusing the same display index must not
+                # inherit the disabled output's mode or DPI.
+                change('output', 'HEADLESS-2', 'disable')
+                expect(96)
+                change('create_output')
+                expect(96, 96)
+                change('output', 'HEADLESS-3', 'scale', '1.25')
+                expect(96, 120)
+                change('[title="^Transom outputs$"] move container to output HEADLESS-3')
+                expect(96, 120, moved=120)
+                change('[title="^Transom outputs$"] move container to output HEADLESS-1')
+                expect(96, 120, moved=96)
             finally:
                 (downloads / 'done').touch()
             self.assertEqual(task.result(timeout=20), 0)

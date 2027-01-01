@@ -1,0 +1,337 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Retry busy clipboard selections on the event queue
+
+A Win32 reader can hold the clipboard briefly when an updated selection
+arrives. Do not discard that offer. Keep only the newest copy or clear,
+retry for at most one second and drop it if Windows wrote a newer value.
+Keep delayed rendering and the pending transfer separate. Dispatch new
+Wayland events while waiting, including superseding offers and drag events.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -63,6 +63,7 @@
+ };
+ 
+ static HWND clipboard_hwnd;
++static LONG committed_sequence; /* last notification from the clipboard window */
+ static const WCHAR rich_text_formatW[] = {'R','i','c','h',' ','T','e','x','t',' ','F','o','r','m','a','t',0};
+ static const WCHAR pngW[] = {'P','N','G',0};
+ static const WCHAR jfifW[] = {'J','F','I','F',0};
+@@ -715,75 +716,129 @@
+     wayland_data_offer_create(zwlr_data_control_offer_v1, TRUE);
+ }
+ 
+-static void handle_selection(struct wayland_data_device *data_device,
+-                             struct wayland_data_offer *data_offer)
++/* Only the process Wayland queue touches a pending selection. Its lifetime
++ * is independent of the current offer used by WM_RENDERFORMAT. A NULL
++ * pending offer with a deadline represents a clipboard clear. */
++static struct
+ {
+-    char **p;
++    struct wayland_data_offer *offer;
++    DWORD sequence;
++    LONGLONG retry_at, deadline;
++} pending_selection;
+ 
+-    if (!data_offer)
++void wayland_clipboard_cancel(void)
++{
++    if (pending_selection.offer) wayland_data_offer_destroy(pending_selection.offer);
++    pending_selection.offer = NULL;
++    pending_selection.deadline = 0;
++}
++
++static void set_clipboard_offer(struct wayland_data_device *data_device,
++                                struct wayland_data_offer *data_offer)
++{
++    pthread_mutex_lock(&data_device->mutex);
++    wayland_data_device_destroy_clipboard_data_offer(data_device);
++    if (data_offer)
+     {
+-        TRACE("empty offer, clearing clipboard\n");
+-        if (NtUserOpenClipboard(clipboard_hwnd, 0))
+-        {
+-            NtUserEmptyClipboard();
+-            NtUserCloseClipboard();
+-        }
+-        goto done;
++        if (process_wayland.zwlr_data_control_manager_v1)
++            data_device->clipboard_zwlr_data_control_offer_v1 = data_offer->zwlr_data_control_offer_v1;
++        else
++            data_device->clipboard_wl_data_offer = data_offer->wl_data_offer;
+     }
++    pthread_mutex_unlock(&data_device->mutex);
++}
+ 
+-    TRACE("updating clipboard from wayland offer\n");
++static BOOL import_selection(void)
++{
++    struct wayland_data_offer *data_offer = pending_selection.offer;
++    char **p;
+ 
+-    /* If this offer contains the special winewayland tag mime-type, it was sent
+-     * by a winewayland process to notify external wayland clients about a Wine
+-     * clipboard update. */
+-    wl_array_for_each(p, &data_offer->types)
++    if (!NtUserOpenClipboard(clipboard_hwnd, 0)) return FALSE;
++
++    /* Do not overwrite a newer Windows copy. EmptyClipboard can send
++     * WM_DESTROYCLIPBOARD synchronously, so keep the device unlocked. */
++    if (NtUserGetClipboardSequenceNumber() != pending_selection.sequence)
++        TRACE("discarding selection after a Windows clipboard change\n");
++    else if (!NtUserEmptyClipboard())
++        WARN("failed to empty clipboard for selection\n");
++    else
+     {
+-        if (!strcmp(*p, WINEWAYLAND_TAG_MIME_TYPE))
++        if (data_offer)
+         {
+-            TRACE("offer sent by winewayland, ignoring\n");
+-            wayland_data_offer_destroy(data_offer);
+-            data_offer = NULL;
+-            goto done;
++            wl_array_for_each(p, &data_offer->types)
++            {
++                struct data_device_format *format = data_device_format_for_mime_type(*p);
++                if (format)
++                {
++                    struct set_clipboard_params params = {0};
++                    TRACE("available clipboard format for %s => %u\n", *p, format->clipboard_format);
++                    NtUserSetClipboardData(format->clipboard_format, 0, &params);
++                }
++            }
+         }
+-    }
+ 
+-    if (!NtUserOpenClipboard(clipboard_hwnd, 0))
+-    {
+-        TRACE("failed to open clipboard for selection\n");
+-        wayland_data_offer_destroy(data_offer);
+-        data_offer = NULL;
+-        goto done;
++        /* Publish before CloseClipboard lets another process request data. */
++        set_clipboard_offer(&process_wayland.data_device, data_offer);
++        pending_selection.offer = NULL;
+     }
++    NtUserCloseClipboard();
++    wayland_clipboard_cancel();
++    return TRUE;
++}
+ 
+-    NtUserEmptyClipboard();
++/* Return a poll timeout, or -1 for normal blocking dispatch. */
++int wayland_clipboard_retry(void)
++{
++    LONGLONG now;
+ 
+-    /* For each mime type, mark that we have available clipboard data. */
+-    wl_array_for_each(p, &data_offer->types)
++    if (!pending_selection.deadline) return -1;
++    now = monotonic_ms();
++    if (now >= pending_selection.deadline)
+     {
+-        struct data_device_format *format = data_device_format_for_mime_type(*p);
+-        if (format)
+-        {
+-            struct set_clipboard_params params = {0};
+-            TRACE("available clipboard format for %s => %u\n",
+-                  *p, format->clipboard_format);
+-            NtUserSetClipboardData(format->clipboard_format, 0, &params);
+-        }
++        WARN("clipboard remained busy, dropping selection\n");
++        wayland_clipboard_cancel();
++        return -1;
+     }
++    if (now < pending_selection.retry_at) return pending_selection.retry_at - now;
++    if (import_selection()) return -1;
++    pending_selection.retry_at = min(pending_selection.deadline, now + 17);
++    return pending_selection.retry_at - now;
++}
+ 
+-    NtUserCloseClipboard();
++static void handle_selection(struct wayland_data_device *data_device,
++                             struct wayland_data_offer *data_offer)
++{
++    DWORD committed;
++    char **p;
+ 
+-done:
+-    pthread_mutex_lock(&data_device->mutex);
+-    wayland_data_device_destroy_clipboard_data_offer(data_device);
++    wayland_clipboard_cancel();
+     if (data_offer)
+     {
+-        if (process_wayland.zwlr_data_control_manager_v1)
+-            data_device->clipboard_zwlr_data_control_offer_v1 = data_offer->zwlr_data_control_offer_v1;
+-        else
+-            data_device->clipboard_wl_data_offer = data_offer->wl_data_offer;
++        wl_array_for_each(p, &data_offer->types)
++        {
++            if (strcmp(*p, WINEWAYLAND_TAG_MIME_TYPE)) continue;
++            TRACE("offer sent by winewayland, ignoring\n");
++            wayland_data_offer_destroy(data_offer);
++            /* WM_DESTROYCLIPBOARD releases any superseded delayed offer.
++             * A late echo must not release a newer offer in its place. */
++            return;
++        }
+     }
+-    pthread_mutex_unlock(&data_device->mutex);
+ 
++    committed = InterlockedCompareExchange(&committed_sequence, 0, 0);
++    pending_selection.offer = data_offer;
++    pending_selection.sequence = NtUserGetClipboardSequenceNumber();
++    if (!import_selection())
++    {
++        LONGLONG now = monotonic_ms();
++        TRACE("clipboard busy, deferring selection\n");
++        /* A writer may already have called SetClipboardData, advancing
++         * the sequence before CloseClipboard publishes the change. Retry
++         * only against the last sequence observed after a close. */
++        pending_selection.sequence = committed;
++        pending_selection.retry_at = now + 17;
++        pending_selection.deadline = now + 1000;
++    }
+ }
+ 
+ static void data_control_device_selection(
+@@ -800,6 +855,7 @@
+ static void data_control_device_finished(
+     void *data, struct zwlr_data_control_device_v1 *zwlr_data_control_device_v1)
+ {
++    wayland_clipboard_cancel();
+ }
+ 
+ static const struct zwlr_data_control_device_v1_listener data_control_device_listener =
+@@ -1111,7 +1167,7 @@
+     }
+ }
+ 
+-static void clipboard_update(void)
++static void clipboard_update(DWORD sequence)
+ {
+     struct wayland_data_device *data_device = &process_wayland.data_device;
+     struct zwlr_data_control_source_v1 *zwlr_source = NULL;
+@@ -1155,9 +1211,11 @@
+         if (RtlGetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER) break;
+     }
+ 
+-    if (!formats && formats_size)
++    if ((!formats && formats_size) || NtUserGetClipboardSequenceNumber() != sequence ||
++        NtUserGetClipboardOwner() == clipboard_hwnd)
+     {
+-        ERR("failed to get clipboard formats\n");
++        if (!formats && formats_size) ERR("failed to get clipboard formats\n");
++        free(formats);
+         if (wl_source) wl_data_source_destroy(wl_source);
+         else zwlr_data_control_source_v1_destroy(zwlr_source);
+         return;
+@@ -1292,14 +1350,19 @@
+         }
+         clipboard_hwnd = hwnd;
+         NtUserAddClipboardFormatListener(hwnd);
++        if (!NtUserGetOpenClipboardWindow())
++            InterlockedExchange(&committed_sequence, NtUserGetClipboardSequenceNumber());
+         pthread_mutex_lock(&process_wayland.seat.mutex);
+         if (process_wayland.seat.wl_seat) wayland_data_device_init();
+         pthread_mutex_unlock(&process_wayland.seat.mutex);
+         return TRUE;
+     case WM_CLIPBOARDUPDATE:
+-        if (NtUserGetClipboardOwner() == clipboard_hwnd) break;
+-        clipboard_update();
++    {
++        DWORD sequence = NtUserGetClipboardSequenceNumber();
++        InterlockedExchange(&committed_sequence, sequence);
++        if (NtUserGetClipboardOwner() != clipboard_hwnd) clipboard_update(sequence);
+         break;
++    }
+     case WM_RENDERFORMAT:
+         render_format(wparam);
+         break;
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -24,6 +24,8 @@
+ 
+ #include "config.h"
+ 
++#include <errno.h>
++#include <poll.h>
+ #include <stdlib.h>
+ 
+ #include "ntstatus.h"
+@@ -105,10 +107,48 @@
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++/* Older libwayland versions have no timed queue dispatch. Keep normal
++ * dispatch unless the clipboard needs a retry. Handle incoming selections
++ * and drag events while another thread owns the clipboard lock. */
++static int dispatch_events(int timeout)
++{
++    struct wl_display *display = process_wayland.wl_display;
++    struct wl_event_queue *queue = process_wayland.wl_event_queue;
++    struct pollfd pfd;
++    int ret;
++
++    if (timeout < 0) return wl_display_dispatch_queue(display, queue);
++
++    if (wl_display_prepare_read_queue(display, queue) < 0)
++        return errno == EAGAIN ? wl_display_dispatch_queue_pending(display, queue) : -1;
++    pfd.fd = wl_display_get_fd(display);
++    pfd.events = POLLIN;
++    if (wl_display_flush(display) < 0)
++    {
++        if (errno != EAGAIN)
++        {
++            wl_display_cancel_read(display);
++            return -1;
++        }
++        pfd.events |= POLLOUT;
++    }
++    ret = poll(&pfd, 1, timeout);
++    if (ret > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP)))
++    {
++        if (wl_display_read_events(display) < 0) return -1;
++    }
++    else
++    {
++        BOOL failed = (ret < 0 && errno != EINTR) || (ret > 0 && (pfd.revents & POLLNVAL));
++        wl_display_cancel_read(display);
++        if (failed) return -1;
++    }
++    return wl_display_dispatch_queue_pending(display, queue);
++}
++
+ static NTSTATUS waylanddrv_unix_read_events(void *arg)
+ {
+-    while (wl_display_dispatch_queue(process_wayland.wl_display,
+-                                     process_wayland.wl_event_queue) != -1)
++    while (dispatch_events(wayland_clipboard_retry()) != -1)
+         continue;
+     /* This function only returns on a fatal error, e.g., if our connection
+      * to the Wayland server is lost. */
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -447,6 +447,8 @@
+  */
+ 
+ void wayland_data_device_init(void);
++int wayland_clipboard_retry(void);
++void wayland_clipboard_cancel(void);
+ 
+ /**********************************************************************
+  *          Helpers
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -275,6 +275,7 @@
+         if (process_wayland.pointer.wl_pointer) wayland_pointer_deinit();
+         if (process_wayland.text_input.zwp_text_input_v3) wayland_text_input_deinit();
+         pthread_mutex_lock(&seat->mutex);
++        wayland_clipboard_cancel();
+         wl_seat_release(seat->wl_seat);
+         seat->wl_seat = NULL;
+         seat->global_id = 0;

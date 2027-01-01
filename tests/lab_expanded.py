@@ -141,8 +141,14 @@ def document(path):
 
 def writer(env, home, attempt, start, window, send=keys):
     path = home / 'Downloads/letter.odt'
-    wait_for(lambda: window('letter.odt'), 'Writer did not open document')
+    # A desktop launch omits --nofirststartwizard. The welcome dialog can
+    # take focus just after Writer sets the document title.
+    welcome = 'Welcome to LibreOffice!'
+    wait_for(lambda: window('letter.odt') or window(welcome), 'Writer did not open document')
     time.sleep(1)
+    if window(welcome):
+        send(env, welcome, 'key', 'Escape')
+        wait_for(lambda: window('letter.odt'), 'Writer did not regain focus after welcome')
     send(env, 'letter.odt', 'key', '--delay', '100', 'ctrl+End', 't', 'e', 's', 't', 'ctrl+s')
 
     def saved():

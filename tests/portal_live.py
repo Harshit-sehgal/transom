@@ -109,8 +109,20 @@ def exercise(root, mount):
     try:
         with running(*guest, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
             expect(child, 'ready')
-            with documents.forward_batch(app.inside, [source]) as paths:
+            reviewed = {p: remember._inspect(p, view.unsafe) for p in (source, secret)}
+            changed = home / 'replacement.txt'
+            changed.write_bytes(secret.read_bytes())
+            changed.replace(secret)
+            try:
+                with documents.forward_batch(app.inside, [source, secret], reviewed=reviewed):
+                    raise AssertionError('stale file approved')
+            except ValueError:
+                pass
+            assert not view.ids, 'stale batch should roll back the first grant'
+            with documents.forward_batch(app.inside, [source], reviewed={source: reviewed[source]}) as paths:
                 opened = paths[source]
+            with documents.forward_batch(app.inside, [source]) as paths:
+                assert paths[source] == opened
             created = view.selection(output, save=True, folder=False)
             print(json.dumps([str(opened), created]), file=child.stdin, flush=True)
             expect(child, 'written')
@@ -174,6 +186,29 @@ assert doc.read_text() == 'edited'
         assert not view.pending_delete
     remember._store(app, {})
     assert not remember.Session(app, unsafe, print)
+
+    # A prompt's single-use access gets a fresh portal grant and no stored permission.
+    app.reviewed_files = {source: remember._inspect(source, unsafe)}
+    view = documents.start(app, unsafe, None, require_documents=True)
+    grants = remember.Session(app, unsafe, print)
+    try:
+        grants.prepare(view)
+        guest = grants.reviewed_target(source)
+        assert guest == view.selection(source, True, False)
+        assert guest.startswith('/run/transom-documents/')
+        assert not grants.mounts and len(view.ids) == 1
+        sandboxed = view.mount / view.ids[source] / source.name
+        temporary = sandboxed.with_name('replace-once.txt')
+        temporary.write_text('one session')
+        temporary.replace(sandboxed)
+        assert source.read_text() == 'one session'
+        assert not (sandboxed.parent / 'private.txt').exists()
+        grants.finish()
+        assert not remember._load(app)
+    finally:
+        grants.close()
+        view.close()
+    assert not view.pending_delete
 
 
 def session(root, libexec, runtime=None, gtk=False):

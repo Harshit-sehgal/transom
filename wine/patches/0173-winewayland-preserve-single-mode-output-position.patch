@@ -1,0 +1,20 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Preserve physical origin on single-mode outputs
+
+win32u uses the first listed mode as the physical mode when a source
+has only one mode. Include the current position so that the second
+monitor does not overlap the first at (0,0).
+
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -274,6 +274,9 @@
+         modes[modes_count++] = mode;
+     }
+ 
++    /* win32u uses the sole advertised mode as the physical mode. Keep
++     * its position, otherwise every single-mode output starts at (0, 0). */
++    if (modes_count == 1) modes[0] = current;
+     device_manager->add_modes(&current, modes_count, modes, param);
+     free(modes);
+ }

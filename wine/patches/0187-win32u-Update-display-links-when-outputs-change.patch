@@ -1,0 +1,34 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] win32u: Open display links themselves when retargeting them
+
+When an output replaces another at the same display index, the
+configuration link must point at the new source. This can also happen
+when a temporary Wayland output name is replaced by its actual name.
+
+NtCreateKey looks at OBJ_OPENLINK in the object attributes. Passing
+REG_OPTION_OPEN_LINK alone follows the old link, so the new monitor
+inherits the old geometry and DPI after the registry is read back.
+
+Set OBJ_OPENLINK for the requested key only. Keep following symbolic
+links in intermediate components during recursive key creation.
+
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -539,7 +539,7 @@
+     attr.Length = sizeof(attr);
+     attr.RootDirectory = root;
+     attr.ObjectName = &nameW;
+-    attr.Attributes = 0;
++    attr.Attributes = (options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0;
+     attr.SecurityDescriptor = NULL;
+     attr.SecurityQualityOfService = NULL;
+ 
+@@ -560,6 +560,7 @@
+         {
+             unsigned int subkey_options = options;
+             if (i < len) subkey_options &= ~(REG_OPTION_CREATE_LINK | REG_OPTION_OPEN_LINK);
++            attr.Attributes = (subkey_options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0;
+             nameW.Buffer = (WCHAR *)name + pos;
+             nameW.Length = (i - pos) * sizeof(WCHAR);
+             status = NtCreateKey( &ret, MAXIMUM_ALLOWED, &attr, 0, NULL, subkey_options, disposition );

@@ -8,27 +8,34 @@ import re
 import stat
 
 
-def _load(path):
+def _load(path, sizes=None):
     rows = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(rows, list):
         raise ValueError('expected a list of profiles')
     profiles = {}
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {'id', 'version', 'sha256', 'desktop'}:
+        if not isinstance(row, dict) or set(row) - {'size'} != {'id', 'version', 'sha256', 'desktop'}:
             raise ValueError('invalid profile fields')
         key = row['id'], row['version'], row['sha256']
         if not (all(isinstance(v, str) and v.strip() for v in key) and re.fullmatch('[0-9a-f]{64}', key[2])):
             raise ValueError('invalid installer identity')
         # Extend this allowlist only together with evidence for the new setting.
         if row['desktop'] not in ({'file_picker': 'wine'}, {'display': 'wayland'},
+                                   {'display': 'wayland', 'file_picker': 'wine'},
                                    {'display': 'wayland', 'file_picker': 'native'}) or key in profiles:
             raise ValueError('unreviewed profile setting or duplicate identity')
+        if 'size' in row:
+            if type(row['size']) is not int or row['size'] <= 0:
+                raise ValueError('invalid installer size')
+            if sizes is not None:
+                sizes.add(row['size'])
         profiles[key] = row['desktop']
     return profiles
 
 
+_SIZES = set()
 try:
-    _PROFILES = _load(Path(__file__).with_name('app_profiles.json'))
+    _PROFILES = _load(Path(__file__).with_name('app_profiles.json'), _SIZES)
 except (ValueError, OSError):
     _PROFILES = None  # A damaged optional catalogue must not prevent launching apps.
 
@@ -37,12 +44,24 @@ def reviewed_archive(archive):
     # Recognize reviewed portable ZIPs without enrolling them in catalogue updates.
     if not _PROFILES:
         return None
-    # Reviewed ZIPs are small. Avoid rereading large unrecognised installers.
-    if archive.seek(0, os.SEEK_END) > 64 * 1024 * 1024:
+    # Size is only a cheap exclusion test. A match always requires the exact digest.
+    if archive.seek(0, os.SEEK_END) not in _SIZES:
         return None
     archive.seek(0)
-    digest = hashlib.file_digest(archive, 'sha256').hexdigest()
-    for ident, version, sha in _PROFILES:
+    return reviewed_digest(hashlib.file_digest(archive, 'sha256').hexdigest())
+
+
+def reviewed_file(path):
+    try:
+        if path.stat().st_size in _SIZES:
+            with path.open('rb') as src:
+                return reviewed_archive(src)
+    except OSError:
+        return None
+
+
+def reviewed_digest(digest):
+    for ident, version, sha in _PROFILES or ():
         if digest == sha:
             return dict(id=ident, version=version, sha256=sha)
     return None
@@ -55,6 +74,15 @@ def _match(conf):
     key = tuple(src.get(k) for k in ('id', 'version', 'sha256'))
     if all(isinstance(v, str) for v in key) and _PROFILES and key in _PROFILES:
         return key
+
+
+def link_catalogue(conf, source):
+    """Carry a reviewed local hash through the first independent WinGet match."""
+    key = _match(conf)
+    if ('winget' not in conf and key and 'sha256' not in source and
+            key[:2] == (source.get('id'), source.get('version'))):
+        return dict(source, sha256=key[2])
+    return source
 
 
 def defaults(conf):
@@ -77,19 +105,28 @@ def _report(conf):
     }
 
 
-def _busy(path, directory=False):
+def _busy(path, directory=False, *, probe=fcntl.LOCK_EX):
     # Unlike lock_app this never signals the sandbox or creates a lock file.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0))
     except FileNotFoundError:
         return directory
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, probe | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
     finally:
         os.close(fd)
     return False
+
+
+def theme_watched(app):
+    # The settings listener holds an exclusive lock. Two simultaneous
+    # document launches must not mistake each other's probes for it.
+    try:
+        return _busy(app.inside / 'appearance', probe=fcntl.LOCK_SH)
+    except OSError:
+        return False
 
 
 def session_busy(app):
@@ -184,8 +221,8 @@ def inspect_app(T, app, conf, locked):
     if not paths:
         issues.append('invalid launcher or missing program')
     missing = sum(p.is_symlink() or not p.is_file() for p in paths or ())
-    return {'app': app.name, 'profile': _report(conf), 'issues': issues, 'missing_launchers': missing,
-            'hints': hints(T, app, conf), 'tested_runtimes': tested_runtimes(T, conf),
+    return {**T.diagnostics.result(app, conf, issues), 'app': app.name, 'profile': _report(conf), 'issues': issues, 'missing_launchers': missing,
+            'hints': hints(T, app, conf), 'tested_runtimes': tested_runtimes(T, conf), 'compatibility': local_ratings(T, conf),
             'suggestion': f'transom repair {app.name}' if missing and not issues else None}
 
 
@@ -232,7 +269,7 @@ def tested_runtimes(T, conf):
     import sqlite3
     from contextlib import closing
 
-    src = conf.get('winget')
+    src = conf.get('winget', conf.get('portable_source'))
     db = T.BASE / 'compatibility.db'
     if not isinstance(src, dict) or not db.is_file():
         return []
@@ -284,4 +321,75 @@ def hints(T, app, conf):
         (b'err:virtual:virtual_setup_exception', 'Memory allocation failed. Check available memory and the app architecture.'),
         (b'unhandled exception', 'The last run reported a crash. Review logs and compare tested runtimes before switching.'),
     ]
-    return [message for pattern, message in rules if pattern in tail]
+    from dependency_hints import hints as dependency_hints
+    specific = dependency_hints(tail)
+    return specific + [message for pattern, message in rules
+                       if pattern in tail and not (specific and pattern == b'err:module:import_dll')]
+
+
+def categories(conf):
+    """Freedesktop menu categories only for reviewed builds, independent of the file name."""
+    match = _match(conf)
+    if not match or conf.get('profile', 'auto') != 'auto':
+        return 'Utility;'
+    return {
+        'PuTTY.PuTTY': 'Network;RemoteAccess;',
+        '7zip.7zip': 'Utility;Archiving;',
+        'VideoLAN.VLC': 'AudioVideo;Player;',
+        'SumatraPDF.SumatraPDF': 'Office;Viewer;',
+        'TheDocumentFoundation.LibreOffice': 'Office;',
+        'WinMerge.WinMerge': 'Development;',
+        'LibreSprite.LibreSprite': 'Graphics;RasterGraphics;',
+        'AutoHotkey.AutoHotkey': 'Utility;',
+    }.get(match[0], 'Utility;TextEditor;' if match[0] in {
+        'Notepad++.Notepad++', 'zufuliu.notepad4', 'StefansTools.BowPad', 'lite-xl.lite-xl', 'vim.vim'
+    } else 'Utility;')
+
+
+def local_ratings(T, conf):
+    """Latest evidence for this package and installed runtime, kept separate by tested desktop."""
+    import sqlite3
+    from contextlib import closing
+    src = conf.get('winget', conf.get('portable_source'))
+    db = T.BASE / 'compatibility.db'
+    if not isinstance(src, dict) or not db.is_file():
+        return []
+    identity = tuple(src.get(k) for k in ('id', 'version', 'sha256'))
+    if not all(isinstance(v, str) and v for v in identity):
+        return []
+    try:
+        build = T.runtimes.identity(T.runtimes.resolve(T.BASE, T.RUNTIME, conf))
+        if not re.fullmatch('[a-f0-9]{64}', build):
+            return []
+        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=.2)) as conn:
+            rows = conn.execute('''SELECT desktop, tested, ok, checks FROM results_v3
+                WHERE id=? AND version=? AND installer=? AND build=? AND checks!='{}'
+                ORDER BY tested DESC, ok ASC''', (*identity, build)).fetchall()
+    except (ValueError, OSError, sqlite3.Error):
+        return []
+    seen, results = set(), []
+    for desktop, tested, ok, raw in rows:
+        if desktop in seen or type(tested) is not int or not 0 < tested < 10**10:
+            continue
+        seen.add(desktop)
+        if not isinstance(desktop, str) or not re.fullmatch(r'xvfb(?:\+(?:weston|mutter|kwin)(?:-desktop|-interactive)?)?', desktop):
+            continue
+        try:
+            checks = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(checks, dict) or not checks or not all(
+                re.fullmatch('[a-z_]+', k) and v in ('passed', 'failed', 'blocked', 'untested')
+                for k, v in checks.items()):
+            continue
+        if not ok:
+            rating = 'Blocked' if 'blocked' in checks.values() else ('Partial' if checks.get('first') == 'passed' else 'Failed')
+        elif checks.get('desktop_launch') == 'passed' and checks.get('wayland') == 'passed' and any(
+                k.startswith('native_') and v == 'passed' for k, v in checks.items()):
+            rating = 'Desktop workflow passed'
+        elif checks.get('wayland') == 'passed' and desktop.endswith('-interactive'):
+            rating = 'Native workflow passed'
+        else:
+            rating = 'Compatible'
+        results.append(dict(desktop=desktop, rating=rating, tested=tested, checks=checks))
+    return results

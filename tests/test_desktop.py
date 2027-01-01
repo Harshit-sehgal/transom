@@ -8,7 +8,31 @@ from unittest.mock import patch
 
 import test_transom as base
 from test_transom import T
+import gtk_chooser
 import lab
+
+
+class ChooserDriver(unittest.TestCase):
+    def test_retry_disappearing_window_only_during_search(self):
+        gone = base.subprocess.CalledProcessError(1, 'xdotool', stderr='BadWindow')
+        with (patch.object(base.subprocess, 'check_output', side_effect=[gone, '123\n', '', '']) as run,
+              patch.object(gtk_chooser.time, 'monotonic', side_effect=[10, 12]),
+              patch.object(gtk_chooser.time, 'sleep'), patch('sys.stderr')):
+            gtk_chooser.drive(':99', 0, [])
+        self.assertEqual([call.args[0][1] for call in run.call_args_list],
+                         ['search', 'search', 'windowfocus', 'key'])
+        self.assertEqual(run.call_args_list[1].kwargs['timeout'], 6)
+        self.assertEqual(run.call_args_list[2].args[0][-1], '123')
+
+    def test_chooser_errors_propagate(self):
+        gone = base.subprocess.CalledProcessError(1, 'xdotool', stderr='BadWindow')
+        other = base.subprocess.CalledProcessError(1, 'xdotool', stderr='BadAccess')
+        for responses in ([other], [gone, gone], ['123\n', gone], ['123\n', '', gone]):
+            with (self.subTest(responses=responses), patch('sys.stderr'), patch.object(gtk_chooser.time, 'sleep'),
+                  patch.object(base.subprocess, 'check_output', side_effect=responses) as run,
+                  self.assertRaises(base.subprocess.CalledProcessError)):
+                gtk_chooser.drive(':99', 0, [])
+            self.assertEqual(run.call_count, len(responses))
 
 
 class Desktop(base.Base):
@@ -183,6 +207,22 @@ class Desktop(base.Base):
         item = Status(self.app, bus, 'transom-demo.demo', 'demo', T.read_under, None)
         item.poll()
         bus.call.assert_called_once()
+
+    @unittest.skipUnless(base.find_spec('gi'), 'no PyGObject')
+    def test_notice_arrives_during_tray_update(self):
+        from status import Status
+        from unittest.mock import Mock
+        bus = Mock()
+        item = Status(self.app, bus, 'transom-demo.demo', 'demo', T.read_under, None)
+        tray = self.app.data / 'tray'
+        tray.touch()  # Wine has truncated the file for its new snapshot.
+        (self.app.data / 'notice').write_bytes(bytes(128) + 'Saved'.ljust(256, '\0').encode('utf-16le'))
+        with patch.object(item.Gio, 'bus_watch_name_on_connection'):
+            item.poll()
+            tray.write_bytes(b'\1\0' + bytes(256))
+            item.poll()
+        bus.call.assert_called_once()
+        self.assertEqual(bus.call.call_args.args[4].unpack()[5], ['default', 'Open'])
 
     @unittest.skipUnless(base.shutil.which('dbus-run-session') and base.find_spec('gi'), 'needs a session bus and PyGObject')
     def test_chooser_protocol(self):
