@@ -1,0 +1,37 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Use an empty drag icon surface
+
+Mutter 46 reports a missing drag actor when an OLE source starts a
+copy with no icon. Give the drag an empty surface for its lifetime.
+This keeps the source free of preview buffers.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -1414,6 +1414,7 @@
+ {
+     struct wl_data_source *source;
+     struct wl_event_queue *queue;
++    struct wl_surface *icon;
+     void *bytes;
+     size_t len, offset;
+     HWND hwnd;
+@@ -1463,6 +1464,7 @@
+ {
+     if (outgoing.fd >= 0) close(outgoing.fd);
+     if (outgoing.source) wl_data_source_destroy(outgoing.source);
++    if (outgoing.icon) wl_surface_destroy(outgoing.icon);
+     if (outgoing.queue) wl_event_queue_destroy(outgoing.queue);
+     free(outgoing.bytes);
+     memset(&outgoing, 0, sizeof(outgoing));
+@@ -1511,7 +1513,9 @@
+         (device = wl_data_device_manager_get_data_device(manager, process_wayland.seat.wl_seat)))
+     {
+         outgoing.hwnd = hwnd;
+-        wl_data_device_start_drag(device, outgoing.source, win->wayland_surface->wl_surface, NULL, serial);
++        /* Some compositors expect a drag icon even when there is no preview. */
++        outgoing.icon = wl_compositor_create_surface(process_wayland.wl_compositor);
++        wl_data_device_start_drag(device, outgoing.source, win->wayland_surface->wl_surface, outgoing.icon, serial);
+         wl_data_device_release(device);
+         wl_display_flush(process_wayland.wl_display);
+         started = TRUE;

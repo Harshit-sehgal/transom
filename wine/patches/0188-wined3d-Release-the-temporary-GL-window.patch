@@ -1,0 +1,36 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] wined3d: Destroy the temporary window for the root GL context
+
+The root GL context is only used for sharing objects. Its window can
+go away once context creation has finished, even if the context itself
+must survive for other devices to use.
+
+Leaving this top-level window on the command stream thread makes
+session shutdown wait for a reply to WM_QUERYENDSESSION. The thread
+does not pump window messages. Destroy the window on its own thread
+as soon as we release the DC, including on pixel format failure.
+
+diff --git a/dlls/wined3d/context_gl.c b/dlls/wined3d/context_gl.c
+--- a/dlls/wined3d/context_gl.c
++++ b/dlls/wined3d/context_gl.c
+@@ -1912,9 +1912,7 @@
+     HWND wnd;
+     HDC dc;
+ 
+-    /* Like wined3d_caps_gl_ctx_create(): a hidden window, since GetDC(0)
+-     * can't be given a pixel format. The window is intentionally leaked; it
+-     * goes away with its thread, which does not affect the GL context. */
++    /* The device context only needs this hidden window during context creation. */
+     if (!(wnd = CreateWindowA(WINED3D_OPENGL_WINDOW_CLASS_NAME, "WineD3D shared GL context",
+             WS_OVERLAPPEDWINDOW, 10, 10, 10, 10, NULL, NULL, NULL, NULL)))
+     {
+@@ -1951,6 +1949,9 @@
+ 
+ done:
+     ReleaseDC(wnd, dc);
++    /* The shared context outlives the window. The command stream thread
++     * cannot dispatch shutdown messages to a window left behind here. */
++    DestroyWindow(wnd);
+     return gl_ctx;
+ }
+ 

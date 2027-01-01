@@ -11,6 +11,7 @@ import io
 import os
 import re
 import sqlite3
+import weakref
 import struct
 import threading
 import time
@@ -297,6 +298,7 @@ class Catalogue:
                 self.stale = str(e)
         try:
             self.db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+            weakref.finalize(self, self.db.close)
             self.db.execute("select id, name, moniker, latest_version, arp_min_version, hash from packages limit 1").fetchone()
         except sqlite3.Error as e:
             path.unlink(missing_ok=True)

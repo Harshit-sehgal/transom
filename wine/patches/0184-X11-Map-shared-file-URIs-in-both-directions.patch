@@ -1,0 +1,206 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winex11: Translate file lists between shared host and guest paths
+
+Use the same URI parser for both drivers when the launcher supplies a
+share map. The host Downloads path may differ from the path inside Wine.
+During exports, translate both ANSI and Unicode file names back to the
+shared host folders. Keep the upstream path for standalone X11.
+
+Reject encoded NULs before writing decoded bytes in place. A malformed
+URI must never turn into the name of a different file.
+
+diff --git a/include/wine/transom_export.h b/include/wine/transom_export.h
+--- a/include/wine/transom_export.h
++++ b/include/wine/transom_export.h
+@@ -1,5 +1,5 @@
+ /*
+- * Shared Unix-side clipboard and drag encoders
++ * Shared Unix-side clipboard and drag conversions
+  *
+  * Copyright 2025 Alexandros Frantzis for Collabora Ltd
+  *
+@@ -59,7 +59,7 @@
+         const char *from = exporting ? guest : host;
+         const char *to = exporting ? host : guest;
+         size_t n = strlen(from);
+-        if (n && !strncmp(path, from, n) && (!path[n] || path[n] == '/'))
++        if (*from == '/' && *to == '/' && !strncmp(path, from, n) && (!path[n] || path[n] == '/'))
+         {
+             char *resolved;
+             const char *local;
+@@ -81,6 +81,65 @@
+     return result;
+ }
+ 
++static void *import_shared_files(const void *data, size_t size, size_t *ret_size)
++{
++    char *copy, *line, *next;
++    DROPFILES *drop = NULL;
++    size_t len = sizeof(*drop);
++
++    if (!size || size > 1024*1024 || memchr(data, 0, size) || !(copy = strndup(data, size))) return NULL;
++    next = copy;
++    while ((line = strsep(&next, "\r\n")))
++    {
++        char *src, *dst, *local, *path;
++        WCHAR *dos = NULL;
++        DROPFILES *tmp;
++        size_t bytes;
++        if (!strncasecmp(line, "file://localhost/", 17)) path = line + 16;
++        else if (!strncasecmp(line, "file:///", 8)) path = line + 7;
++        else if (!strncasecmp(line, "file:/", 6) && line[6] != '/') path = line + 5;
++        else continue;
++        if (path[1] == '/' || strpbrk(path, "?#")) continue;
++        for (src = dst = path; *src; src++)
++        {
++            if (*src == '%')
++            {
++                char hex[3];
++                if (!isxdigit((unsigned char)src[1]) || !isxdigit((unsigned char)src[2])) break;
++                memcpy(hex, src+1, 2);
++                hex[2] = 0;
++                if (hex[0] == '0' && hex[1] == '0') break;
++                *dst++ = strtol(hex, NULL, 16);
++                src += 2;
++            }
++            else *dst++ = *src;
++        }
++        if (*src) continue;
++        *dst = 0;
++        if (!(local = translate_file(path, FALSE))) continue;
++        if (!ntdll_get_dos_file_name(local, &dos, FILE_OPEN))
++        {
++            bytes = (wcslen(dos) + 1) * sizeof(WCHAR);
++            if (len + bytes <= 8*1024*1024 && (tmp = realloc(drop, len + bytes + sizeof(WCHAR))))
++            {
++                drop = tmp;
++                memcpy((char *)drop + len, dos, bytes);
++                len += bytes;
++            }
++        }
++        free(dos);
++        free(local);
++    }
++    free(copy);
++    if (!drop) return NULL;
++    memset(drop, 0, sizeof(*drop));
++    drop->pFiles = sizeof(*drop);
++    drop->fWide = TRUE;
++    memset((char *)drop + len, 0, sizeof(WCHAR));
++    *ret_size = len + sizeof(WCHAR);
++    return drop;
++}
++
+ static void *export_files(void *data, size_t size, size_t *ret_size)
+ {
+     const DROPFILES *drop = data;
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -295,60 +295,7 @@
+ 
+ static void *import_files(void *data, size_t size, size_t *ret_size)
+ {
+-    char *copy, *line, *next;
+-    DROPFILES *drop = NULL;
+-    size_t len = sizeof(*drop);
+-
+-    if (size > 1024*1024 || memchr(data, 0, size) || !(copy = strndup(data, size))) return NULL;
+-    next = copy;
+-    while ((line = strsep(&next, "\r\n")))
+-    {
+-        char *src, *dst, *local, *path;
+-        WCHAR *dos = NULL;
+-        DROPFILES *tmp;
+-        size_t bytes;
+-        if (!strncasecmp(line, "file://localhost/", 17)) path = line + 16;
+-        else if (!strncasecmp(line, "file:///", 8)) path = line + 7;
+-        else if (!strncasecmp(line, "file:/", 6) && line[6] != '/') path = line + 5;
+-        else continue;
+-        if (path[1] == '/' || strpbrk(path, "?#")) continue;
+-        for (src = dst = path; *src; src++)
+-        {
+-            if (*src == '%')
+-            {
+-                char hex[3];
+-                if (!isxdigit((unsigned char)src[1]) || !isxdigit((unsigned char)src[2])) break;
+-                memcpy(hex, src+1, 2);
+-                hex[2] = 0;
+-                if (!(*dst++ = strtol(hex, NULL, 16))) break;
+-                src += 2;
+-            }
+-            else *dst++ = *src;
+-        }
+-        if (*src) continue;
+-        *dst = 0;
+-        if (!(local = translate_file(path, FALSE))) continue;
+-        if (!ntdll_get_dos_file_name(local, &dos, FILE_OPEN))
+-        {
+-            bytes = (wcslen(dos) + 1) * sizeof(WCHAR);
+-            if (len + bytes <= 8*1024*1024 && (tmp = realloc(drop, len + bytes + sizeof(WCHAR))))
+-            {
+-                drop = tmp;
+-                memcpy((char *)drop + len, dos, bytes);
+-                len += bytes;
+-            }
+-        }
+-        free(dos);
+-        free(local);
+-    }
+-    free(copy);
+-    if (!drop) return NULL;
+-    memset(drop, 0, sizeof(*drop));
+-    drop->pFiles = sizeof(*drop);
+-    drop->fWide = TRUE;
+-    memset((char *)drop + len, 0, sizeof(WCHAR));
+-    *ret_size = len + sizeof(WCHAR);
+-    return drop;
++    return import_shared_files(data, size, ret_size);
+ }
+ 
+ /* Accept only packed, uncompressed 24/32-bit DIBs. The Win32 clipboard
+diff --git a/dlls/winex11.drv/clipboard.c b/dlls/winex11.drv/clipboard.c
+--- a/dlls/winex11.drv/clipboard.c
++++ b/dlls/winex11.drv/clipboard.c
+@@ -1080,6 +1080,12 @@
+  */
+ static void *import_text_uri_list( Atom type, const void *data, size_t size, size_t *ret_size )
+ {
++    if (getenv( "TRANSOM_SHARED" ))
++    {
++        /* An X property may include a terminating NUL. Reject embedded NULs. */
++        if (size && !((const char *)data)[size - 1]) size--;
++        return import_shared_files( data, size, ret_size );
++    }
+     return uri_list_to_drop_files( data, size, ret_size );
+ }
+ 
+@@ -1502,6 +1508,7 @@
+     const WCHAR *ptr;
+     WCHAR *unicode_data = NULL;
+     DROPFILES *drop_files = data;
++    BOOL shared = getenv( "TRANSOM_SHARED" ) != NULL;
+ 
+     if (!drop_files->fWide)
+     {
+@@ -1532,6 +1539,12 @@
+ 
+         if (status) goto failed;
+         ptr += lstrlenW( ptr ) + 1;
++        if (shared)
++        {
++            char *host = translate_file( unixFilename, TRUE );
++            free( unixFilename );
++            if (!(unixFilename = host)) continue;
++        }
+ 
+         uriSize = 8 + /* file:/// */
+                 3 * (lstrlenA(unixFilename) - 1) + /* "%xy" per char except first '/' */
+@@ -1565,6 +1578,7 @@
+         textUriList[next++] = '\n';
+         free( unixFilename );
+     }
++    if (shared && !next) goto failed;
+     put_property( display, win, prop, target, 8, textUriList, next );
+     free( textUriList );
+     return TRUE;

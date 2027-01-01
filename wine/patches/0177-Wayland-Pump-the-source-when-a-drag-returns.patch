@@ -1,0 +1,169 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Service the drag source while receiving a returning drop
+
+A drag that leaves the application and returns to its original thread
+can block the sender inside its own drop handler. Pump the nonblocking
+source queue while reading. Keep the existing copy limits, idle and total
+deadlines. Leave finalization to the OLE loop. Detach the listener data
+before handing an offer over to the target thread.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -107,15 +107,20 @@
+     return (LONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+ }
+ 
+-static BOOL transfer_ready(int fd, int events, LONGLONG deadline)
++static BOOL pump_drop_source(void);
++
++static BOOL transfer_ready(int fd, int events, LONGLONG deadline, BOOL drop)
+ {
+     struct pollfd pfd = {fd, events};
+-    LONGLONG left;
++    LONGLONG left, idle_deadline = monotonic_ms() + 5000;
+     int ret;
+ 
++    deadline = min(deadline, idle_deadline);
+     while ((left = deadline - monotonic_ms()) > 0)
+     {
+-        ret = poll(&pfd, 1, min(left, 5000));
++        BOOL local = drop && pump_drop_source();
++        ret = poll(&pfd, 1, local ? min(left, 10) : left);
++        if (!ret && local) continue;
+         if (ret < 0 && errno == EINTR) continue;
+         /* POLLHUP after the final bytes lets read() report EOF. */
+         return ret > 0 && !(pfd.revents & (POLLNVAL | POLLERR));
+@@ -131,7 +136,7 @@
+     LONGLONG deadline = monotonic_ms() + 15000;
+ 
+     if (count > TRANSFER_LIMIT || flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK)) return;
+-    while (nwritten < count && transfer_ready(fd, POLLOUT, deadline))
++    while (nwritten < count && transfer_ready(fd, POLLOUT, deadline, FALSE))
+     {
+         ret = write(fd, (const char*)buf + nwritten, count - nwritten);
+         if (!ret || (ret < 0 && errno != EINTR && errno != EAGAIN)) break;
+@@ -146,7 +151,7 @@
+     }
+ }
+ 
+-static void *read_all(int fd, size_t *size_out)
++static void *read_all(int fd, size_t *size_out, BOOL drop)
+ {
+     LONGLONG deadline = monotonic_ms() + 15000;
+     size_t buffer_size = 4096;
+@@ -162,7 +167,7 @@
+ 
+     do
+     {
+-        if (!transfer_ready(fd, POLLIN, deadline) || total > TRANSFER_LIMIT) goto failed;
++        if (!transfer_ready(fd, POLLIN, deadline, drop) || total > TRANSFER_LIMIT) goto failed;
+         nread = read(fd, buffer + total, buffer_size - total);
+         if (nread == -1 && errno == EINTR) continue;
+         if (nread == -1)
+@@ -562,19 +567,19 @@
+ 
+ static void data_offer_offer(void *data, struct wl_data_offer *wl_data_offer, const char *type)
+ {
+-    data_control_offer_offer(data, NULL, type);
++    if (data) data_control_offer_offer(data, NULL, type);
+ }
+ 
+ static void data_offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
+ {
+     struct wayland_data_offer *data_offer = data;
+-    data_offer->source_actions = actions;
++    if (data_offer) data_offer->source_actions = actions;
+ }
+ 
+ static void data_offer_action(void *data, struct wl_data_offer *offer, uint32_t action)
+ {
+     struct wayland_data_offer *data_offer = data;
+-    data_offer->action = action;
++    if (data_offer) data_offer->action = action;
+ }
+ 
+ static const struct wl_data_offer_listener data_offer_listener =
+@@ -667,7 +672,7 @@
+     size_t size;
+     void *data, *ret;
+ 
+-    if (!(data = read_all(fd, &size))) return NULL;
++    if (!(data = read_all(fd, &size, drop != NULL))) return NULL;
+     /* Complete a negotiated COPY once the pipe has been read, even if
+      * conversion or the Windows target subsequently rejects the payload. */
+     if (drop && wl_data_offer_get_version(drop) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
+@@ -970,6 +975,9 @@
+         {
+             /* Ending the offer here can cancel the source before it writes
+              * the data. Transfer ownership to the window message instead. */
++            /* The window thread now owns the offer. Detach our listener
++             * data before posting so a late event cannot use freed state. */
++            wl_data_offer_set_user_data(drag.offer->wl_data_offer, NULL);
+             drop_offer = drag.offer;
+             drag.offer = NULL;
+             if (!NtUserPostMessage(drop_target, WM_WAYLAND_DROP, 0, 0))
+@@ -1421,6 +1429,40 @@
+     return started;
+ }
+ 
++/* Caller holds outgoing_mutex. Leave completion to the OLE drag loop. */
++static void outgoing_dispatch(BOOL cancel)
++{
++    if (cancel || wl_display_dispatch_queue_pending(process_wayland.wl_display, outgoing.queue) < 0)
++        outgoing.cancelled = TRUE;
++    if (outgoing.fd >= 0 && !outgoing.cancelled)
++    {
++        ssize_t sent = write(outgoing.fd, (char *)outgoing.bytes + outgoing.offset, outgoing.len - outgoing.offset);
++        if (sent > 0) outgoing.offset += sent;
++        if (outgoing.offset == outgoing.len)
++        {
++            close(outgoing.fd);
++            outgoing.fd = -1;
++            outgoing.sent = TRUE;
++        }
++        else if (sent < 0 && errno != EAGAIN && errno != EINTR)
++            outgoing.cancelled = TRUE;
++    }
++}
++
++/* A drop back onto the same client may run inside the source thread's
++ * DoDragDrop loop. Service the nonblocking sender while reading its pipe,
++ * including when the payload exceeds the pipe capacity. */
++static BOOL pump_drop_source(void)
++{
++    BOOL active;
++
++    pthread_mutex_lock(&outgoing_mutex);
++    active = outgoing.source && !outgoing.cancelled && !outgoing.sent;
++    if (active) outgoing_dispatch(FALSE);
++    pthread_mutex_unlock(&outgoing_mutex);
++    return active;
++}
++
+ static int outgoing_poll(BOOL cancel)
+ {
+     HWND hwnd;
+@@ -1428,21 +1470,7 @@
+     BOOL copied;
+ 
+     if (!outgoing.source) return 0;
+-    if (cancel || wl_display_dispatch_queue_pending(process_wayland.wl_display, outgoing.queue) < 0)
+-        outgoing.cancelled = TRUE;
+-    if (outgoing.fd >= 0 && !outgoing.cancelled)
+-    {
+-        ssize_t sent = write(outgoing.fd, (char *)outgoing.bytes + outgoing.offset, outgoing.len - outgoing.offset);
+-        if (sent > 0) outgoing.offset += sent;
+-        if (outgoing.offset == outgoing.len)
+-        {
+-            close(outgoing.fd);
+-            outgoing.fd = -1;
+-            outgoing.sent = TRUE;
+-        }
+-        else if (sent < 0 && errno != EAGAIN && errno != EINTR)
+-            outgoing.cancelled = TRUE;
+-    }
++    outgoing_dispatch(cancel);
+     if (!outgoing.cancelled && (!outgoing.finished || outgoing.fd >= 0)) return 1;
+     copied = !outgoing.cancelled && outgoing.sent;
+     hwnd = outgoing.hwnd;

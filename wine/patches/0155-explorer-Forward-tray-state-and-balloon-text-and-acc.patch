@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Transom contributors <transom@example.invalid>
+Date: Sat, 26 Dec 2026 15:24:57 +0000
+Subject: [PATCH] explorer: Forward tray state and balloon text and accept host
+ tray actions
+
+
+diff --git a/programs/explorer/explorer.c b/programs/explorer/explorer.c
+index 185414417c90807d50ecdb0b7a545e866ae342d6..bc80fd48305d198097cb28ee3435909ed14d7bbc 100644
+--- a/programs/explorer/explorer.c
++++ b/programs/explorer/explorer.c
+@@ -921,6 +921,12 @@ int WINAPI wWinMain(HINSTANCE hinstance,
+     HRESULT hres;
+     INITCOMMONCONTROLSEX init_info;
+ 
++    if (!lstrcmpW(cmdline, L"/transom-activate") || !lstrcmpW(cmdline, L"/transom-context"))
++    {
++        HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
++        if (tray) PostMessageW(tray, WM_APP + 119, !lstrcmpW(cmdline, L"/transom-context"), 0);
++        return !tray;
++    }
+     memset(&parameters,0,sizeof(parameters));
+     explorer_hInstance = hinstance;
+     parse_command_line(cmdline,&parameters);
+diff --git a/programs/explorer/systray.c b/programs/explorer/systray.c
+index d662f2168e70954828c390f20e27c2ee95a0c073..76d7388254ff1871fcc14fcf0bf31d216826c88a 100644
+--- a/programs/explorer/systray.c
++++ b/programs/explorer/systray.c
+@@ -685,6 +685,49 @@ static void hide_icon(struct icon *icon)
+     update_tooltip_position( icon );
+ }
+ 
++/* The launcher reads fixed-size snapshots from the private app directory.
++ * Only clicks on the app-level host item are sent back to the first icon. */
++static BOOL write_snapshot(const WCHAR *var, const void *buffer, DWORD size)
++{
++    WCHAR name[1024];
++    HANDLE file;
++    DWORD written, len = GetEnvironmentVariableW(var, name, ARRAY_SIZE(name));
++    BOOL ok;
++
++    if (!len || len >= ARRAY_SIZE(name)) return FALSE;
++    file = CreateFileW(name, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, 0);
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    ok = WriteFile(file, buffer, size, &written, NULL);
++    CloseHandle(file);
++    return ok && written == size;
++}
++
++static struct icon *primary_icon(void)
++{
++    struct icon *icon;
++    LIST_FOR_EACH_ENTRY(icon, &icon_list, struct icon, entry)
++        if (!(icon->state & NIS_HIDDEN)) return icon;
++    return NULL;
++}
++
++static void tray_snapshot(void)
++{
++    struct icon *icon = primary_icon();
++    WCHAR title[129] = {0};
++    title[0] = !!icon;
++    if (icon) lstrcpynW(title + 1, icon->tiptext, ARRAY_SIZE(title) - 1);
++    write_snapshot(L"TRANSOM_TRAY", title, sizeof(title));
++}
++
++static BOOL send_notice(struct icon *icon)
++{
++    WCHAR message[320] = {0};
++    if (!*icon->info_text) return FALSE;
++    lstrcpynW(message, icon->info_title, 64);
++    lstrcpynW(message + 64, icon->info_text, 256);
++    return write_snapshot(L"TRANSOM_NOTICE", message, sizeof(message));
++}
++
+ /* Modifies an existing icon record */
+ static BOOL modify_icon( struct icon *icon, NOTIFYICONDATAW *nid )
+ {
+@@ -735,8 +778,10 @@ static BOOL modify_icon( struct icon *icon, NOTIFYICONDATAW *nid )
+         if (icon->info_icon) DestroyIcon( icon->info_icon );
+         icon->info_icon = CopyIcon( nid->hBalloonIcon );
+ 
++        if (send_notice(icon)) icon->info_text[0] = 0;
+         update_balloon( icon );
+     }
++    tray_snapshot();
+     if (icon->state & NIS_HIDDEN) hide_icon( icon );
+     else show_icon( icon );
+     return TRUE;
+@@ -780,6 +825,7 @@ static BOOL delete_icon( struct icon *icon )
+ {
+     hide_icon( icon );
+     list_remove( &icon->entry );
++    tray_snapshot();
+     DestroyWindow( icon->tooltip );
+     DestroyWindow( icon->window );
+     DestroyIcon( icon->image );
+@@ -1101,6 +1147,14 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
+ {
+     switch (msg)
+     {
++    case WM_APP + 119:
++    {
++        struct icon *icon = primary_icon();
++        if (!icon) return 0;
++        PostMessageW(icon->window, wparam ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, 0, 0);
++        PostMessageW(icon->window, wparam ? WM_RBUTTONUP : WM_LBUTTONUP, 0, 0);
++        return 0;
++    }
+     case WM_COPYDATA:
+         return handle_incoming((HWND)wparam, (COPYDATASTRUCT *)lparam);
+ 

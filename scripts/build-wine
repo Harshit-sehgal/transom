@@ -68,6 +68,13 @@ fi
   [ -f "$work/build/Makefile" ] ||
     run ../src/configure --prefix=/opt/transom --enable-archs=x86_64,i386 --disable-tests \
       'CC=ccache gcc' 'x86_64_CC=ccache x86_64-w64-mingw32-gcc' 'i386_CC=ccache i686-w64-mingw32-gcc'
+  # Missing font metrics can crash WinMerge and prevent Writer from opening.
+  for feature in FREETYPE FONTCONFIG; do
+    grep -q "^#define SONAME_LIB$feature " "$work/build/include/config.h" || {
+      echo "build-wine: Wine was configured without $feature" >&2
+      exit 1
+    }
+  done
   run make -j"$cpus"
   run make install DESTDIR=/w/stage
 } 2>&1 | tee "$work/logs/build.log" | tail -n 5
@@ -117,7 +124,24 @@ glibc=$(run bash -c 'for f in /w/stage/opt/transom/bin/* /w/stage/opt/transom/li
   echo "mono_version=$MONO_VERSION"
   echo "glibc_min=$glibc"
   echo "arch=x86_64"
+  echo "desktop_api=2"
+  echo "native_picker=1"
+  echo "window_identity=1"
+  echo "graphics=1"
+  echo "wayland=1"
+  echo "wayland_drag=1"
+  echo "x11_drag=1"
+  echo "monitor_dpi=1"
+  echo "picker_parent=1"
+  echo "picker_multi=1"
+  echo "custom_frame=1"
+  echo "appearance=1"
+  echo "activation=1"
+  echo "clipboard=1"
+  echo "bitmap_clipboard=1"
+  echo "desktop_tray=1"
 } > "$rt/BUILD-INFO"
+python3 -I -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1]); import runtimes; print("build_id=" + runtimes.digest(pathlib.Path(sys.argv[2])))' "$here/lib" "$rt" >> "$rt/BUILD-INFO"
 
 mv "$rt" "$out"
 rm -rf "$work/stage"

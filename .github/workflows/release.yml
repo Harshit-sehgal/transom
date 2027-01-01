@@ -1,7 +1,6 @@
 name: release
 
-# A tag such as v0.1.0 builds the patched Wine and the launcher and attaches them, with SHA256SUMS,
-# to a DRAFT release. Publishing the draft is a manual step.
+# Only tags can create drafts. Build and verification never get write access.
 on:
   push:
     tags: ['v*']
@@ -9,24 +8,49 @@ on:
 permissions: {}
 
 jobs:
-  release:
+  candidate:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/candidate.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  attest:
+    needs: candidate
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.archive_id }}
+          merge-multiple: true
+          path: dist
+      - name: Verify exact tested assets
+        run: cd dist && sha256sum --strict -c SHA256SUMS
+      - name: Sign provenance for the installer, manifest, archives and reports
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: 'dist/*'
+
+  release:
+    needs: [candidate, attest]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      # actions/checkout v6.1.0
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
-          persist-credentials: false
-      - name: Build the runtime
-        run: scripts/build-wine --work "$RUNNER_TEMP/build" --cpus "$(nproc)" --mem 14g
-      - name: Pack the release files
+          artifact-ids: ${{ needs.candidate.outputs.archive_id }}
+          merge-multiple: true
+          path: dist
+      - name: Verify exact tested assets
+        run: cd dist && sha256sum --strict -c SHA256SUMS
+      - name: Attach to a draft release
         env:
           TAG: ${{ github.ref_name }}
-        run: scripts/make-release "${TAG#v}" --runtime "$RUNNER_TEMP/build/runtime" --out "$RUNNER_TEMP/dist"
-      - name: Attach them to a draft release
-        env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --draft --verify-tag --title "Transom ${TAG#v}" --generate-notes "$RUNNER_TEMP"/dist/*
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$TAG" --draft --verify-tag --title "Transom ${TAG#v}" --generate-notes dist/*

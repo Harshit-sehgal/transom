@@ -1,0 +1,62 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] combase: Marshal a local server before registering its class
+
+A failed marshal used to return an error after assigning a cookie,
+retaining the factory and adding it to the class list. A retry could
+then fail with CO_E_OBJISREG. During first-run Explorer shutdown Wine
+also tried to revoke that nonexistent registration through RpcSs.
+
+Prepare the stream before taking a reference or publishing the class.
+On failure keep the caller's cookie at zero and free the pending entry.
+The actual RPC registration still follows publication as before.
+
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -3200,6 +3200,7 @@
+     static LONG next_cookie;
+ 
+     struct registered_class *newclass;
++    IStream *marshal_stream = NULL;
+     IUnknown *found_object;
+     struct apartment *apt;
+     HRESULT hr = S_OK;
+@@ -3250,6 +3251,18 @@
+         return E_OUTOFMEMORY;
+     }
+ 
++    /* A failed marshal must not publish a class or schedule a revoke. */
++    if (clscontext & CLSCTX_LOCAL_SERVER)
++    {
++        hr = apartment_get_local_server_stream(apt, &marshal_stream);
++        if (FAILED(hr))
++        {
++            free(newclass);
++            apartment_release(apt);
++            return hr;
++        }
++    }
++
+     newclass->clsid = *rclsid;
+     newclass->apartment_id = apt->oxid;
+     newclass->clscontext = clscontext;
+@@ -3267,17 +3280,8 @@
+ 
+     *cookie = newclass->cookie;
+ 
+-    if (clscontext & CLSCTX_LOCAL_SERVER)
+-    {
+-        IStream *marshal_stream;
+-
+-        hr = apartment_get_local_server_stream(apt, &marshal_stream);
+-        if(FAILED(hr))
+-        {
+-            apartment_release(apt);
+-            return hr;
+-        }
+-
++    if (marshal_stream)
++    {
+         hr = rpc_register_local_server(&newclass->clsid, marshal_stream, flags, &newclass->rpcss_cookie);
+         IStream_Release(marshal_stream);
+     }

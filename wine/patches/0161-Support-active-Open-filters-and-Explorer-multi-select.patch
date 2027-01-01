@@ -1,0 +1,153 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] comdlg32: Allow selected Open filters and Explorer multi-select through the portal
+
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index b0e76eb..9c22a3b 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -4135,6 +4135,66 @@ static BOOL BrowseSelectedFolder(HWND hwnd)
+   return bBrowseSelFolder;
+ }
+ 
++/* Explorer multi-select uses a single directory, followed by the individual
++ * names and an extra NUL. Never guess a common folder for unrelated grants. */
++static HRESULT portal_multi(OPENFILENAMEW *ofn, BOOL ansi, struct picker *packet)
++{
++    OPENFILENAMEA *a = (OPENFILENAMEA *)ofn;
++    WCHAR *path, *name, *packed;
++    UINT prefix = PathFindFileNameW(packet->text) - packet->text;
++    UINT offset = prefix == 3 ? 4 : prefix; /* keep the root's trailing slash */
++    UINT used = offset, size, count;
++    HRESULT hr = E_FAIL;
++
++    if (!(packed = malloc(sizeof(packet->text))))
++    {
++        COMDLG32_SetCommDlgExtendedError(CDERR_MEMALLOCFAILURE);
++        return E_FAIL;
++    }
++    if (prefix < 3 || packet->text[prefix-1] != '\\') goto invalid;
++    memcpy(packed, packet->text, (offset - 1) * sizeof(WCHAR));
++    packed[offset - 1] = 0;
++    for (path = packet->text; *path; path += wcslen(path) + 1)
++    {
++        name = PathFindFileNameW(path);
++        if (!*name || name - path != prefix || wcsncmp(path, packet->text, prefix)) goto invalid;
++        count = wcslen(name) + 1;
++        if (used + count >= ARRAY_SIZE(packet->text)) goto invalid;
++        memcpy(packed + used, name, count * sizeof(WCHAR));
++        used += count;
++    }
++    packed[used++] = 0;
++    size = ansi ? WideCharToMultiByte(CP_ACP, 0, packed, used, NULL, 0, NULL, NULL) : used;
++    if (!size || size > 0xffff) goto invalid;
++    if (size > ofn->nMaxFile)
++    {
++        if (!ansi || ofn->nMaxFile >= 2) *ofn->lpstrFile = size;
++        COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
++        goto done;
++    }
++    if (ansi)
++    {
++        if (!WideCharToMultiByte(CP_ACP, 0, packed, used, a->lpstrFile, size, NULL, NULL) ||
++            MultiByteToWideChar(CP_ACP, 0, a->lpstrFile, size, packet->text, ARRAY_SIZE(packet->text)) != used ||
++            memcmp(packet->text, packed, used * sizeof(WCHAR)))
++        {
++            a->lpstrFile[0] = 0;
++            goto invalid;
++        }
++        offset = strlen(a->lpstrFile) + 1;
++    }
++    else memcpy(ofn->lpstrFile, packed, size * sizeof(WCHAR));
++    ofn->nFileOffset = offset;
++    ofn->nFileExtension = 0;
++    hr = S_OK;
++    goto done;
++invalid:
++    COMDLG32_SetCommDlgExtendedError(FNERR_INVALIDFILENAME);
++done:
++    free(packed);
++    return hr;
++}
++
+ static HRESULT portal_legacy(OPENFILENAMEW *ofn, BOOL ansi, BOOL save)
+ {
+     OPENFILENAMEA *a = (OPENFILENAMEA *)ofn;
+@@ -4145,15 +4205,18 @@ static HRESULT portal_legacy(OPENFILENAMEW *ofn, BOOL ansi, BOOL save)
+     WCHAR *title, *ext;
+     HRESULT hr;
+     DWORD size, index = ofn->nFilterIndex ? ofn->nFilterIndex : 1;
++    BOOL multi = !!(ofn->Flags & OFN_ALLOWMULTISELECT);
+ 
+     if (!GetEnvironmentVariableW(L"TRANSOM_PICKER", NULL, 0) ||
+-        !ofn->lpstrFile || !ofn->nMaxFile ||
++        !ofn->lpstrFile || !ofn->nMaxFile || ofn->lpstrCustomFilter ||
++        (multi && (save || !(ofn->Flags & OFN_EXPLORER) ||
++                   !GetEnvironmentVariableW(L"TRANSOM_PICKER_MULTI", NULL, 0))) ||
+         (ofn->Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE |
+-                       OFN_ALLOWMULTISELECT | OFN_NOVALIDATE)))
++                       OFN_ENABLEINCLUDENOTIFY | OFN_NOVALIDATE)))
+         return E_NOTIMPL;
+     if (ansi)
+     {
+-        if (filter && *filter && filter[strlen(filter)+1+strlen(filter+strlen(filter)+1)+1]) return E_NOTIMPL;
++        if (save && filter && *filter && filter[strlen(filter)+1+strlen(filter+strlen(filter)+1)+1]) return E_NOTIMPL;
+         if (a->lpstrDefExt)
+         {
+             if (!MultiByteToWideChar(CP_ACP, 0, a->lpstrDefExt, -1, suffix, ARRAY_SIZE(suffix))) return E_NOTIMPL;
+@@ -4167,14 +4230,15 @@ static HRESULT portal_legacy(OPENFILENAMEW *ofn, BOOL ansi, BOOL save)
+     }
+     else
+     {
+-        if (pattern && *pattern && pattern[wcslen(pattern)+1+wcslen(pattern+wcslen(pattern)+1)+1]) return E_NOTIMPL;
++        if (save && pattern && *pattern && pattern[wcslen(pattern)+1+wcslen(pattern+wcslen(pattern)+1)+1]) return E_NOTIMPL;
+         while (pattern && *pattern && --index) { pattern += wcslen(pattern)+1; pattern += wcslen(pattern)+1; }
+         if (pattern && *pattern) pattern += wcslen(pattern)+1;
+     }
+     COMDLG32_SetCommDlgExtendedError(0);
+-    hr = portal_show(ofn->hwndOwner, save, ansi ? name : ofn->lpstrFile, pattern, defext, &packet);
++    hr = portal_show(ofn->hwndOwner, multi ? 18 : save, ansi ? name : ofn->lpstrFile, pattern, defext, &packet);
+     if (hr == E_FAIL) COMDLG32_SetCommDlgExtendedError(CDERR_DIALOGFAILURE);
+     if (hr != S_OK) return hr;
++    if (multi && packet.text[wcslen(packet.text)+1]) return portal_multi(ofn, ansi, &packet);
+     size = ansi ? WideCharToMultiByte(CP_ACP, 0, packet.text, -1, NULL, 0, NULL, NULL) : wcslen(packet.text)+1;
+     if (size > ofn->nMaxFile)
+     {
+@@ -4208,6 +4272,11 @@ static HRESULT portal_legacy(OPENFILENAMEW *ofn, BOOL ansi, BOOL save)
+         if (ofn->lpstrFileTitle && ofn->nMaxFileTitle)
+             lstrcpynW(ofn->lpstrFileTitle, title, ofn->nMaxFileTitle);
+     }
++    if (multi && size < ofn->nMaxFile)
++    {
++        if (ansi) a->lpstrFile[size] = 0;
++        else ofn->lpstrFile[size] = 0;
++    }
+     return S_OK;
+ }
+ 
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index f9177d4..6d48b17 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -2541,7 +2541,9 @@ static HRESULT portal_items(FileDialogImpl *This, HWND owner)
+     if (This->options & FOS_ALLOWMULTISELECT) flags |= 2;
+     if (This->options & FOS_PICKFOLDERS) flags |= 4;
+     if ((flags & 1) && flags != 1) return E_NOTIMPL;
+-    if (This->filterspec_count > 1 || (This->options & FOS_STRICTFILETYPES)) return E_NOTIMPL;
++    /* Open can use the active filter plus All files. Save still needs
++     * Wine when changing the active type determines the extension. */
++    if (((flags & 1) && This->filterspec_count > 1) || (This->options & FOS_STRICTFILETYPES)) return E_NOTIMPL;
+     hr = portal_show(owner, flags, This->set_filename, spec, This->default_ext, &packet);
+     if (hr != S_OK) return hr;
+     for (path = packet.text; *path; path += wcslen(path)+1) count++;
+diff --git a/dlls/comdlg32/portal.c b/dlls/comdlg32/portal.c
+index 59af374..4c6e031 100644
+--- a/dlls/comdlg32/portal.c
++++ b/dlls/comdlg32/portal.c
+@@ -34,6 +34,7 @@ HRESULT portal_show(HWND owner, UINT flags, const WCHAR *name, const WCHAR *patt
+         lstrcatW(p->text, ext);
+     }
+     len = lstrlenW(p->text) + 1;
++    if (patterns && lstrlenW(patterns) >= 4094 - len) return E_NOTIMPL;
+     lstrcpynW(p->text + len, patterns ? patterns : L"", 4094 - len);
+     /* Extend only when the host understands the third field and the
+      * entire request fits in one packet. Never truncate the filters. */

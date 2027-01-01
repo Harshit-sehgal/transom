@@ -1,0 +1,88 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Offer supported clipboard MIME aliases
+
+A GTK client requesting application/rtf could not read Wine rich text
+because only the first MIME name for the Windows format was offered.
+Advertise each supported name and release temporary normalized strings
+when exporting a selection or failing to record a type.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -72,7 +72,7 @@
+ 
+ /* Normalize the MIME type string by skipping inconsequential characters,
+  * such as spaces and double quotes, and convert to lower case. */
+-static const char *normalize_mime_type(const char *mime_type)
++static char *normalize_mime_type(const char *mime_type)
+ {
+     char *new_mime_type;
+     const char *cur_read;
+@@ -615,13 +615,14 @@
+                                      const char *mime_type, int32_t fd)
+ {
+     struct data_device_format *format;
+-    const char *normalized;
++    char *normalized;
+ 
+     if ((normalized = normalize_mime_type(mime_type)) &&
+         (format = data_device_format_for_mime_type(normalized)))
+     {
+         wayland_data_source_export(format, fd);
+     }
++    free(normalized);
+     close(fd);
+ }
+ 
+@@ -652,14 +653,12 @@
+                                      const char *type)
+ {
+     struct wayland_data_offer *data_offer = data;
+-    const char *normalized;
+-    const char **p;
+-
+-    if ((normalized = normalize_mime_type(type)) &&
+-        (p = wl_array_add(&data_offer->types, sizeof *p)))
+-    {
+-        *p = normalized;
+-    }
++    char *normalized;
++    char **p;
++
++    if (!(normalized = normalize_mime_type(type))) return;
++    if ((p = wl_array_add(&data_offer->types, sizeof *p))) *p = normalized;
++    else free(normalized);
+ }
+ 
+ static const struct zwlr_data_control_offer_v1_listener data_control_offer_listener =
+@@ -903,13 +902,14 @@
+                              const char *mime_type, int32_t fd)
+ {
+     struct data_device_format *format;
+-    const char *normalized;
++    char *normalized;
+ 
+     if ((normalized = normalize_mime_type(mime_type)) &&
+         (format = data_device_format_for_mime_type(normalized)))
+     {
+         wayland_data_source_export(format, fd);
+     }
++    free(normalized);
+     close(fd);
+ }
+ 
+@@ -1227,10 +1227,10 @@
+ 
+     for (i = 0; i < formats_size; ++i)
+     {
+-        struct data_device_format *format =
+-            data_device_format_for_clipboard_format(formats[i], NULL);
+-        if (format)
+-        {
++        struct data_device_format *format;
++        for (format = supported_formats; format->mime_type; ++format)
++        {
++            if (format->clipboard_format != formats[i]) continue;
+             TRACE("offering mime=%s for format=%u\n", format->mime_type, formats[i]);
+             if (wl_source) wl_data_source_offer(wl_source, format->mime_type);
+             else zwlr_data_control_source_v1_offer(zwlr_source, format->mime_type);

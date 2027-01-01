@@ -1,0 +1,270 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Receive copy drops alongside data control
+
+KWin handles the clipboard through data control in the desktop process.
+A GTK drop still has to reach the connection that owns the target surface.
+Keep a core device for those events and leave selections to data control.
+Negotiate only copies on version 3 and finish after reading the payload
+so the source can release the drag and start the next one.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -55,12 +55,10 @@
+ 
+ struct wayland_data_offer
+ {
+-    union
+-    {
+-        struct zwlr_data_control_offer_v1 *zwlr_data_control_offer_v1;
+-        struct wl_data_offer *wl_data_offer;
+-    };
++    struct zwlr_data_control_offer_v1 *zwlr_data_control_offer_v1;
++    struct wl_data_offer *wl_data_offer;
+     struct wl_array types;
++    uint32_t source_actions, action;
+ };
+ 
+ static HWND clipboard_hwnd;
+@@ -671,23 +669,39 @@
+     data_control_offer_offer(data, NULL, type);
+ }
+ 
++static void data_offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
++{
++    struct wayland_data_offer *data_offer = data;
++    data_offer->source_actions = actions;
++}
++
++static void data_offer_action(void *data, struct wl_data_offer *offer, uint32_t action)
++{
++    struct wayland_data_offer *data_offer = data;
++    data_offer->action = action;
++}
++
+ static const struct wl_data_offer_listener data_offer_listener =
+ {
+     data_offer_offer,
++    data_offer_source_actions,
++    data_offer_action,
+ };
+ 
+-static void wayland_data_offer_create(void *offer_proxy)
++static void wayland_data_offer_create(void *offer_proxy, BOOL control)
+ {
+     struct wayland_data_offer *data_offer;
+ 
+     if (!(data_offer = calloc(1, sizeof(*data_offer))))
+     {
+         ERR("Failed to allocate memory for data offer\n");
++        if (control) zwlr_data_control_offer_v1_destroy(offer_proxy);
++        else wl_data_offer_destroy(offer_proxy);
+         return;
+     }
+ 
+     wl_array_init(&data_offer->types);
+-    if (process_wayland.zwlr_data_control_manager_v1)
++    if (control)
+     {
+         data_offer->zwlr_data_control_offer_v1 = offer_proxy;
+         zwlr_data_control_offer_v1_add_listener(data_offer->zwlr_data_control_offer_v1,
+@@ -706,7 +720,7 @@
+ {
+     char **p;
+ 
+-    if (process_wayland.zwlr_data_control_manager_v1)
++    if (data_offer->zwlr_data_control_offer_v1)
+         zwlr_data_control_offer_v1_destroy(data_offer->zwlr_data_control_offer_v1);
+     else
+         wl_data_offer_destroy(data_offer->wl_data_offer);
+@@ -734,7 +748,7 @@
+         fcntl(data_pipe[1], F_SETFD, FD_CLOEXEC);
+     }
+ 
+-    if (process_wayland.zwlr_data_control_manager_v1)
++    if (data_offer->zwlr_data_control_offer_v1)
+     {
+         zwlr_data_control_offer_v1_receive(data_offer->zwlr_data_control_offer_v1,
+                                            mime_type, data_pipe[1]);
+@@ -751,12 +765,17 @@
+     return data_pipe[0];
+ }
+ 
+-static void *import_format(int fd, struct data_device_format *format, size_t *ret_size)
++static void *import_format(int fd, struct data_device_format *format, size_t *ret_size,
++                           struct wl_data_offer *drop)
+ {
+     size_t size;
+     void *data, *ret;
+ 
+     if (!(data = read_all(fd, &size))) return NULL;
++    /* Complete a negotiated COPY once the pipe has been read, even if
++     * conversion or the Windows target subsequently rejects the payload. */
++    if (drop && wl_data_offer_get_version(drop) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
++        wl_data_offer_finish(drop);
+     ret = format->import(data, size, ret_size);
+     if (ret != data) free(data);
+     return ret;
+@@ -792,7 +811,7 @@
+     struct zwlr_data_control_device_v1 *zwlr_data_control_device_v1,
+     struct zwlr_data_control_offer_v1 *zwlr_data_control_offer_v1)
+ {
+-    wayland_data_offer_create(zwlr_data_control_offer_v1);
++    wayland_data_offer_create(zwlr_data_control_offer_v1, TRUE);
+ }
+ 
+ static void handle_selection(struct wayland_data_device *data_device,
+@@ -955,10 +974,10 @@
+ static void data_device_data_offer(void *data, struct wl_data_device *wl_data_device,
+                                    struct wl_data_offer *wl_data_offer)
+ {
+-    wayland_data_offer_create(wl_data_offer);
+-}
+-
+-/* The core data-device protocol is bound at v2. Accept copies only.
++    wayland_data_offer_create(wl_data_offer, FALSE);
++}
++
++/* Accept copies only.
+  * Move the pipe to the target window thread so the compositor dispatch
+  * thread can keep servicing offers, input and window configuration. */
+ static struct
+@@ -1026,13 +1045,24 @@
+                 break;
+             }
+     }
++    if (wl_data_offer_get_version(offer) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION)
++    {
++        uint32_t action;
++        /* Some compositors treat an accepted MIME type alone as a drop.
++         * Refuse move-only offers explicitly so the source can cancel. */
++        if (drag.offer->source_actions && !(drag.offer->source_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY))
++            drag.format = NULL;
++        action = drag.format ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : 0;
++        wl_data_offer_set_actions(offer, action, action);
++    }
+     wl_data_offer_accept(offer, serial, drag.format ? drag.format->mime_type : NULL);
+     data_device_motion(data, device, 0, x, y);
+ }
+ 
+ static void data_device_drop(void *data, struct wl_data_device *device)
+ {
+-    if (drag.format)
++    if (drag.format && (wl_data_offer_get_version(drag.offer->wl_data_offer) < WL_DATA_OFFER_ACTION_SINCE_VERSION ||
++                        drag.offer->action == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY))
+     {
+         pthread_mutex_lock(&drop_lock);
+         discard_pending_drop();
+@@ -1077,7 +1107,7 @@
+     format = drop_format;
+     pthread_mutex_unlock(&drop_lock);
+     if (fd < 0) return;
+-    payload = import_format(fd, format, &size);
++    payload = import_format(fd, format, &size, offer->wl_data_offer);
+     close(fd);
+     wayland_data_offer_destroy(offer);
+     wl_display_flush(process_wayland.wl_display);
+@@ -1114,7 +1144,11 @@
+ static void data_device_selection(void *data, struct wl_data_device *wl_data_device,
+                                   struct wl_data_offer *wl_data_offer)
+ {
+-    handle_selection(data, wl_data_offer ? wl_data_offer_get_user_data(wl_data_offer) : NULL);
++    struct wayland_data_offer *offer = wl_data_offer ? wl_data_offer_get_user_data(wl_data_offer) : NULL;
++
++    /* Data-control already handles the clipboard in the desktop process. */
++    if (!process_wayland.zwlr_data_control_manager_v1) handle_selection(data, offer);
++    else if (offer) wayland_data_offer_destroy(offer);
+ }
+ 
+ static const struct wl_data_device_listener data_device_listener =
+@@ -1131,11 +1165,13 @@
+ {
+     struct wayland_data_device *data_device = &process_wayland.data_device;
+     struct data_device_format *format = supported_formats;
++    struct wl_data_device_manager *manager = process_wayland.drag_manager ?
++                                             process_wayland.drag_manager : process_wayland.wl_data_device_manager;
+ 
+     TRACE("\n");
+ 
+     pthread_mutex_lock(&data_device->mutex);
+-    if (process_wayland.zwlr_data_control_manager_v1)
++    if (process_wayland.zwlr_data_control_manager_v1 && clipboard_hwnd)
+     {
+         if (data_device->zwlr_data_control_device_v1)
+             zwlr_data_control_device_v1_destroy(data_device->zwlr_data_control_device_v1);
+@@ -1150,14 +1186,12 @@
+                 data_device);
+         }
+     }
+-    else if (process_wayland.wl_data_device_manager)
++    if (manager)
+     {
+         if (data_device->wl_data_device)
+             wl_data_device_release(data_device->wl_data_device);
+         data_device->wl_data_device =
+-            wl_data_device_manager_get_data_device(
+-                process_wayland.wl_data_device_manager,
+-                process_wayland.seat.wl_seat);
++            wl_data_device_manager_get_data_device(manager, process_wayland.seat.wl_seat);
+         if (data_device->wl_data_device)
+         {
+             wl_data_device_add_listener(data_device->wl_data_device,
+@@ -1307,7 +1341,7 @@
+     if (import_fd >= 0)
+     {
+         struct set_clipboard_params params = {0};
+-        if ((params.data = import_format(import_fd, format, &params.size)))
++        if ((params.data = import_format(import_fd, format, &params.size, NULL)))
+         {
+             NtUserSetClipboardData(format->clipboard_format, 0, &params);
+             free(params.data);
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -151,7 +151,9 @@
+         pthread_mutex_unlock(&seat->mutex);
+         if (process_wayland.zwp_text_input_manager_v3) wayland_text_input_init();
+         /* Recreate the data device for the new seat. */
+-        if (process_wayland.data_device.zwlr_data_control_device_v1 ||
++        if ((process_wayland.initialized && process_wayland.zwlr_data_control_manager_v1 &&
++             process_wayland.wl_data_device_manager) ||
++            process_wayland.data_device.zwlr_data_control_device_v1 ||
+             process_wayland.data_device.wl_data_device)
+         {
+             wayland_data_device_init();
+@@ -392,6 +394,12 @@
+     if (process_wayland.wp_color_manager_v1) color_management_init();
+     else WARN("Wayland compositor doesn't support wp_color_manager_v1 (color management will be broken)\n");
+ 
++    /* Data-control runs in the desktop clipboard process. Drops still
++     * need a core data device on the connection owning each surface. */
++    if (process_wayland.zwlr_data_control_manager_v1 && process_wayland.wl_data_device_manager &&
++        process_wayland.seat.wl_seat)
++        wayland_data_device_init();
++
+     process_wayland.initialized = TRUE;
+ 
+     return TRUE;
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -153,17 +153,17 @@
+ 
+ struct wayland_data_device
+ {
++    struct wl_data_device *wl_data_device;
++    struct zwlr_data_control_device_v1 *zwlr_data_control_device_v1;
+     union
+     {
+         struct
+         {
+-            struct zwlr_data_control_device_v1 *zwlr_data_control_device_v1;
+             struct zwlr_data_control_source_v1 *zwlr_data_control_source_v1;
+             struct zwlr_data_control_offer_v1 *clipboard_zwlr_data_control_offer_v1;
+         };
+         struct
+         {
+-            struct wl_data_device *wl_data_device;
+             struct wl_data_source *wl_data_source;
+             struct wl_data_offer *clipboard_wl_data_offer;
+         };
