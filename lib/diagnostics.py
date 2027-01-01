@@ -55,10 +55,14 @@ ADVICE = {
 }
 
 
-def record(app, rc, backend, log, timings):
+STOP_STAGES = ('', 'close', 'wineserver_kill', 'sigterm')
+
+
+def record(app, rc, backend, log, timings, *, stop=''):
     # The session lock is held until this atomic replacement is complete.
     try:
-        data = dict(failure=classify(log) if rc else '', backend=backend, timings_ms=timings)
+        data = dict(failure=classify(log) if rc else '', backend=backend, timings_ms=timings,
+                    exit_code=int(rc), stop=stop if isinstance(stop, str) and stop in STOP_STAGES else '')
         with tempfile.NamedTemporaryFile('w', dir=app.dir, delete=False) as out:
             json.dump(data, out)
         os.replace(out.name, app.dir / 'session-result.json')
@@ -85,7 +89,11 @@ def result(app, conf, issues):
     elif not isinstance(failure, str) or failure not in ADVICE:
         failure = ''
     timings = data.get('timings_ms')
+    exit_code = data.get('exit_code')
+    stop = data.get('stop')
     return dict(failure=failure, advice=ADVICE.get(failure, ''),
+                exit_code=exit_code if type(exit_code) is int else None,
+                stop=stop if isinstance(stop, str) and stop in STOP_STAGES else '',
                 timings_ms={k: v for k, v in timings.items() if k in ('configuration', 'preparation', 'sandbox_setup')
                             and type(v) is int and v >= 0} if isinstance(timings, dict) else {})
 
