@@ -1,9 +1,43 @@
-# Remember one Linux file
+# Open, remember or recover Linux files
 
 By default, opening a document grants access for that session. Use a remembered
 file when a Windows app needs the same document after restarting. A remembered
 document has a stable Windows path, so the app can keep it in its recent files.
 Transom never remembers a file automatically.
+
+## Choose access when opening a file
+
+Run a single host-side review with the following command. You can supply more
+than one path.
+
+    transom documents open editor "$HOME/Documents/notes.txt"
+
+To ask whenever **Open With** or `transom run` would share a new file, close
+the application and enable the per-app prompt. Disable the prompt to go back to
+ordinary single-session access.
+
+    transom permissions allow editor ask_documents
+    transom permissions deny editor ask_documents
+
+The prompt requires GTK 4 and PyGObject. It shows the application ID and the
+actual local files before launching or forwarding. A cancellation, timeout or
+missing dialog prevents the files from opening. Files already in Downloads or
+other permitted folders and existing remembered files keep their current rights.
+The Windows picker cannot request persistent access through this prompt.
+
+| Choice | Effect |
+| --- | --- |
+| Open once | Permit changes for this app session only. |
+| Remember read-only access | Use the file on future launches without allowing edits to it. |
+| Remember access to edit, replace or delete | Let the app change this document on future launches. |
+| Share the entire folder permanently | Requires a separate confirmation. Every file and subfolder becomes writable. |
+
+One decision covers all newly selected files. Persistent choices require a closed
+app and documents outside Downloads. The folder option is available only for a
+single new document with an eligible parent. A changed document, replaced file,
+new link or conflicting permission during approval cancels the affected request.
+An existing app session needs a working Documents portal to accept additional
+unshared documents. Close and reopen it if the portal is unavailable.
 
 ## Give an app access
 
@@ -78,3 +112,43 @@ available, but Linux may refuse an editor's attempt to rename a temporary file
 over the mount point. Use Save As in a dedicated writable share in that case.
 Read-only files always use a read-only bind. For folder permissions and Linux
 file-dialog options see [Desktop integration](DESKTOP.md).
+
+## Work safely without the Documents portal
+
+If an editor needs a temporary file and rename, close it and open a private
+working copy. Select a regular file outside the app's existing grants. This is
+also useful when you want to compare the edited result before replacing anything.
+
+    transom documents stage editor "$HOME/Documents/notes.txt"
+
+Save normally, then close the app. The command prints a unique working-copy ID.
+The app can create temporary files in its private working directory. This
+operation never mounts the original or its neighboring files. The app keeps its
+other permissions. Only one app session can use the copy, and the app must
+finish before recovery.
+
+**The original is never updated.** Recover the edited copy to a new name.
+Use the ID from the first command or look it up with `pending`.
+
+    transom documents pending
+    transom documents recover ID "$HOME/Documents/notes-edited.txt"
+
+`pending` shows the original's status and the files the editor left behind.
+If a crash interrupted replacement, inspect the available names. An unfinished
+temporary file may contain unsaved changes. To preserve it separately, use
+its exact name.
+
+    transom documents recover ID "$HOME/Documents/notes-partial.txt" --file .editor-save.tmp
+
+Recovery refuses an existing destination or the original path, even if the
+original was moved or deleted. Choose a destination on a local filesystem with
+hard-link support. Recovery publishes a fresh private file atomically. Review
+the contents before using them as you would any file produced by the app.
+
+Working copies remain in `working-documents` under Transom's data directory,
+including after an app crash, removal or reinstall. Only the specific staging
+session mounts its own copy. The new installation never inherits it. Back up
+anything important separately. To permanently delete a working copy and its
+temporary files after verification, run the following command.
+
+    transom documents discard ID --yes

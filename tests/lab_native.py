@@ -57,15 +57,59 @@ def send(env, title, *commands):
 
 
 def title_matches(trace, title):
-    titles = re.findall(r'xdg_toplevel[#@]\d+\.set_title\("([^\n]*)', trace)
-    return bool(titles) and title in titles[-1]
+    # A cancelled modal must stop matching. Object numbers are connection-local
+    # and Wine can reuse them after a destroy, including in helper processes.
+    visible = {}
+    # A title can contain control characters (BowPad's save prompt even
+    # contains embedded line breaks). Match the event and its title prefix
+    # without requiring the closing delimiter on the same physical line.
+    for line in trace.split('\n'):
+        if 'xdg_toplevel' not in line:
+            continue
+        event = re.search(r'xdg_toplevel[#@](\d+)\.(set_title|destroy)\((.*)', line)
+        if not event:
+            continue
+        pid = re.search(r'\{([^}]+)\}', line)
+        key = (pid[1] if pid else '', event[1])
+        visible.pop(key, None)
+        if event[2] == 'set_title':
+            visible[key] = event[3].removesuffix(')').strip('"')
+    return bool(visible) and title in next(reversed(visible.values()))
+
+
+def focused_dialog(trace, title):
+    """Resolve the keyboard's wl_surface back to the titled xdg_toplevel."""
+    surfaces, windows, titles = {}, {}, {}
+    focused = None
+    for line in trace.split('\n'):
+        if 'xdg_' not in line and 'wl_keyboard' not in line:
+            continue
+        owner = re.search(r'\{([^}]+)\}', line)
+        client = owner[1] if owner else ''
+        if m := re.search(r'get_xdg_surface\(new id xdg_surface[#@](\d+), wl_surface[#@](\d+)', line):
+            surfaces[client, m[1]] = client, m[2]
+        elif m := re.search(r'xdg_surface[#@](\d+)\.get_toplevel\(new id xdg_toplevel[#@](\d+)', line):
+            key = client, m[2]
+            windows[key] = surfaces.get((client, m[1]))
+            titles.pop(key, None)
+        elif m := re.search(r'xdg_toplevel[#@](\d+)\.set_title\("(.*)', line):
+            titles[client, m[1]] = m[2]
+        elif m := re.search(r'xdg_toplevel[#@](\d+)\.destroy\(', line):
+            titles.pop((client, m[1]), None)
+        elif m := re.search(r'wl_keyboard[#@]\d+\.(enter|leave)\(\d+, wl_surface[#@](\d+)', line):
+            surface = client, m[2]
+            if m[1] == 'enter':
+                focused = surface
+            elif focused == surface:
+                focused = None
+    return focused is not None and any(title in text and windows.get(key) == focused for key, text in titles.items())
 
 
 SPRITE = ((52, 86, 120), (196, 63, 77))
 
 
 def prepare(name, home, attempt):
-    if name == 'libresprite':
+    if name in ('libresprite', 'nomacs'):
         from PIL import Image
         image = Image.new('RGB', (640, 480), SPRITE[0])
         image.paste(SPRITE[1], (320, 0, 640, 480))
@@ -73,12 +117,18 @@ def prepare(name, home, attempt):
 
     if name == 'autohotkey':
         script = home / 'Downloads' / f'example {attempt}.ahk'
-        with script.open('a') as f:
-            f.write('FileAppend "dismissed", A_ScriptDir "\\ack.txt"\n')
+        # Wine's standalone tray can take focus after the dialog maps on Mutter.
+        # Only this generated dialog test opts out. tests/tray.py exercises the tray.
+        script.write_text('#NoTrayIcon\n' + script.read_text() +
+                          'FileAppend "dismissed", A_ScriptDir "\\ack.txt"\n')
 
 
-def exercise(name, home, attempt, start, env, window, launch):
+def exercise(name, home, attempt, start, env, window, launch, *, app=None):
     folder = home / 'Downloads'
+
+    def focused(title):
+        return focused_dialog((app / 'last-run.log').read_text(errors='replace'), title)
+
     if name == 'notepadpp':
         lab_documents.edit(env, home, attempt, launch, window, send)
     elif name == 'sumatrapdf':
@@ -89,12 +139,83 @@ def exercise(name, home, attempt, start, env, window, launch):
         lab_expanded.playback(env, home, attempt, start, window)
     elif name == 'libreoffice':
         lab_expanded.writer(env, home, attempt, start, window, send)
+    elif name == 'keepass':
+        lab_expanded.database(env, home, None, attempt, start, window)
+    elif name in ('doublecmd', '7zip'):
+        send(env, '', 'key', 'F7')
+        # On KWin the title can be published before the keyboard enters
+        # the dialog. A premature Ctrl+A can leave the default name intact.
+        wait_for(lambda: focused('Create'),
+                 'new folder dialog did not receive keyboard focus')
+        send(env, '', 'key', '--delay', '80', 'ctrl+a', 'd', 'e', 'm', 'o', 'Return')
+        wait_for(lambda: (folder / 'demo').is_dir(), 'directory not created in shared folder')
+    elif name == 'qalculate-qt':
+        path = app / 'prefix/drive_c/app/qalculate/user/qalculate-qt.cfg'
+        # This first-run prompt also contains "Qalculate!" in its title.
+        # A forced stop during the X11 probe can leave it unanswered.
+        prompt = 'Allow multiple instances?'
+        if window(prompt):
+            send(env, '', 'key', 'Return')
+        wait_for(lambda: window('Qalculate!') and not window(prompt), 'calculator not ready')
+        number = attempt + 10
+        send(env, '', 'key', '--delay', '120', 'ctrl+a', *str(number), 'plus', '3', 'Return')
+        # Computation is asynchronous. Allow it to complete before asking
+        # the compositor to close the window and flush the on-disk history.
+        send(env, '', 'sleep', '1', 'key', 'alt+F4')
+
+        def history():
+            if not path.is_file():
+                return False
+            lines = path.read_text(errors='replace').splitlines()
+            return (f'history_expression={number}+3' in lines and
+                    f'history_result={number+3}' in [re.sub('<[^>]+>', '', line) for line in lines])
+        wait_for(history, 'calculation missing from saved history')
+    elif name == 'sqlitebrowser':
+        path = folder / f'items {attempt}.sqlite'
+        original = path.read_bytes()
+        # The pinned build may warn about an unavailable font on first use.
+        if not window(path.name):
+            send(env, '', 'key', 'Return')
+        wait_for(lambda: window(path.name), 'SQLite database not selected')
+        send(env, '', 'key', 'ctrl+o')
+        wait_for(lambda: window('Choose a database file'), 'database picker missing')
+        send(env, '', 'key', 'Escape')
+        wait_for(lambda: window(path.name), 'database was not restored on cancel')
+        if path.read_bytes() != original:
+            raise RuntimeError('database changed on cancel')
+    elif name == 'windirstat':
+        # Decline the initial elevation suggestion. Wait past the 'Scanning'
+        # title for the selected directory's final name.
+        if not window('WinDirStat 2.'):
+            send(env, '', 'key', 'Escape')
+        wait_for(lambda: window('Downloads') and not window('Scanning'), 'disk scan did not finish')
+        if (folder / f'sample {attempt}.txt').read_text() != 'sample':
+            raise RuntimeError('scan modified the input')
+    elif name in ('putty', 'caesium', 'melonds', 'grepwin', 'keepassxc', 'peazip'):
+        if name == 'keepassxc' and window('Check for updates'):
+            send(env, '', 'key', 'Escape')
+        shortcut, dialog, parent = {
+            'putty': ('alt+a', 'About PuTTY', 'PuTTY Configuration'),
+            'caesium': ('ctrl+o', 'Import files', 'Caesium Image Compressor'),
+            'melonds': ('ctrl+o', 'Open DS ROM', 'melonDS'),
+            'grepwin': ('F1', 'grepWin help', 'grepWin :'),
+            'keepassxc': ('ctrl+o', 'Open database', 'KeePassXC'),
+            'peazip': ('ctrl+shift+n', 'Folder name', 'Downloads'),
+        }[name]
+        wait_for(lambda: focused(parent), 'main window missing')
+        for _ in range(2):
+            send(env, '', 'key', shortcut)
+            wait_for(lambda: focused(dialog), 'dialog did not appear')
+            send(env, '', 'key', 'alt+F4' if name == 'grepwin' else 'Escape')
+            wait_for(lambda: focused(parent), 'dialog did not return to the owner')
     elif name == 'autohotkey':
-        wait_for(lambda: window(f'Transom dialog {attempt}'), 'dialog did not open')
+        wait_for(lambda: focused(f'Transom dialog {attempt}'), 'dialog did not receive keyboard focus')
         send(env, '', 'key', 'Return')
         ack = folder / 'ack.txt'
         wait_for(lambda: ack.exists() and ack.read_bytes() == b'dismissed', 'dialog acknowledgement missing')
-    elif name == 'libresprite':
+    elif name in ('libresprite', 'nomacs'):
+        if name == 'nomacs' and window('Welcome'):
+            send(env, '', 'key', 'Escape')
         path = folder / f'sprite {attempt}.png'
         wait_for(lambda: window(path.name), 'sprite document not selected')
         from PIL import ImageGrab
@@ -105,7 +226,7 @@ def exercise(name, home, attempt, start, env, window, launch):
             return all(counts.get(colour, 0) > 4096 for colour in SPRITE)
 
         wait_for(rendered, 'sprite pixels were not displayed')
-    elif name in ('notepad4', 'litexl', 'bowpad', 'gvim'):
+    elif name in ('notepad4', 'litexl', 'bowpad', 'gvim', 'notepad3', 'textadept'):
         path = folder / f'letter {attempt}.txt'
         wait_for(lambda: window(path.name), 'editor document not selected')
         if name == 'gvim':

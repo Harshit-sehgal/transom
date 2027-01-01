@@ -1,0 +1,77 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] opengl32: Restore EGL after probing Vulkan for WoW64
+
+When the Vulkan loader probes drivers, a driver can release the thread's
+EGL state. This was reproducible on Wayland with llvmpipe and the NVIDIA
+Vulkan driver installed. The first wglMakeCurrent succeeded, but a
+32-bit program got no data from glGetIntegerv or glReadPixels.
+
+Preserve the active EGL binding across both driver discovery and
+vkCreateInstance, including failed probes. Restore it before asking GL
+for device UUIDs. Leave the selected GPU and Vulkan driver list alone.
+
+diff --git a/dlls/opengl32/unix_wgl.c b/dlls/opengl32/unix_wgl.c
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -276,6 +276,40 @@
+     return p_glGetUnsignedBytevEXT( pname, data );
+ }
+ 
++/* Loading the Vulkan drivers and creating the instance can both release
++ * the thread's EGL state. Preserve the draw and read surfaces separately
++ * so that the following GL queries still run on the caller's context. */
++static VkResult create_vk_instance( const struct opengl_funcs *funcs, const VkInstanceCreateInfo *info )
++{
++    VkResult vr = VK_ERROR_INITIALIZATION_FAILED;
++    PFN_vkCreateInstance create;
++    EGLContext context = EGL_NO_CONTEXT;
++    EGLDisplay display;
++    EGLSurface draw, read;
++    EGLenum api;
++
++    if (funcs->p_eglGetCurrentContext && (context = funcs->p_eglGetCurrentContext()))
++    {
++        display = funcs->p_eglGetCurrentDisplay();
++        draw = funcs->p_eglGetCurrentSurface( EGL_DRAW );
++        read = funcs->p_eglGetCurrentSurface( EGL_READ );
++        api = funcs->p_eglQueryAPI();
++    }
++
++    if ((vk_funcs = __wine_get_vulkan_driver( WINE_VULKAN_DRIVER_VERSION )) && vk_funcs->p_vkGetInstanceProcAddr &&
++        (create = (void *)vk_funcs->p_vkGetInstanceProcAddr( NULL, "vkCreateInstance" )))
++        vr = create( info, NULL, &vk_instance );
++
++    if (!context) return vr;
++    if (api != funcs->p_eglQueryAPI() && !funcs->p_eglBindAPI( api ))
++        ERR( "Failed to restore EGL API %#x.\n", api );
++    if ((context != funcs->p_eglGetCurrentContext() || display != funcs->p_eglGetCurrentDisplay() ||
++         draw != funcs->p_eglGetCurrentSurface( EGL_DRAW ) || read != funcs->p_eglGetCurrentSurface( EGL_READ )) &&
++        !funcs->p_eglMakeCurrent( display, draw, read, context ))
++        ERR( "Failed to restore EGL context %p after probing Vulkan drivers.\n", context );
++    return vr;
++}
++
+ static BOOL initialize_vk_device( TEB *teb, const struct opengl_context *ctx )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
+@@ -299,7 +333,6 @@
+ 
+     if (!vk_funcs)
+     {
+-        PFN_vkCreateInstance p_vkCreateInstance;
+         static const char *instance_extensions[] =
+         {
+             "VK_KHR_get_physical_device_properties2",
+@@ -318,11 +351,7 @@
+             .enabledExtensionCount = ARRAYSIZE(instance_extensions),
+         };
+ 
+-        if (!(vk_funcs = __wine_get_vulkan_driver( WINE_VULKAN_DRIVER_VERSION ))) return FALSE;
+-        if (!vk_funcs->p_vkGetInstanceProcAddr
+-            || !(p_vkCreateInstance = (void *)vk_funcs->p_vkGetInstanceProcAddr( NULL, "vkCreateInstance" )))
+-            return FALSE;
+-        if ((vr = p_vkCreateInstance( &create_info, NULL, &vk_instance )))
++        if ((vr = create_vk_instance( funcs, &create_info )))
+         {
+             WARN( "Failed to create a Vulkan instance, vr %d.\n", vr );
+             return FALSE;

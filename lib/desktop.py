@@ -14,9 +14,11 @@ OPTIONS = {
     'display': ('auto', 'wayland', 'x11'),
     'file_picker': ('auto', 'native', 'wine'),
     'theme': ('system', 'light', 'dark', 'off'),
+    'warm_start': ('off', 'on'),
+    'wpf_rendering': ('system', 'software'),
     'scaling': ('system', '100', '125', '150', '175', '200'),
 }
-DEFAULTS = dict(network=True, downloads='rw', notifications=True, camera=False, microphone=False, printers=False)
+DEFAULTS = dict(network=True, downloads='rw', notifications=True, camera=False, microphone=False, printers=False, ask_documents=False)
 FOLDERS = dict(DESKTOP='Desktop', DOCUMENTS='Documents', PICTURES='Pictures', MUSIC='Music', VIDEOS='Videos')
 # Only a user can opt an entry into these associations. Never make it the default.
 MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'application/pdf',
@@ -27,7 +29,7 @@ MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'app
 
 def features(metadata):
     return {key: metadata.get('desktop_api') == '2' and metadata.get(key) == '1'
-            for key in ('graphics', 'wayland', 'wayland_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'picker_parent', 'picker_multi', 'custom_frame', 'activation', 'clipboard', 'desktop_tray')}
+            for key in ('graphics', 'wayland', 'wayland_drag', 'x11_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'picker_parent', 'picker_multi', 'custom_frame', 'appearance', 'activation', 'bitmap_clipboard', 'clipboard', 'desktop_tray')}
 
 
 def wayland_socket(run):
@@ -262,6 +264,18 @@ def prepare(app, conf, line):
         marker.write_text('pending')
         conf['_applied'][marker] = key + backend
         commands.append(r"wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d " + backend + " /f")
+    # This flag affects every WPF program sharing the prefix. Never change
+    # an untouched prefix. Re-enable acceleration when an override is cleared.
+    wpf = conf.get('desktop', {}).get('wpf_rendering', 'system')
+    if wpf not in OPTIONS['wpf_rendering']:
+        raise ValueError('unsupported WPF rendering mode')
+    marker = app.dir / 'desktop-wpf'
+    if (wpf == 'software' or marker.exists()) and (
+            not marker.exists() or marker.read_text() != key + wpf):
+        marker.write_text('pending')
+        conf['_applied'][marker] = key + wpf
+        flag = '1' if wpf == 'software' else '0'
+        commands.append(r"wine reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d " + flag + " /f")
     scale_marker = app.dir / 'desktop-scaled'
     if (scale != 'system' or scale_marker.exists()) and (
             not scale_marker.exists() or scale_marker.read_text() != key + scale):
@@ -321,3 +335,11 @@ for name in sys.argv[1:]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [name for name in needed if name in result.stdout.splitlines()]
+
+
+def warm_allowed(conf, work, extra_ro, extra_rw):
+    # A work process or a portal session can hold a transient file grant.
+    # Never keep a device or a one-off file alive after the app closes.
+    return (not work and conf.get('desktop', {}).get('warm_start') == 'on'
+            and not (extra_ro or extra_rw or conf.get('_documents') or conf.get('_remembered')
+                     or conf.get('_picker') or conf.get('camera') or conf.get('microphone')))

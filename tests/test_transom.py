@@ -8,6 +8,7 @@ They use their own X display (Xvfb) and a folder in ~/code/transom-test; they ne
 """
 import atexit, configparser, contextlib, io, json, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, textwrap, threading, time
 import random, re, shlex, types, unittest, zipfile, zlib
+from itertools import permutations
 from importlib.machinery import SourceFileLoader
 from importlib.util import find_spec, module_from_spec, spec_from_loader
 from pathlib import Path
@@ -36,7 +37,7 @@ FAKE_WINE = r'''#!/bin/sh
 # A stand-in for Wine: records what it was asked, makes a registry, and runs ".exe" files that are shell scripts
 d="${WINEPREFIX%/prefix}/data"
 mkdir -p "$d/jobs"
-echo "$*" >> "$d/calls.log"
+printf '%s\n' "$*" >> "$d/calls.log"
 job() { touch "$d/jobs/$$"; trap 'rm -f "$d/jobs/$$"' EXIT; }
 case "$1" in
   wineboot)
@@ -62,7 +63,7 @@ exit 0
 '''
 # a fake installer: makes the folder of a new version, as the installer of Chromium does
 FAKE_INSTALLER = '''MZ=1
-echo "installer started: $*" >> "${WINEPREFIX%/prefix}/data/installer.log"
+printf 'installer started: %s\\n' "$*" >> "${WINEPREFIX%/prefix}/data/installer.log"
 v="$1"; shift
 [ -n "$FAKE_INSTALLER_FAIL" ] && exit 1
 mkdir -p "$WINEPREFIX/drive_c/users/u/AppData/Local/Fake/Application/$v"
@@ -73,7 +74,7 @@ exit 0
 RECIPE = {'id': 'fake', 'title': 'Fake', 'homepage': 'https://example.invalid', 'omaha': {}, 'hosts': ['example.invalid'],
           'version_dir': 'AppData/Local/Fake/Application'}
 # a minimal GUI program (PE header with the Windows GUI subsystem)
-PE_GUI = b'MZ' + bytes(58) + (64).to_bytes(4, 'little') + b'PE\0\0' + bytes(88) + b'\x02\0' + bytes(100)
+PE_GUI = b'MZ' + bytes(58) + (64).to_bytes(4, 'little') + b'PE\0\0' + struct.pack('<H', 0x14c) + bytes(86) + b'\x02\0' + bytes(100)
 
 FAKE_INSTALLER = FAKE_INSTALLER.replace('PEHEX', PE_GUI.hex())
 
@@ -469,8 +470,10 @@ class Pure(unittest.TestCase):
         for bad in ('/', h, h / '.local/bin', h / '.config', h / '.local/share', '/etc', '/run', '/proc/self', T.RUN, T.BASE, T.BASE / 'apps/x',
                     T.MENU, h / '.ssh/id_rsa', h / '.bashrc', h / '.gitconfig', h / '.config/fish', h / '.local/share/systemd/user', ROOT, ROOT / 'shim'):
             self.assertTrue(T.unsafe_share(bad), bad)
-        for ok in (h / 'Documents', h / 'projects/x', '/tmp/x', h / 'myapp', '/mnt/data'):
-            self.assertIsNone(T.unsafe_share(ok), ok)
+        # Keep the safe-path check independent of where this checkout sits (e.g. under ~/Documents)
+        with mock.patch.object(T, 'HERE', T.BASE / 'lib'):
+            for ok in (h / 'Documents', h / 'projects/x', '/tmp/x', h / 'myapp', '/mnt/data'):
+                self.assertIsNone(T.unsafe_share(ok), ok)
 
 
 # ---------------------------------------------------------------- reading and writing in the app's folders
@@ -746,6 +749,13 @@ class Cmdline(Base):
         pulse = [(str(a), str(b)) for a, b in binds if 'pulse' in str(a) + str(b)]
         self.assertEqual(pulse, [(str(T.App('demo').inside / 'sound'), str(T.RUN / 'pulse/native'))])
 
+    def test_skip_pipewire_alsa_probe_without_overriding_app_settings(self):
+        app = self.w.app()
+        with mock.patch.dict(os.environ, PIPEWIRE_ALSA='alsa.deny=false'):
+            self.assertEqual(self.env_of(self.cmd(app)).get('PIPEWIRE_ALSA'), 'alsa.deny=true')
+            custom = dict(app.conf, env={'PIPEWIRE_ALSA': 'alsa.deny=false'})
+            self.assertEqual(self.env_of(self.cmd(app, conf=custom))['PIPEWIRE_ALSA'], 'alsa.deny=false')
+
     def test_security_the_users_folders_are_not_in_it(self):
         c = self.cmd()
         binds = [x for i, a in enumerate(c) if a in ('--bind', '--ro-bind', '--bind-try', '--ro-bind-try', '--dev-bind-try') for x in c[i + 1:i + 2]]
@@ -829,10 +839,36 @@ class Cmdline(Base):
     def env_of(self, cmd):
         return {cmd[i + 1]: cmd[i + 2] for i, a in enumerate(cmd) if a == '--setenv'}
 
+    def test_x11_drag_map_only_on_shared_display(self):
+        app = self.w.app()
+        conf = dict(app.conf, _backend='x11', _features={'x11_drag': True})
+        with mock.patch.dict(os.environ, DISPLAY=':122'):
+            env = self.env_of(self.cmd(app, conf=conf))
+            self.assertEqual(env['TRANSOM_SHARED'].splitlines(),
+                             [str(self.w.home / 'Downloads'), str(app.home / 'Downloads')])
+            old = self.cmd(app, conf=dict(conf, _features={'wayland_drag': True}))
+            isolated = self.cmd(app, conf=dict(conf, x11='isolated'), xdisplay=':123')
+        self.assertNotIn('TRANSOM_SHARED', self.env_of(old))
+        self.assertNotIn('TRANSOM_SHARED', self.env_of(isolated))
+
+    def test_x11_input_method_is_per_app(self):
+        app = self.w.app()
+        conf = dict(app.conf, _backend='x11')
+        with mock.patch.dict(os.environ, DISPLAY=':122', XMODIFIERS='@im=ibus',
+                             IBUS_ADDRESS='private', GTK_IM_MODULE='ibus'):
+            shared = self.env_of(self.cmd(app, conf=conf))
+            nested = self.env_of(self.cmd(app, conf=dict(conf, x11='isolated'), xdisplay=':123'))
+            for env in (shared, nested):
+                self.assertFalse({'XMODIFIERS', 'IBUS_ADDRESS', 'GTK_IM_MODULE'} & env.keys())
+        with mock.patch.dict(os.environ, DISPLAY=':122', XMODIFIERS='@im=host'):
+            for choice in ('@im=ibus', '@im=none'):
+                selected = dict(conf, env={'XMODIFIERS': choice})
+                self.assertEqual(self.env_of(self.cmd(app, conf=selected))['XMODIFIERS'], choice)
+
     def test_environment(self):
         env = self.env_of(self.cmd())
         self.assertEqual(set(env) - {'DISPLAY'}, {'HOME', 'USER', 'LANG', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CURRENT_DESKTOP', 'WINEPREFIX', 'WINEDEBUG',
-                                                  'WINEDLLOVERRIDES', 'XDG_DATA_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'WINAPP_MEDIA'})
+                                                  'WINEDLLOVERRIDES', 'XDG_DATA_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'WINAPP_MEDIA', 'PIPEWIRE_ALSA'})
         self.assertTrue(env['PATH'].startswith('/run/transom-shim:'))
 
     def test_security_environment_of_the_user_does_not_leak(self):
@@ -892,6 +928,33 @@ class Sandbox(Base):
         self.assertEqual(rc, 0)
         self.assertIn(f'hello from {app.home}', log)
 
+    def test_helper_pipes_close_when_app_exits(self):
+        import warnings
+        app = self.w.app(entries={})
+        (self.w.run / 'pulse').mkdir()
+        (self.w.run / 'pulse/native').touch()
+        (self.w.run / 'bus').touch()
+        self.w.tool('xdg-dbus-proxy', """exec python3 -c 'import os, signal, sys
+os.write(int(sys.argv[1]), b"1")
+signal.pause()' "${1#--fd=}"
+""")
+        before = len(os.listdir('/proc/self/fd'))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', ResourceWarning)
+            self.assertEqual(T.sandbox(app, 'true'), 0)
+        self.assertEqual([str(w.message) for w in caught if w.category is ResourceWarning], [])
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
+
+    def test_proxy_pipes_close_on_startup_error(self):
+        app = self.w.app(entries={})
+        (self.w.run / 'bus').touch()
+        self.w.tool('bwrap', 'exit 1')
+        (self.w.bin / 'xdg-dbus-proxy').touch(mode=0o755)  # executable but invalid format
+        before = len(os.listdir('/proc/self/fd'))
+        with mock.patch.dict(os.environ, PATH=str(self.w.bin)), self.assertRaisesRegex(OSError, 'xdg-dbus-proxy'):
+            T.sandbox(app, 'true')
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
+
     def test_sees_only_its_own_things(self):
         app = self.w.app()
         (self.w.home / 'secret.txt').write_text('s')
@@ -919,17 +982,48 @@ class Sandbox(Base):
         self.assertIn('getpid ok True', log)
         self.assertNotIn('unshare=0', log)
 
+    def test_picker_probe_when_starting_a_sandbox(self):
+        (T.RUNTIME / 'BUILD-INFO').write_text('desktop_api=2\nnative_picker=1\npicker_parent=1\npicker_multi=1\n')
+        # A reviewed automatic picker needs a bus. Warm starts use the same
+        # decision to prevent reusing a sandbox with a native picker.
+        for address, warm, available, expected in [
+            (None, 'off', True, False), ('', 'off', True, False),
+            ('unix:path=/test/bus', 'off', True, True),
+            (None, 'on', True, True), (None, 'on', False, False),
+        ]:
+            with (self.subTest(address=address, warm=warm, gio=available),
+                  mock.patch.dict(os.environ),
+                  mock.patch.object(T.app_profiles, 'defaults', return_value={'file_picker': 'native'}),
+                  mock.patch.object(T.desktop, 'gio_available', return_value=available) as gio,
+                  mock.patch.object(T.documents, 'start', return_value=None) as start):
+                if address is not None:
+                    os.environ['DBUS_SESSION_BUS_ADDRESS'] = address
+                app = self.w.app(desktop={'warm_start': warm})
+                self.assertEqual(T.sandbox(app, 'true', work=False), 0)
+                self.assertEqual(gio.called, bool(address) or warm == 'on')
+                start.assert_called_once()
+                self.assertIs(start.call_args.kwargs['picker'], expected)
+
+    def test_explicit_native_picker_needs_a_bus(self):
+        (T.RUNTIME / 'BUILD-INFO').write_text('desktop_api=2\nnative_picker=1\n')
+        app = self.w.app(desktop={'file_picker': 'native'})
+        with self.assertRaisesRegex(SystemExit, 'native file picker requires PyGObject, gdbus and a FileChooser portal'):
+            T.sandbox(app, 'true', work=False)
+
     def test_second_line_goes_to_the_open_sandbox(self):
         app = self.w.app(entries={'a': {'title': 'A', 'exe': 'C:\\hold.exe', 'icon': None, 'schemes': []}})
-        t = threading.Thread(target=lambda: T.sandbox(app, 'wine C:\\\\hold.exe'))
+        t = threading.Thread(target=lambda: T.sandbox(app, 'wine C:\\\\hold.exe', work=False))
         t.start()
         self.wait_for(app.data / 'running')
-        self.assertEqual(T.sandbox(app, 'echo second > ' + str(app.data / 'second.txt')), 0)
+        with (mock.patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/test/bus'),
+              mock.patch.object(T.launch, 'picker') as picker):
+            self.assertEqual(T.sandbox(app, 'echo second > ' + str(app.data / 'second.txt'), work=False), 0)
         self.assertTrue(app.joined)
         self.wait_for(app.data / 'second.txt')
         T.lock_app(app).close()
         t.join(10)
         self.assertFalse(t.is_alive())
+        picker.assert_not_called()  # A running sandbox has its picker already.
 
     def wait_for(self, path, seconds=10):
         end = time.time() + seconds
@@ -945,8 +1039,8 @@ class Sandbox(Base):
         for name, text in (('wine', f'''{connect}
                                 touch {d}/used; [ -e {d}/server ] || echo 3 > {d}/server
                                 case "$1" in fail) exit 5;; esac
-                                sleep 0.3; echo "$1" >> {d}/ran'''),
-                           ('wineserver', f'''echo "$1" >> {d}/server-calls
+                                sleep 0.3; printf '%s\\n' "$1" >> {d}/ran'''),
+                           ('wineserver', f'''printf '%s\\n' "$1" >> {d}/server-calls
                                 case "$1" in
                                   -p*) echo "${{1#-p}}" > {d}/server;;
                                   -k*) [ -e {d}/used ] || rm -f {d}/server;;
@@ -1387,6 +1481,130 @@ class Run(Base):
         p.communicate(timeout=10)
         self.assertEqual(p.returncode, 0)
 
+    def stopped_run(self, line, failure):
+        # Fake Wine signals readiness and waits for Stop. Model a guest exiting with 137.
+        app = self.w.app(entries={'demo': {'title': 'Demo', 'line': 'wine hold.exe; ' + line + '; (exit 137)'}})
+        with subprocess.Popen([str(LAUNCHER), 'run', 'demo'], env=self.w.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as proc:
+            try:
+                end = time.monotonic() + 10
+                while not (app.data / 'running').exists() and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertTrue((app.data / 'running').exists(), proc.poll())
+                self.assertEqual(self.w.cli('stop', 'demo').returncode, 0)
+                output, _ = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 137)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertEqual(json.loads((app.dir / 'session-result.json').read_text())['failure'], failure)
+        return app, output
+
+    def test_stop_keeps_status_without_spurious_launch_warning(self):
+        app, output = self.stopped_run('echo closing', 'APPLICATION_EXITED')
+        self.assertNotIn('ended right after', output)
+        self.assertIn('closing', (app.dir / 'last-run.log').read_text())
+        # A new launch cannot inherit the previous session's Stop request.
+        app.save(dict(app.conf, entries={'demo': {'title': 'Demo', 'line': '(exit 137)'}}))
+        failure = self.w.cli('run', 'demo')
+        self.assertEqual(failure.returncode, 137)
+        self.assertIn('ended right after', failure.stderr)
+
+    def test_stop_preserves_a_crash_warning(self):
+        app, output = self.stopped_run('echo Unhandled page fault', 'APPLICATION_CRASHED')
+        self.assertIn('ended right after', output)
+        self.assertIn('Unhandled page fault', (app.dir / 'last-run.log').read_text())
+
+    def watched_document(self):
+        (T.RUNTIME / 'shim').mkdir(exist_ok=True)
+        (T.RUNTIME / 'shim/theme.exe').touch()
+        (T.RUNTIME / 'BUILD-INFO').write_text('appearance=1\n')
+        app = self.w.app()
+        app.inside.mkdir(parents=True)
+        doc = self.w.home / 'Downloads/second file.txt'
+        doc.write_text('second')
+        return app, doc
+
+    def test_second_document_uses_live_theme(self):
+        app, doc = self.watched_document()
+        with mock.patch.object(T.appearance, 'read', return_value=(1, '0080ff')) as read:
+            with (app.inside / 'appearance').open('xb') as watcher:
+                T.fcntl.flock(watcher, T.fcntl.LOCK_EX)
+                line, _ = self.run_app(app, '--', doc.as_uri())
+                self.assertIn('second file.txt', line)
+                self.assertNotIn('theme.exe', line)
+                read.assert_not_called()
+                app.save(dict(app.conf, desktop={'theme': 'light'}))
+                self.assertIn('theme.exe light;', self.run_app(app, '--', doc.as_uri())[0])
+                app.save(dict(app.conf, desktop={'theme': 'system'}))
+            # Other launchers can probe a stale file at the same time.
+            with (app.inside / 'appearance').open('rb') as reader:
+                T.fcntl.flock(reader, T.fcntl.LOCK_SH)
+                self.assertFalse(T.app_profiles.theme_watched(app))
+            self.assertIn('theme.exe dark 0080ff;', self.run_app(app, '--', doc.as_uri())[0])
+            read.assert_called_once_with()
+
+    @unittest.skipUnless(find_spec('gi'), 'needs PyGObject')
+    def test_theme_watcher_checks_current_settings_after_subscribing(self):
+        from gi.repository import Gio, GLib
+        app, _ = self.watched_document()
+        initial = (1, '0080ff')
+        for settings, event in ((None, None), ((2, 'ff8000'), None),
+                                (initial, 'NameOwnerChanged'), (initial, 'SettingChanged')):
+            (app.inside / 'appearance').unlink(missing_ok=True)
+            with (self.subTest(settings=settings, event=event),
+                  mock.patch.object(Gio, 'bus_get_sync') as connect,
+                  mock.patch.object(GLib, 'timeout_add'),
+                  mock.patch.object(GLib, 'MainLoop') as loop,
+                  mock.patch.object(T.appearance, 'read') as read):
+                def current():
+                    events = [call.args[2] for call in connect.return_value.signal_subscribe.call_args_list]
+                    self.assertIn('SettingChanged', events)
+                    self.assertIn('NameOwnerChanged', events)
+                    return settings
+
+                def check():
+                    self.assertEqual(T.app_profiles.theme_watched(app), settings == initial)
+                    callbacks = {call.args[2]: call.args[-1] for call in connect.return_value.signal_subscribe.call_args_list}
+                    if event == 'NameOwnerChanged':
+                        callbacks[event]()
+                    elif event == 'SettingChanged':
+                        change = GLib.Variant('(ssv)', (T.appearance.GROUP, 'color-scheme', GLib.Variant('u', 2)))
+                        with mock.patch.object(T, 'send_line', side_effect=[True, False]) as send:
+                            callbacks[event](None, None, None, None, None, change)
+                            self.assertTrue(T.app_profiles.theme_watched(app))
+                            callbacks[event](None, None, None, None, None, change)
+                            self.assertEqual(send.call_count, 2)
+                    self.assertFalse(T.app_profiles.theme_watched(app))
+
+                read.side_effect = current
+                loop.return_value.run.side_effect = check
+                T.cmd_media([app.name, '--watch-theme', json.dumps(initial)])
+                read.assert_called_once_with()
+                loop.return_value.run.assert_called_once_with()
+
+    def test_new_sandbox_after_theme_watcher_exits(self):
+        app, doc = self.watched_document()
+        original = T.sandbox
+
+        def close_before_join(app, line, **options):
+            self.assertNotIn('theme.exe', line)
+            watcher.close()
+            return original(app, line, **options)
+
+        with ((app.inside / 'appearance').open('xb') as watcher,
+              mock.patch.object(T.appearance, 'read', return_value=(1, '0080ff')) as read,
+              mock.patch.object(T, 'sandbox', close_before_join),
+              self.assertRaises(SystemExit) as cm):
+            T.fcntl.flock(watcher, T.fcntl.LOCK_EX)
+            T.cmd_run([app.name, '--', doc.as_uri()])
+        self.assertEqual(cm.exception.code, 0)
+        read.assert_called_once_with()
+        calls = (app.data / 'calls.log').read_text().splitlines()
+        self.assertIn('theme.exe dark 0080ff', calls[0])
+        self.assertIn('second file.txt', calls[1])
+        self.assertFalse((app.inside / 'appearance').exists())
+
     def test_theme_comes_before_the_app(self):
         (T.RUNTIME / 'shim').mkdir(exist_ok=True)
         (T.RUNTIME / 'shim/theme.exe').write_bytes(b'')
@@ -1489,6 +1707,33 @@ class Install(Base):
         r = self.w.cli('install', str(z))
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(list(json.loads((self.w.base / 'apps/prog/app.json').read_text())['entries']), ['prog'])
+
+    def test_zip_architectures(self):
+        package = self.w.root / 'scan.zip'
+        # Folder names deliberately disagree with the executable headers.
+        machines = {'arm64': 0x8664, 'x64': 0xaa64, 'x86': 0x14c}
+        with zipfile.ZipFile(package, 'w') as archive:
+            for directory, machine in machines.items():
+                archive.writestr(f'{directory}/Scan.exe', PE_GUI[:68] + struct.pack('<H', machine) + PE_GUI[70:])
+        for i, order in enumerate(permutations(machines)):
+            with self.subTest(order=order):
+                app = self.w.app(f'scan{i}')
+                files = [app.prefix / 'drive_c/app' / d / 'Scan.exe' for d in order]
+                with mock.patch.object(T, 'walk_files', return_value=files):
+                    entries = T.install_zip(app, package)
+                self.assertEqual(list(entries), ['scan'])
+                self.assertEqual(entries['scan']['exe'], r'C:\app\arm64\Scan.exe')
+
+    def test_zip_skips_incompatible_programs_before_choosing_depth(self):
+        package = self.w.root / 'scan.zip'
+        with zipfile.ZipFile(package, 'w') as archive:
+            archive.writestr('Scan.exe', PE_GUI[:68] + struct.pack('<H', 0xaa64) + PE_GUI[70:])
+            archive.writestr('bin/Scan.exe', PE_GUI)
+            archive.writestr('bin/View.exe', PE_GUI)
+            archive.writestr('bin/unins000.exe', PE_GUI)
+        entries = T.install_zip(self.w.app('scan'), package)
+        self.assertEqual(list(entries), ['scan', 'view'])
+        self.assertEqual(entries['scan']['exe'], r'C:\app\bin\Scan.exe')
 
     def test_damaged_files_stop_before_anything_is_made(self):
         d = self.w.root
@@ -1784,7 +2029,7 @@ class Template(Base):
           mkdir -p "$WINEPREFIX/dosdevices"; ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"; ln -s "$HOME" "$WINEPREFIX/home"
           printf '%s\n' '[Software\\Microsoft\\Cryptography] 1700000000' '#time=1da1500000000000' \
               "\"MachineGuid\"=\"$(cat /proc/sys/kernel/random/uuid)\"" '"LocalPackage"="C:\\windows\\Installer\\1a2b.msi"' \
-              "\"Home\"=\"Z:$(echo "$HOME" | sed 's|/|\\\\|g')\"" > "$WINEPREFIX/system.reg"; exit 0
+              "\"Home\"=\"Z:$(printf '%s\n' "$HOME" | sed 's|/|\\\\|g')\"" > "$WINEPREFIX/system.reg"; exit 0
           """))
         self.zip = self.w.base / 'cache/prefix.zip'
 
@@ -1995,7 +2240,7 @@ class Updates(Base):
         app = self.w.app()
         self.installed(app, '1.0.0.0')
         log = self.w.root / 'notices'
-        self.w.tool('notify-send', f'echo "$@" >> {log}\n')
+        self.w.tool('notify-send', f"printf '%s\\n' \"$*\" >> {log}\n")
         self.omaha.check = mock.Mock(side_effect=self.omaha.UpdateError('server is down'))
         for n in (1, 2):
             with self.assertRaises(SystemExit) as cm:
@@ -2011,7 +2256,7 @@ class Updates(Base):
         app = self.w.app()
         self.installed(app, '1.0.0.0')
         log = self.w.root / 'notices'
-        self.w.tool('notify-send', f'echo "$@" >> {log}\n')
+        self.w.tool('notify-send', f"printf '%s\\n' \"$*\" >> {log}\n")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
             T.cmd_update(['--all', '--quiet'])
@@ -2137,7 +2382,7 @@ class Updates(Base):
 class AutoUpdate(Base):
     def test_on_off(self):
         calls = self.w.root / 'systemctl.log'
-        self.w.tool('systemctl', f'echo "$@" >> {calls}\n')
+        self.w.tool('systemctl', f"printf '%s\\n' \"$*\" >> {calls}\n")
         self.w.run.mkdir(exist_ok=True)
         unit = self.w.home / '.config/systemd/user'
         T.cmd_auto_update(['on'])

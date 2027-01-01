@@ -26,7 +26,7 @@ static COLORREF edge(HWND hwnd)
     return color;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     WNDCLASSW cls = {.lpfnWndProc = proc, .lpszClassName = L"TransomFrame",
                      .hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH),
@@ -34,6 +34,12 @@ int main(void)
     HWND window;
     COLORREF values[] = {RGB(18, 24, 31), 0, 0xffffffff}, read;
     unsigned i;
+    if (argc > 1)
+    {
+        DWORD color;
+        BOOL opaque;
+        if (FAILED(DwmGetColorizationColor(&color, &opaque)) || color != 0xffaa00cc) return 7;
+    }
     if (!RegisterClassW(&cls)) return 1;
     window = CreateWindowW(cls.lpszClassName, L"Test frame", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                            80, 80, 360, 260, NULL, NULL, cls.hInstance, NULL);

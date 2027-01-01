@@ -42,12 +42,17 @@ def display():
 
 
 @contextlib.contextmanager
-def weston(run):
+def weston(run, *, desktop=False):
     """Start a private compositor. Tests never talk to an existing Wayland desktop."""
     run.chmod(0o700)
     name = 'transom-test'
-    proc = subprocess.Popen(['weston', '--backend=headless-backend.so', '--shell=kiosk-shell.so',
-                             '--socket=' + name, '--no-config', '--idle-time=0'],
+    shell, config = 'kiosk-shell.so', '--no-config'
+    if desktop:
+        path = run / 'weston-desktop.ini'
+        path.write_text('[shell]\nanimation=none\nclose-animation=none\nstartup-animation=none\n')
+        shell, config = 'desktop-shell.so', '--config=' + str(path)
+    proc = subprocess.Popen(['weston', '--backend=headless-backend.so', '--shell=' + shell,
+                             '--socket=' + name, config, '--idle-time=0'],
                             env={**os.environ, 'XDG_RUNTIME_DIR': str(run)})
     try:
         for _ in range(100):

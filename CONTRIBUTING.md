@@ -37,7 +37,7 @@ You need Docker and several gigabytes of disk space. The first build takes the l
 Change the source, run `scripts/build-wine` again and try the result with `tests/e2e.sh`. Then commit in `src` and write the
 patch into your checkout of Transom, with the next free number:
 
-    git format-patch -1 --start-number 152 -o PATH_TO_TRANSOM/wine/patches
+    git format-patch -1 --start-number 192 -o PATH_TO_TRANSOM/wine/patches
 
 - One fault, one patch. Say in the message which app showed the fault and what Windows does instead.
 - Leave `wine/patches/TREE` to the maintainer. CI applies the series on pull requests and verifies

@@ -12,7 +12,7 @@ import tempfile
 
 INDEX = 'document-grants.json'
 GUEST = Path('/run/transom-remembered')
-USAGE = 'transom documents list APP | remember APP ro|rw PATH | revoke APP PATH'
+USAGE = 'transom documents list APP | remember APP ro|rw PATH | revoke APP PATH | open APP PATH...'
 
 
 def _load(app):
@@ -99,11 +99,48 @@ def check_folders(rows, conf, downloads):
             raise ValueError(f'{path} overlaps a shared folder or Downloads. Revoke one permission first.')
 
 
+def review_launch(T, app, rest, *, force=False):
+    """Only the host launcher can request persistent grants, never the guest picker."""
+    if not rest or not (force or app.conf.get('ask_documents')):
+        return True
+    from document_prompt import review
+    try:
+        return review(T, app, rest)
+    except (OSError, RuntimeError, ValueError) as error:
+        T.die(str(error))
+
+
+def verify_launch(T, app):
+    """Check consent still matches the app and inputs after acquiring the launch lock."""
+    if hasattr(app, 'document_review'):
+        from document_prompt import verify
+        try:
+            verify(T, app)
+        except (OSError, RuntimeError, ValueError) as error:
+            T.die(str(error))
+
+
 def command(T, args):
+    if args and args[0] in ('stage', 'pending', 'recover', 'discard'):
+        import staged_documents
+        try:
+            return staged_documents.command(T, args)
+        except (ValueError, RuntimeError) as error:
+            T.die(str(error))
     if len(args) < 2:
         T.die(USAGE)
     action, name, *options = args
     app, _ = T.get([name])
+    if action == 'open' and options:
+        try:
+            paths = ['--', *(Path(p).expanduser().absolute().as_uri() for p in options)]
+        except (RuntimeError, ValueError) as error:
+            T.die(str(error))
+        if review_launch(T, app, paths, force=True):
+            with T.runtime_lock(app.dir):
+                verify_launch(T, app)
+                return T._cmd_run(app, paths)
+        return
     try:
         with T.runtime_lock(app.dir, exclusive=action != 'list'):
             rows = _load(app)
@@ -143,15 +180,19 @@ class Session:
     def __init__(self, app, unsafe, warn):
         self.app, self.unsafe, self.warn = app, unsafe, warn
         self.rows = _load(app)
+        self.temporary = getattr(app, 'reviewed_files', {})
         self.fds = []
         self.held = []
         self.check = ''
         self.mounts = []
+        if staged := getattr(app, 'staged_document', None):
+            self.mounts.extend(['--bind', *staged])
         self.active = set()
         self.portal = set()
+        self.reviewed_portal = {}
 
     def __bool__(self):
-        return bool(self.rows)
+        return bool(self.rows or self.temporary or self.mounts)
 
     def route(self, path, save=False, folder=False, *, launching=False):
         if folder and any(p.is_relative_to(path) for p in self.rows):
@@ -165,8 +206,22 @@ class Session:
             raise ValueError('remembered file is read-only')
         return str(GUEST / row['id'] / path.name)
 
+    def reviewed_target(self, path):
+        if path in self.reviewed_portal:
+            return self.reviewed_portal[path]
+        if path not in self.temporary or path not in self.active:
+            raise ValueError('file changed after review')
+        return self.route(path)
+
     def prepare(self, view):
         bind_fd = None
+        for path, identity in self.temporary.items():
+            if path in self.rows:
+                raise ValueError('file permissions changed after review')
+            if view and view.mount:
+                self.reviewed_portal[path] = view.grant(path, reviewed=identity)
+            else:
+                self.rows[path] = dict(access='rw', identity=identity, id=secrets.token_hex(12))
         for path, row in self.rows.items():
             try:
                 pin = _pin(path, self.unsafe)
@@ -178,7 +233,7 @@ class Session:
                     raise
             except (OSError, ValueError, RuntimeError):
                 self.warn(f'{path} is unavailable or changed. Remember the file again to restore access.')
-                if path in getattr(self.app, 'requested_documents', ()):
+                if path in self.temporary or path in getattr(self.app, 'requested_documents', ()):
                     raise ValueError('remembered file unavailable or changed')
                 continue
             target = GUEST / row['id']
@@ -216,7 +271,7 @@ class Session:
         # Only successful, authorized write sessions can advance an identity.
         # A changed file after a crash requires fresh confirmation.
         changed = False
-        for path in self.active:
+        for path in self.active.difference(self.temporary):
             row = self.rows[path]
             if row['access'] == 'rw':
                 try:
@@ -228,7 +283,7 @@ class Session:
                     row['identity'] = current
                     changed = True
         if changed:
-            _store(self.app, self.rows)
+            _store(self.app, {path: row for path, row in self.rows.items() if path not in self.temporary})
 
     def close(self):
         for fd in self.held:

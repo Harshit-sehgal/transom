@@ -1,0 +1,81 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Keep a drag alive after a target previews it
+
+A target may read the offer before the drop. If the pointer returns to
+Wine, keep dispatching the source queue while the same thread receives
+the drop. A prior send only completed the preview.
+
+A preview reader may also close early or stop draining its pipe. Retire
+that pipe on EPIPE or when the final transfer needs it. Keep treating a
+broken final transfer as a failure and require a fresh complete write for
+each accepted request.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -1401,7 +1401,7 @@
+     HWND hwnd;
+     const char *mime;
+     int fd;
+-    BOOL sent, cancelled, finished;
++    BOOL sent, cancelled, finished, dropped, preview;
+ } outgoing;
+ 
+ static pthread_mutex_t outgoing_mutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -1412,13 +1412,19 @@
+ {
+     BOOL plain = !strcmp(outgoing.mime, "text/plain;charset=utf-8") &&
+                  (!strcmp(mime, "text/plain") || !strcmp(mime, "UTF8_STRING"));
+-    if ((!plain && strcmp(mime, outgoing.mime)) || outgoing.fd >= 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
++    if ((!plain && strcmp(mime, outgoing.mime)) ||
++        (outgoing.fd >= 0 && !(outgoing.dropped && outgoing.preview)) ||
++        fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+     {
+         close(fd);
+         return;
+     }
++    /* A stalled hover reader must not block the actual drop. */
++    if (outgoing.fd >= 0) close(outgoing.fd);
+     outgoing.fd = fd;
++    outgoing.preview = !outgoing.dropped;
+     outgoing.offset = 0;
++    outgoing.sent = FALSE;
+ }
+ 
+ static void outgoing_cancel(void *data, struct wl_data_source *source)
+@@ -1428,7 +1434,10 @@
+     if (!outgoing.finished || !outgoing.sent) outgoing.cancelled = TRUE;
+ }
+ 
+-static void outgoing_drop(void *data, struct wl_data_source *source) {}
++static void outgoing_drop(void *data, struct wl_data_source *source)
++{
++    outgoing.dropped = TRUE;
++}
+ 
+ static void outgoing_finish(void *data, struct wl_data_source *source)
+ {
+@@ -1526,6 +1535,12 @@
+             outgoing.fd = -1;
+             outgoing.sent = TRUE;
+         }
++        else if (sent < 0 && errno == EPIPE && outgoing.preview)
++        {
++            /* A target can inspect only a prefix and then leave. */
++            close(outgoing.fd);
++            outgoing.fd = -1;
++        }
+         else if (sent < 0 && errno != EAGAIN && errno != EINTR)
+             outgoing.cancelled = TRUE;
+     }
+@@ -1539,7 +1554,9 @@
+     BOOL active;
+ 
+     pthread_mutex_lock(&outgoing_mutex);
+-    active = outgoing.source && !outgoing.cancelled && !outgoing.sent;
++    /* Another target may already have read the data during drag motion.
++     * The returning offer still needs its own send on this queue. */
++    active = outgoing.source && !outgoing.cancelled;
+     if (active) outgoing_dispatch(FALSE);
+     pthread_mutex_unlock(&outgoing_mutex);
+     return active;

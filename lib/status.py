@@ -32,10 +32,38 @@ class Status:
         self.app, self.bus, self.read, self.send = app, bus, read, send
         self.desktop_id, self.icon = desktop_id, icon
         self.registration = self.watcher = self.notice = None
+        self.notice_waiting = False
         self.enabled = app.conf.get('notifications') is not False
         self.next_notice = self.next_action = 0
         self.title, self.state = app.name, 'Passive'
-        self.V, self.Gio = GLib.Variant, Gio
+        self.V, self.Gio, self.GLib = GLib.Variant, Gio, GLib
+        self.notification = 0
+        self.serial = 0
+        if self.enabled:
+            for signal in ('ActionInvoked', 'NotificationClosed'):
+                bus.signal_subscribe(NOTIFY, NOTIFY, signal, '/org/freedesktop/Notifications', None,
+                                     Gio.DBusSignalFlags.NONE, self.notification_event)
+
+    def notified(self, bus, result, serial):
+        try:
+            ident, = bus.call_finish(result).unpack()
+        except self.GLib.Error:
+            return
+        if self.serial == serial:
+            self.notification = ident
+
+    def notification_event(self, bus, sender, path, iface, signal, params):
+        if params.get_type_string() != ('(us)' if signal == 'ActionInvoked' else '(uu)'):
+            return
+        ident, action = params.unpack()
+        if not self.enabled or not ident or self.notification != ident:
+            return
+        if signal == 'NotificationClosed':
+            self.notification = 0
+        elif action == 'default' and self.state == 'Active' and time.monotonic() >= self.next_action:
+            self.notification = 0
+            self.next_action = time.monotonic() + .3
+            self.send(self.app, 'wine explorer.exe /transom-activate')
 
     def register(self, *args):
         self.bus.call(WATCHER, '/StatusNotifierWatcher', WATCHER, 'RegisterStatusNotifierItem',
@@ -74,13 +102,23 @@ class Status:
             return
         raw = self.read(self.app.dir, self.app.data / 'notice', 640)
         if not raw or len(raw) != 640 or raw == self.notice:
+            self.notice_waiting = False
             return
+        # Wine can publish the balloon while rewriting the tray snapshot.
+        # Give the icon one poll to appear before sending a passive notice.
+        if self.state != 'Active' and not self.notice_waiting:
+            self.notice_waiting = True
+            return
+        self.notice_waiting = False
         self.notice = raw
         self.next_notice = time.monotonic() + 2
         title, body = label(raw[:128]), label(raw[128:])
         if body:
-            params = self.V('(susssasa{sv}i)', (self.app.name, 0, self.icon,
-                            self.app.name + (' — ' + title if title else ''), html.escape(body), [],
+            self.serial += 1
+            actions = ['default', 'Open'] if self.state == 'Active' else []
+            params = self.V('(susssasa{sv}i)', (self.app.name, self.notification, self.icon,
+                            self.app.name + (' — ' + title if title else ''), html.escape(body), actions,
                             {'desktop-entry': self.V('s', self.desktop_id)}, -1))
             self.bus.call(NOTIFY, '/org/freedesktop/Notifications', NOTIFY, 'Notify', params,
-                          None, self.Gio.DBusCallFlags.NONE, 3000, None)
+                          self.GLib.VariantType.new('(u)'), self.Gio.DBusCallFlags.NONE, 3000, None,
+                          self.notified, self.serial)

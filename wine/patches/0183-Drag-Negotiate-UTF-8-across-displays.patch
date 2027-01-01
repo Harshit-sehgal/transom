@@ -1,0 +1,142 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] drag: Recognize UTF-8 targets across Xwayland
+
+An X11 source can offer just UTF8_STRING to the Wayland driver. An X11
+target may get a MIME atom or a TEXT property from a Wayland source.
+Use the Unicode importer for explicit UTF-8 and recognize plain-text
+offers from Xwayland. Prefer native Wayland formats, use exact spelling
+for the X11 alias, and avoid requesting repeated copies of the text.
+Keep clipboard negotiation separate from drag target selection.
+
+diff --git a/dlls/winex11.drv/clipboard.c b/dlls/winex11.drv/clipboard.c
+--- a/dlls/winex11.drv/clipboard.c
++++ b/dlls/winex11.drv/clipboard.c
+@@ -1172,6 +1172,29 @@
+ }
+ 
+ 
++static pthread_once_t xdnd_check_once = PTHREAD_ONCE_INIT;
++static BOOL xdnd_xwayland;
++
++static void xdnd_check_server(void)
++{
++    int code, event, error;
++    xdnd_xwayland = XQueryExtension( gdi_display, "XWAYLAND", &code, &event, &error );
++}
++
++/* Xwayland can expose a Wayland text/plain offer as TEXT with the same
++ * property type, rather than STRING, COMPOUND_TEXT or UTF8_STRING. */
++static void *import_xdnd_text( Atom type, const void *data, size_t size, size_t *ret_size )
++{
++    DWORD len;
++
++    if (type != x11drv_atom(text_plain) && type != x11drv_atom(TEXT))
++        return import_text( type, data, size, ret_size );
++    if (!RtlUTF8ToUnicodeN( NULL, 0, &len, data, size ))
++        return import_utf8_string( type, data, size, ret_size );
++    if (type == x11drv_atom(text_plain)) return import_string( type, data, size, ret_size );
++    return NULL;
++}
++
+ /**************************************************************************
+  *      import_xdnd_selection
+  *
+@@ -1186,7 +1209,13 @@
+     struct clipboard_format *format;
+     struct format_entry *ret = NULL, *tmp, *entry;
+     BOOL have_hdrop = FALSE;
+-
++    struct clipboard_format utf8 = { .id = CF_UNICODETEXT, .import = import_utf8_string };
++    struct clipboard_format text = { .id = CF_UNICODETEXT, .import = import_xdnd_text };
++    BOOL have_text = FALSE;
++
++    /* Xwayland may forward a Wayland text drop as a MIME atom without UTF8_STRING. */
++    pthread_once( &xdnd_check_once, xdnd_check_server );
++    utf8.atom = XInternAtom( display, "text/plain;charset=utf-8", True );
+     register_x11_formats( targets, count );
+     *ret_size = 0;
+ 
+@@ -1200,11 +1229,19 @@
+ 
+     for (i = 0; i < count; i++)
+     {
+-        if (!(format = find_x11_format( targets[i] ))) continue;
++        if (utf8.atom && targets[i] == utf8.atom) format = &utf8;
++        else if (xdnd_xwayland && (targets[i] == x11drv_atom(text_plain) || targets[i] == x11drv_atom(TEXT)))
++        {
++            text.atom = targets[i];
++            format = &text;
++        }
++        else if (!(format = find_x11_format( targets[i] ))) continue;
+         if (!format->id) continue;
+         if (have_hdrop && format->id != CF_HDROP && format->id < CF_MAX) continue;
+ 
++        if (format->id == CF_UNICODETEXT && have_text) continue;
+         if (!(data = import_selection( display, win, selection, format, &size ))) continue;
++        if (format->id == CF_UNICODETEXT) have_text = TRUE;
+ 
+         entry_size = (FIELD_OFFSET( struct format_entry, data[size] ) + 7) & ~7;
+         if (buf_size < *ret_size + entry_size)
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -60,6 +60,7 @@
+     struct wl_data_offer *wl_data_offer;
+     struct wl_array types;
+     uint32_t source_actions, action;
++    BOOL has_utf8_string;
+ };
+ 
+ static HWND clipboard_hwnd;
+@@ -599,7 +600,10 @@
+ 
+ static void data_offer_offer(void *data, struct wl_data_offer *wl_data_offer, const char *type)
+ {
+-    if (data) data_control_offer_offer(data, NULL, type);
++    struct wayland_data_offer *offer = data;
++    if (!offer) return;
++    if (!strcmp(type, "UTF8_STRING")) offer->has_utf8_string = TRUE;
++    data_control_offer_offer(data, NULL, type);
+ }
+ 
+ static void data_offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
+@@ -1049,6 +1053,7 @@
+ {
+     static const char *types[] = {"text/uri-list", "text/plain;charset=utf-8", "text/plain", "text/html", "image/png",
+                                   "image/bmp", "text/rtf", "application/rtf"};
++    static struct data_device_format utf8_string = {"UTF8_STRING", CF_UNICODETEXT, NULL, NULL, import_unicode_text};
+     unsigned int i;
+ 
+     data_device_leave(data, device);
+@@ -1061,6 +1066,8 @@
+                 drag.format = data_device_format_for_mime_type(types[i]);
+                 break;
+             }
++        /* Xwayland can forward only the original, case-sensitive X atom. */
++        if (!drag.format && drag.offer->has_utf8_string) drag.format = &utf8_string;
+     }
+     if (wl_data_offer_get_version(offer) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION)
+     {
+@@ -1456,7 +1463,8 @@
+ 
+ static void outgoing_send(void *data, struct wl_data_source *source, const char *mime, int32_t fd)
+ {
+-    BOOL plain = !strcmp(outgoing.mime, "text/plain;charset=utf-8") && !strcmp(mime, "text/plain");
++    BOOL plain = !strcmp(outgoing.mime, "text/plain;charset=utf-8") &&
++                 (!strcmp(mime, "text/plain") || !strcmp(mime, "UTF8_STRING"));
+     if ((!plain && strcmp(mime, outgoing.mime)) || outgoing.fd >= 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+     {
+         close(fd);
+@@ -1531,7 +1539,11 @@
+     if (!outgoing.source) return FALSE;
+     wl_data_source_add_listener(outgoing.source, &outgoing_listener, NULL);
+     wl_data_source_offer(outgoing.source, outgoing.mime);
+-    if (params->format == CF_UNICODETEXT) wl_data_source_offer(outgoing.source, "text/plain");
++    if (params->format == CF_UNICODETEXT)
++    {
++        wl_data_source_offer(outgoing.source, "text/plain");
++        wl_data_source_offer(outgoing.source, "UTF8_STRING");
++    }
+     wl_data_source_set_actions(outgoing.source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+ 
+     if (!(win = wayland_win_data_get(hwnd))) return FALSE;

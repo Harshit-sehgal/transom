@@ -3,7 +3,9 @@ from contextlib import closing, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -11,6 +13,36 @@ from unittest.mock import patch
 
 import lab
 import compatibility
+
+
+class PrefixContents(unittest.TestCase):
+    def test_fingerprint_covers_modes_links_and_file_contents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'prefix'
+            root.mkdir()
+            outside = Path(folder) / 'outside'
+            outside.write_text('external')
+            (root / 'link').symlink_to(outside)
+            (root / 'empty').mkdir()
+            document = root / 'document'
+            document.write_text('original')
+            snapshot = Path(folder) / 'snapshot'
+            shutil.copytree(root, snapshot, symlinks=True)
+
+            original = lab.prefix_digest(root)
+            os.utime(snapshot / 'document', (0, 0))
+            outside.write_text('edited outside the prefix')
+            self.assertEqual(lab.prefix_digest(snapshot), original)
+
+            (snapshot / 'document').write_text('changed')
+            self.assertNotEqual(lab.prefix_digest(snapshot), original)
+            (snapshot / 'document').write_text('original')
+            (snapshot / 'document').chmod(document.stat().st_mode ^ 0o100)
+            self.assertNotEqual(lab.prefix_digest(snapshot), original)
+            (snapshot / 'document').chmod(document.stat().st_mode)
+            (snapshot / 'link').unlink()
+            (snapshot / 'link').symlink_to(root / 'missing')
+            self.assertNotEqual(lab.prefix_digest(snapshot), original)
 
 
 class Reports(unittest.TestCase):

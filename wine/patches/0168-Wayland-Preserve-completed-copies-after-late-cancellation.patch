@@ -1,0 +1,22 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Preserve completed copies after late cancellation
+
+Mutter can send cancelled after dnd_finished. An OLE source then
+reported cancellation even though the GTK target received the full copy.
+Keep the completed result only when all bytes were sent and the
+compositor already confirmed completion.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -1440,7 +1440,9 @@
+ 
+ static void outgoing_cancel(void *data, struct wl_data_source *source)
+ {
+-    outgoing.cancelled = TRUE;
++    /* Mutter can retire the source with cancelled after dnd_finished.
++     * A completed copy with all bytes written remains successful. */
++    if (!outgoing.finished || !outgoing.sent) outgoing.cancelled = TRUE;
+ }
+ 
+ static void outgoing_drop(void *data, struct wl_data_source *source) {}

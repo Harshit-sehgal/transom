@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_transom import T, World
-from virtual_display import compositor
+from virtual_display import weston
 
 
 class Graphics(unittest.TestCase):
@@ -32,7 +32,9 @@ class Graphics(unittest.TestCase):
 
     def test_wayland(self):
         world = World(self)
-        with compositor(world.run) as socket, patch.dict(os.environ, WAYLAND_DISPLAY=socket):
+        # Keep the probe windows at their requested size. Weston's kiosk
+        # shell forces fullscreen and can crash between the two launches.
+        with weston(world.run, desktop=True) as socket, patch.dict(os.environ, WAYLAND_DISPLAY=socket):
             self.check_backend(world, 'wayland')
 
 

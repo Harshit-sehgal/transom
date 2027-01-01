@@ -1,0 +1,208 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Compose dead keys and Multi_key during character translation
+
+Feed XKB Compose from ToUnicodeEx and use the Windows key state for
+queued messages. Preserve scan codes, Raw Input and normal shortcuts.
+Clear pending composition on a change of focus, layout or keymap.
+
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -25,6 +25,7 @@
+ 
+ #include "config.h"
+ #include <stdlib.h>
++#include <xkbcommon/xkbcommon-compose.h>
+ 
+ #include <linux/input.h>
+ #undef SW_MAX /* Also defined in winuser.rh */
+@@ -714,6 +715,16 @@
+     return hwnd;
+ }
+ 
++/* Protected by keyboard->mutex. Never change the key state used by the
++ * compositor when translating queued Windows messages. */
++static struct xkb_compose_state *compose;
++static struct xkb_state *compose_xkb;
++
++static void reset_compose(void)
++{
++    if (compose) xkb_compose_state_reset(compose);
++}
++
+ static void keyboard_handle_keymap(void *data, struct wl_keyboard *wl_keyboard,
+                                    uint32_t format, int fd, uint32_t size)
+ {
+@@ -779,6 +790,9 @@
+     if ((xkb_state = xkb_state_new(xkb_keymap)))
+     {
+         pthread_mutex_lock(&keyboard->mutex);
++        reset_compose();
++        xkb_state_unref(compose_xkb);
++        compose_xkb = compose ? xkb_state_new(xkb_keymap) : NULL;
+         xkb_state_unref(keyboard->xkb_state);
+         keyboard->xkb_state = xkb_state;
+         pthread_mutex_unlock(&keyboard->mutex);
+@@ -846,7 +860,10 @@
+ 
+     pthread_mutex_lock(&keyboard->mutex);
+     if (keyboard->focused_hwnd == hwnd)
++    {
+         keyboard->focused_hwnd = NULL;
++        reset_compose();
++    }
+     pthread_mutex_unlock(&keyboard->mutex);
+ 
+     /* The spec for the leave event tells us to treat all keys as released,
+@@ -866,6 +883,82 @@
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
+ }
+ 
++static xkb_mod_mask_t modifier_mask(struct xkb_keymap *map, const char *name)
++{
++    xkb_mod_index_t index = xkb_keymap_mod_get_index(map, name);
++    return index < sizeof(xkb_mod_mask_t) * 8 ? 1u << index : 0;
++}
++
++/* Compose at character translation, never in the scancode path. In
++ * particular both the prefix and the final key must reach WM_KEYDOWN,
++ * WM_KEYUP and raw input even when the application ignores WM_CHAR.
++ * Return -2 for ordinary keys, so win32u still uses the layout tables. */
++INT WAYLAND_ToUnicodeEx(UINT virt, UINT scan, const BYTE *state, WCHAR *str, int size, UINT flags, HKL hkl)
++{
++    struct wayland_keyboard *keyboard = &process_wayland.keyboard;
++    xkb_mod_mask_t depressed = 0, locked = 0;
++    struct xkb_keymap *map;
++    xkb_layout_index_t group;
++    xkb_keysym_t sym;
++    char utf8[256];
++    WCHAR text[256];
++    DWORD bytes;
++    UINT key;
++    int len, result = -2;
++
++    /* Key-up and non-mutating keyboard probes must not advance Compose. */
++    if (!str || size <= 0 || !(scan & 0xff) || (scan & 0x8000) || (flags & 4)) return -2;
++    pthread_mutex_lock(&keyboard->mutex);
++    if (!compose_xkb || !keyboard->focused_hwnd || (hkl && hkl != keyboard_hkl)) goto done;
++    if ((state[VK_CONTROL] | state[VK_MENU]) & 0x80)
++    {
++        reset_compose();
++        goto done;
++    }
++    /* Reverse key2scan for both ordinary and extended Windows scans. */
++    scan &= 0x1ff;
++    for (key = 1; key < KEY_CNT; key++)
++        if (key2scan(key) == scan) break;
++    if (key == KEY_CNT) goto done;
++    map = xkb_state_get_keymap(compose_xkb);
++    group = xkb_state_serialize_layout(keyboard->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
++    if (state[VK_SHIFT] & 0x80) depressed |= modifier_mask(map, XKB_MOD_NAME_SHIFT);
++    if (state[VK_CAPITAL] & 1) locked |= modifier_mask(map, XKB_MOD_NAME_CAPS);
++    if (state[VK_NUMLOCK] & 1) locked |= modifier_mask(map, XKB_MOD_NAME_NUM);
++    xkb_state_update_mask(compose_xkb, depressed, 0, locked, 0, 0, group);
++    sym = xkb_state_key_get_one_sym(compose_xkb, key + 8);
++    if (sym != XKB_KEY_Multi_key && ((state[VK_LWIN] | state[VK_RWIN]) & 0x80))
++    {
++        reset_compose();
++        goto done;
++    }
++    if (xkb_compose_state_feed(compose, sym) == XKB_COMPOSE_FEED_IGNORED) goto done;
++    switch (xkb_compose_state_get_status(compose))
++    {
++    case XKB_COMPOSE_NOTHING:
++        break;
++    case XKB_COMPOSE_COMPOSING:
++        result = 0;
++        break;
++    case XKB_COMPOSE_CANCELLED:
++        reset_compose();
++        if (virt == VK_ESCAPE || virt == VK_BACK) result = 0;
++        break;
++    case XKB_COMPOSE_COMPOSED:
++        len = xkb_compose_state_get_utf8(compose, utf8, sizeof(utf8));
++        reset_compose();
++        if (len <= 0 || len >= sizeof(utf8) ||
++            RtlUTF8ToUnicodeN(text, sizeof(text), &bytes, utf8, len)) break;
++        result = min(size, (int)(bytes / sizeof(WCHAR)));
++        memcpy(str, text, result * sizeof(WCHAR));
++        if (result < size) str[result] = 0;
++        break;
++    }
++done:
++    pthread_mutex_unlock(&keyboard->mutex);
++    return result;
++}
++
+ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
+                                 uint32_t serial, uint32_t time, uint32_t key,
+                                 uint32_t state)
+@@ -907,8 +1000,9 @@
+           serial, mods_depressed, mods_latched, mods_locked, xkb_group);
+ 
+     pthread_mutex_lock(&keyboard->mutex);
+-    xkb_state_update_mask(keyboard->xkb_state, mods_depressed, mods_latched,
+-                          mods_locked, 0, 0, xkb_group);
++    if ((xkb_state_update_mask(keyboard->xkb_state, mods_depressed, mods_latched,
++                               mods_locked, 0, 0, xkb_group) & XKB_STATE_LAYOUT_EFFECTIVE) && compose)
++        xkb_compose_state_reset(compose);
+     pthread_mutex_unlock(&keyboard->mutex);
+ 
+     set_current_xkb_group(xkb_group);
+@@ -951,6 +1045,8 @@
+ {
+     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
+     struct xkb_context *xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
++    struct xkb_compose_table *table;
++    const char *locale;
+ 
+     if (!(rxkb_context = rxkb_context_new(RXKB_CONTEXT_NO_FLAGS))
+             || !rxkb_context_parse_default_ruleset(rxkb_context))
+@@ -969,6 +1065,14 @@
+     pthread_mutex_lock(&keyboard->mutex);
+     keyboard->wl_keyboard = wl_keyboard;
+     keyboard->xkb_context = xkb_context;
++    if (!(locale = getenv("LC_ALL")) || !*locale)
++        if (!(locale = getenv("LC_CTYPE")) || !*locale) locale = getenv("LANG");
++    if ((table = xkb_compose_table_new_from_locale(xkb_context, locale && *locale ? locale : "C",
++                                                   XKB_COMPOSE_COMPILE_NO_FLAGS)))
++    {
++        compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
++        xkb_compose_table_unref(table);
++    }
+     pthread_mutex_unlock(&keyboard->mutex);
+     wl_keyboard_add_listener(keyboard->wl_keyboard, &keyboard_listener, NULL);
+ }
+@@ -986,6 +1090,10 @@
+         wl_keyboard_destroy(keyboard->wl_keyboard);
+         keyboard->wl_keyboard = NULL;
+     }
++    xkb_state_unref(compose_xkb);
++    compose_xkb = NULL;
++    xkb_compose_state_unref(compose);
++    compose = NULL;
+     if (keyboard->xkb_context)
+     {
+         xkb_context_unref(keyboard->xkb_context);
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -423,6 +423,7 @@
+ void wayland_keyboard_init(struct wl_keyboard *wl_keyboard);
+ void wayland_keyboard_deinit(void);
+ const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl);
++INT WAYLAND_ToUnicodeEx(UINT virt, UINT scan, const BYTE *state, WCHAR *str, int size, UINT flags, HKL hkl);
+ void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
+ void activate_keyboard_hkl(HWND hwnd, BOOL ime);
+ 
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -40,6 +40,7 @@
+     .pDestroyWindow = WAYLAND_DestroyWindow,
+     .pSetIMECompositionRect = WAYLAND_SetIMECompositionRect,
+     .pKbdLayerDescriptor = WAYLAND_KbdLayerDescriptor,
++    .pToUnicodeEx = WAYLAND_ToUnicodeEx,
+     .pReleaseKbdTables = WAYLAND_ReleaseKbdTables,
+     .pSetCursor = WAYLAND_SetCursor,
+     .pSetCursorPos = WAYLAND_SetCursorPos,
