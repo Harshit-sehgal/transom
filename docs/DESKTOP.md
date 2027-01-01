@@ -33,6 +33,10 @@ runs that command. For other systems see [packages](PACKAGES.md).
   Local history keeps up to 32 choices keyed by prefix, entry,
   package, runtime and desktop session type. The compositor controls focus,
   placement and workspaces. Transom passes a launch activation token when available.
+  With patch 0192, a single-instance app's joining process relays that one-shot
+  Wayland activation token through the prefix's private runtime directory (with
+  a 15-second monotonic expiry) so foregrounding or restoring an existing
+  minimized toplevel submits `xdg_activation_v1.activate` to the compositor.
 * An explicit `wayland` request requires a local, user-owned Wayland socket
   and a compatible runtime with winewayland. Native Wayland uses the Transom app ID. X11 grouping by
   that ID is opt-in with `window-identity on`.

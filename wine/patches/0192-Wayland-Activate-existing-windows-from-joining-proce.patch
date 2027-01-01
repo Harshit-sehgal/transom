@@ -1,0 +1,636 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Activate existing windows from joining processes
+
+When a single-instance Windows app such as Notepad++ is already running
+and minimized under native Wayland, opening a second document launches a
+short-lived Wine process with a fresh XDG_ACTIVATION_TOKEN. That process
+forwards the file via WM_COPYDATA or IPC and exits without creating an
+xdg_toplevel, so the token was discarded unused while the existing window
+never requested xdg_activation_v1.activate from the compositor.
+
+In addition, a newly launched forwarding process had zero Wine user input
+time and could be denied cross-process SetForegroundWindow, while
+winewayland.drv leaves the unfocused window as Wine's foreground window
+and xdg-shell reports no minimized state.
+
+Relay a validated XDG_ACTIVATION_TOKEN atomically through this prefix's
+private 0700 wineserver directory with a strict 15-second monotonic TTL,
+allow a one-shot foreground handoff for processes carrying a valid launch
+token, forward same-window foreground and activating ShowWindow requests
+to the driver, and consume the token at most once in winewayland.drv to
+call xdg_activation_v1_activate on the existing toplevel wl_surface.
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index c80226f06bbcde4193460fafc0f1b1ad4da7ee68..f08cd1de492b396b7a1850bbaacfea0e34d83143 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -53,6 +53,7 @@
+ # include <sys/prctl.h>
+ #endif
+ #include <sys/stat.h>
++#include <time.h>
+ #ifdef HAVE_SYS_SYSCALL_H
+ # include <sys/syscall.h>
+ #endif
+@@ -1731,6 +1732,112 @@ void server_init_process( struct thread_data *data )
+ }
+ 
+ 
++/***********************************************************************
++ *           publish_wayland_activation_token
++ *
++ * Relay a fresh compositor XDG_ACTIVATION_TOKEN from a newly launched
++ * Wine process to this prefix's private server directory so an existing
++ * single-instance window can consume it when foregrounded.
++ */
++static void publish_wayland_activation_token(void)
++{
++#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
++    static const char *const ignored[] =
++    {
++        "conhost.exe", "explorer.exe", "hangwatch.exe", "plugplay.exe",
++        "rpcss.exe", "services.exe", "svchost.exe", "tabtip.exe",
++        "wineboot.exe", "winedbg.exe", "winedevice.exe",
++    };
++    const char *wayland_display, *token;
++    char base[64], tmp_name[64], payload[1100];
++    struct timespec ts;
++    struct stat st;
++    long long now_ms;
++    size_t i, len, written;
++    int dir_fd, fd, payload_len, attempt;
++    uid_t uid;
++
++    if (!server_dir) return;
++    if (!(wayland_display = getenv( "WAYLAND_DISPLAY" )) || !wayland_display[0]) return;
++    if (!(token = getenv( "XDG_ACTIVATION_TOKEN" )) || !token[0]) return;
++
++    for (len = 0; token[len]; len++)
++    {
++        unsigned char c = (unsigned char)token[len];
++        if (len >= 1024 || c < '!' || c > '~') return;
++    }
++
++    if (main_wargv && main_wargv[0])
++    {
++        const WCHAR *p, *name = main_wargv[0];
++        for (p = name; *p; p++)
++            if (*p == '/' || *p == '\\') name = p + 1;
++        for (i = 0; name[i] && i < sizeof(base) - 1; i++)
++        {
++            WCHAR c = name[i];
++            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++            base[i] = (c < 128) ? (char)c : '?';
++        }
++        base[i] = 0;
++        if (!name[i])
++        {
++            for (i = 0; i < ARRAY_SIZE(ignored); i++)
++                if (!strcmp( base, ignored[i] )) return;
++        }
++    }
++
++    if (clock_gettime( CLOCK_MONOTONIC, &ts ) == -1) return;
++    now_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++    if (now_ms < 0) return;
++
++    payload_len = snprintf( payload, sizeof(payload), "%lld\n%s\n", now_ms, token );
++    if (payload_len <= 0 || (size_t)payload_len >= sizeof(payload)) return;
++
++    uid = getuid();
++    dir_fd = open( server_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
++    if (dir_fd == -1) return;
++    if (fstat( dir_fd, &st ) == -1 || !S_ISDIR( st.st_mode ) ||
++        st.st_uid != uid || (st.st_mode & 077))
++    {
++        close( dir_fd );
++        return;
++    }
++
++    fd = -1;
++    for (attempt = 0; attempt < 16; attempt++)
++    {
++        snprintf( tmp_name, sizeof(tmp_name), ".wayland-act-%u-%d.tmp", (unsigned int)getpid(), attempt );
++        fd = openat( dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 );
++        if (fd != -1 || errno != EEXIST) break;
++    }
++    if (fd == -1)
++    {
++        close( dir_fd );
++        return;
++    }
++
++    written = 0;
++    while (written < (size_t)payload_len)
++    {
++        ssize_t n = write( fd, payload + written, (size_t)payload_len - written );
++        if (n < 0)
++        {
++            if (errno == EINTR) continue;
++            break;
++        }
++        written += (size_t)n;
++    }
++
++    if (close( fd ) != 0 || written != (size_t)payload_len ||
++        renameat( dir_fd, tmp_name, dir_fd, "wayland-activation" ) == -1)
++    {
++        unlinkat( dir_fd, tmp_name, 0 );
++    }
++    close( dir_fd );
++#endif
++}
++
++
+ /***********************************************************************
+  *           server_init_process_done
+  */
+@@ -1741,6 +1848,8 @@ void server_init_process_done(void)
+     struct thread_data *data = get_thread_data();
+     TEB64 *teb64 = get_teb64( data->teb );
+ 
++    publish_wayland_activation_token();
++
+     if (!get_device_info( initial_cwd, &info ) && (info.Characteristics & FILE_REMOVABLE_MEDIA))
+         chdir( "/" );
+     close( initial_cwd );
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index 1efab72f0b69c305997b815d092bf943f64bbd73..2731a71bfc14b3b0b3e8a35897421122ef0a9a0c 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -2350,30 +2350,68 @@ BOOL WINAPI NtUserSetForegroundWindow( HWND hwnd )
+     return set_foreground_window( hwnd, FALSE, FALSE );
+ }
+ 
++static BOOL has_valid_activation_token(void)
++{
++    const char *token = getenv( "XDG_ACTIVATION_TOKEN" );
++    size_t len;
++
++    if (!token || !token[0]) return FALSE;
++    for (len = 0; token[len]; len++)
++    {
++        unsigned char c = (unsigned char)token[len];
++        if (len >= 1024 || c < '!' || c > '~') return FALSE;
++    }
++    return TRUE;
++}
++
+ /*******************************************************************
+  *		set_foreground_window
+  */
+ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
+ {
++    static LONG activation_input_used;
+     BOOL ret, send_msg_old = FALSE, send_msg_new = FALSE;
+     DWORD new_thread_id;
+     HWND previous = 0;
++    unsigned int status;
+ 
+     if (mouse) hwnd = get_full_window_handle( hwnd );
+     new_thread_id = get_window_thread( hwnd, NULL );
+ 
+-    SERVER_START_REQ( set_foreground_window )
++    for (;;)
+     {
+-        req->handle = wine_server_user_handle( hwnd );
+-        req->internal = internal;
+-        if ((ret = !wine_server_call_err( req )))
++        SERVER_START_REQ( set_foreground_window )
+         {
+-            previous = wine_server_ptr_handle( reply->previous );
+-            send_msg_old = reply->send_msg_old;
+-            send_msg_new = reply->send_msg_new;
++            req->handle = wine_server_user_handle( hwnd );
++            req->internal = internal;
++            status = wine_server_call( req );
++            if ((ret = !status))
++            {
++                previous = wine_server_ptr_handle( reply->previous );
++                send_msg_old = reply->send_msg_old;
++                send_msg_new = reply->send_msg_new;
++            }
++        }
++        SERVER_END_REQ;
++
++        /* A user-launched single-instance forwarder carries a fresh Wayland
++         * activation token from the compositor, so allow one foreground
++         * handoff to the existing window even before it receives Wine input. */
++        if (status == STATUS_ACCESS_DENIED && !internal && !mouse &&
++            has_valid_activation_token() &&
++            !InterlockedCompareExchange( &activation_input_used, 1, 0 ))
++        {
++            SERVER_START_REQ( set_user_input_time )
++            {
++                req->set = 1;
++                wine_server_call( req );
++            }
++            SERVER_END_REQ;
++            continue;
+         }
++        if (status) RtlSetLastWin32Error( RtlNtStatusToDosError( status ) );
++        break;
+     }
+-    SERVER_END_REQ;
+ 
+     TRACE( "hwnd %p, mouse %u, internal %u -> ret %u, previous %p\n", hwnd, mouse, internal, ret, previous );
+ 
+@@ -2391,6 +2429,14 @@ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
+         else  /* new window belongs to us */
+             ret = set_active_window( hwnd, NULL, mouse, TRUE, 0 );
+     }
++    else if (ret && !internal && hwnd)
++    {
++        if (send_msg_new)  /* window belongs to other thread */
++            NtUserMessageCall( hwnd, WM_WINE_SETACTIVEWINDOW, (WPARAM)hwnd, 0,
++                               0, NtUserSendNotifyMessage, FALSE );
++        else  /* window belongs to us */
++            user_driver->pActivateWindow( hwnd, previous );
++    }
+     return ret;
+ }
+ 
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 28bb137248eb209eda3916b1d017a5d2d9ac8aae..7001deded3127e36e5d9103a1cb684ca6d15b5de 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -5079,7 +5079,12 @@ static BOOL show_window( HWND hwnd, INT cmd )
+         if (!was_visible) swp |= SWP_SHOWWINDOW;
+         swp |= SWP_FRAMECHANGED;
+         swp |= window_min_maximize( hwnd, SW_MAXIMIZE, &newPos );
+-        if ((style & WS_MAXIMIZE) && was_visible) goto done;
++        if ((style & WS_MAXIMIZE) && was_visible)
++        {
++            if (!(style & WS_CHILD))
++                user_driver->pShowWindow( hwnd, cmd, &newPos, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER );
++            goto done;
++        }
+         break;
+ 
+     case SW_SHOWNA:
+@@ -5088,7 +5093,12 @@ static BOOL show_window( HWND hwnd, INT cmd )
+         break;
+ 
+     case SW_SHOW:
+-        if (was_visible) goto done;
++        if (was_visible)
++        {
++            if (!(style & WS_CHILD))
++                user_driver->pShowWindow( hwnd, cmd, &newPos, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER );
++            goto done;
++        }
+         swp |= SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE;
+         if (style & WS_CHILD) swp |= SWP_NOACTIVATE | SWP_NOZORDER;
+         break;
+@@ -5108,7 +5118,12 @@ static BOOL show_window( HWND hwnd, INT cmd )
+         }
+         else
+         {
+-            if (was_visible) goto done;
++            if (was_visible)
++            {
++                if (cmd != SW_SHOWNOACTIVATE && !(style & WS_CHILD))
++                    user_driver->pShowWindow( hwnd, cmd, &newPos, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER );
++                goto done;
++            }
+             swp |= SWP_NOSIZE | SWP_NOMOVE;
+         }
+         if (style & WS_CHILD && !(swp & SWP_STATECHANGED)) swp |= SWP_NOACTIVATE | SWP_NOZORDER;
+@@ -5259,7 +5274,7 @@ BOOL WINAPI NtUserShowWindow( HWND hwnd, INT cmd )
+     if ((cmd == SW_HIDE) && !(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE))
+         return FALSE;
+ 
+-    if ((cmd == SW_SHOW) && (get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE))
++    if ((cmd == SW_SHOW) && (get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE) && !getenv( "XDG_ACTIVATION_TOKEN" ))
+         return TRUE;
+ 
+     return send_message( hwnd, WM_WINE_SHOWWINDOW, cmd, 0 );
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 029cd7b57b316ffcf6337272782c90e4989e72e9..a35d7fcb8b693b0274a4be09988ac31a09409033 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -25,7 +25,13 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "waylanddrv.h"
+@@ -491,6 +497,192 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
+         surface->hwnd);
+ }
+ 
++static BOOL valid_activation_token(const char *token)
++{
++    size_t len;
++
++    if (!token || !token[0]) return FALSE;
++    for (len = 0; token[len]; len++)
++    {
++        unsigned char c = (unsigned char)token[len];
++        if (len >= 1024 || c < '!' || c > '~') return FALSE;
++    }
++    return TRUE;
++}
++
++static int open_activation_dir(void)
++{
++#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
++    const char *prefix = getenv("WINEPREFIX");
++    const char *home;
++    char *config_dir = NULL;
++    char base_path[64], server_name[128];
++    struct stat st, dir_st;
++    int base_fd, dir_fd;
++    uid_t uid = getuid();
++
++    if (prefix && prefix[0])
++    {
++        if (prefix[0] != '/') return -1;
++        if (stat(prefix, &st) == -1) return -1;
++    }
++    else
++    {
++        size_t len;
++        if (!(home = getenv("HOME")) || home[0] != '/') return -1;
++        len = strlen(home) + sizeof("/.wine");
++        if (!(config_dir = malloc(len))) return -1;
++        snprintf(config_dir, len, "%s/.wine", home);
++        if (stat(config_dir, &st) == -1)
++        {
++            free(config_dir);
++            return -1;
++        }
++        free(config_dir);
++    }
++    if (!S_ISDIR(st.st_mode) || st.st_uid != uid) return -1;
++
++    snprintf(base_path, sizeof(base_path), "/tmp/.wine-%u", (unsigned int)uid);
++    base_fd = open(base_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    if (base_fd == -1) return -1;
++    if (fstat(base_fd, &dir_st) == -1 || !S_ISDIR(dir_st.st_mode) ||
++        dir_st.st_uid != uid || (dir_st.st_mode & 077))
++    {
++        close(base_fd);
++        return -1;
++    }
++
++    snprintf(server_name, sizeof(server_name), "server-%llx-%llx",
++             (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
++    dir_fd = openat(base_fd, server_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    close(base_fd);
++    if (dir_fd == -1) return -1;
++    if (fstat(dir_fd, &dir_st) == -1 || !S_ISDIR(dir_st.st_mode) ||
++        dir_st.st_uid != uid || (dir_st.st_mode & 077))
++    {
++        close(dir_fd);
++        return -1;
++    }
++    return dir_fd;
++#else
++    return -1;
++#endif
++}
++
++static BOOL take_handoff_activation_token(char *out, size_t out_size)
++{
++#if defined(CLOCK_MONOTONIC) && !defined(__ANDROID__)
++    static LONG claim_seq;
++    char claim_name[64], buf[1120];
++    char *nl, *tok;
++    struct timespec ts;
++    struct stat st;
++    long long ts_ms, now_ms;
++    size_t total = 0, tok_len;
++    int dir_fd, fd;
++    LONG seq;
++    uid_t uid = getuid();
++
++    dir_fd = open_activation_dir();
++    if (dir_fd == -1) return FALSE;
++
++    seq = InterlockedIncrement(&claim_seq);
++    snprintf(claim_name, sizeof(claim_name), ".wayland-act-claim-%u-%u",
++             (unsigned int)getpid(), (unsigned int)seq);
++    if (renameat(dir_fd, "wayland-activation", dir_fd, claim_name) == -1)
++    {
++        close(dir_fd);
++        return FALSE;
++    }
++
++    fd = openat(dir_fd, claim_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    unlinkat(dir_fd, claim_name, 0);
++    close(dir_fd);
++    if (fd == -1) return FALSE;
++
++    if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) || st.st_uid != uid ||
++        (st.st_mode & 077) || st.st_size <= 0 || st.st_size > 1100)
++    {
++        close(fd);
++        return FALSE;
++    }
++
++    while (total < sizeof(buf) - 1)
++    {
++        ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
++        if (n < 0)
++        {
++            if (errno == EINTR) continue;
++            close(fd);
++            return FALSE;
++        }
++        if (n == 0) break;
++        total += (size_t)n;
++    }
++    close(fd);
++    buf[total] = 0;
++
++    errno = 0;
++    ts_ms = strtoll(buf, &nl, 10);
++    if (errno != 0 || nl == buf || *nl != '\n' || ts_ms < 0) return FALSE;
++
++    tok = nl + 1;
++    tok_len = strlen(tok);
++    if (tok_len > 0 && tok[tok_len - 1] == '\n') tok[--tok_len] = 0;
++    if (!valid_activation_token(tok) || tok_len >= out_size) return FALSE;
++
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) == -1) return FALSE;
++    now_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++    if (now_ms < ts_ms || now_ms - ts_ms > 15000) return FALSE;
++
++    memcpy(out, tok, tok_len + 1);
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
++
++static BOOL consume_activation_token(char *out, size_t out_size)
++{
++    const char *token;
++
++    if (take_handoff_activation_token(out, out_size))
++    {
++        unsetenv("XDG_ACTIVATION_TOKEN");
++        return TRUE;
++    }
++
++    if ((token = getenv("XDG_ACTIVATION_TOKEN")) && valid_activation_token(token) &&
++        strlen(token) < out_size)
++    {
++        strcpy(out, token);
++        unsetenv("XDG_ACTIVATION_TOKEN");
++        return TRUE;
++    }
++    return FALSE;
++}
++
++void wayland_surface_activate_with_token(struct wayland_surface *surface, BOOL is_new_toplevel)
++{
++    char token[1025];
++
++    if (!process_wayland.activation || !surface || !surface->wl_surface ||
++        !wayland_surface_is_toplevel(surface))
++        return;
++    if (!process_name || !strcmp(process_name, "explorer.exe") || !strcmp(process_name, "wineboot.exe"))
++        return;
++    if (is_new_toplevel && NtUserGetWindowRelative(surface->hwnd, GW_OWNER))
++        return;
++    if (NtUserGetWindowLongW(surface->hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
++        return;
++    if (!consume_activation_token(token, sizeof(token)))
++        return;
++
++    TRACE("hwnd=%p activating surface=%p\n", surface->hwnd, surface);
++    xdg_activation_v1_activate(process_wayland.activation, token, surface->wl_surface);
++    wl_display_flush(process_wayland.wl_display);
++}
++
+ /**********************************************************************
+  *          wayland_surface_make_toplevel
+  *
+@@ -499,7 +691,6 @@ static void wayland_surface_init_fractional_scale(struct wayland_surface *surfac
+ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+ {
+     const char *app_id = getenv("TRANSOM_APP_ID");
+-    const char *token;
+     struct wayland_win_data *parent;
+     HWND owner;
+     WCHAR text[1024];
+@@ -545,14 +736,7 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+     wl_surface_commit(surface->wl_surface);
+     /* Only forward the launcher-provided token for the first normal
+      * application window. The compositor decides whether to grant focus. */
+-    if (process_wayland.activation && !owner && process_name &&
+-        strcmp(process_name, "explorer.exe") && strcmp(process_name, "wineboot.exe") &&
+-        !(NtUserGetWindowLongW(surface->hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) &&
+-        (token = getenv("XDG_ACTIVATION_TOKEN")) && *token && strlen(token) <= 1024)
+-    {
+-        xdg_activation_v1_activate(process_wayland.activation, token, surface->wl_surface);
+-        unsetenv("XDG_ACTIVATION_TOKEN");
+-    }
++    wayland_surface_activate_with_token(surface, TRUE);
+     wl_display_flush(process_wayland.wl_display);
+ 
+     return;
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 4a76ccfd2fcc27c3700599332cc398751e6e44d3..dc28293c471f678024406b3442f3f025e3239b41 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -346,6 +346,7 @@ void color_management_init(void);
+ struct wayland_surface *wayland_surface_create(HWND hwnd);
+ void wayland_surface_destroy(struct wayland_surface *surface);
+ void wayland_surface_make_toplevel(struct wayland_surface *surface);
++void wayland_surface_activate_with_token(struct wayland_surface *surface, BOOL is_new_toplevel);
+ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+                                      struct wayland_surface *parent);
+ void wayland_surface_clear_role(struct wayland_surface *surface);
+@@ -477,6 +478,7 @@ RGNDATA *get_region_data(HRGN region);
+ LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset);
+ LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
++void WAYLAND_ActivateWindow(HWND hwnd, HWND previous);
+ void WAYLAND_DestroyWindow(HWND hwnd);
+ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect);
+ void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor);
+@@ -485,6 +487,7 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
+ void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);
+ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style);
+ void WAYLAND_SetWindowText(HWND hwnd, LPCWSTR text);
++UINT WAYLAND_ShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp);
+ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT *pos);
+ void WAYLAND_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags);
+ UINT WAYLAND_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param);
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+index 6adcc2d85ec3e8e5d450b9e27d0fd8343c58c3e5..8d14e913023bfdeeb41fcc23924c4cb541ea6905 100644
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -36,6 +36,7 @@ char *process_name = NULL;
+ 
+ static const struct user_driver_funcs waylanddrv_funcs =
+ {
++    .pActivateWindow = WAYLAND_ActivateWindow,
+     .pClipboardWindowProc = WAYLAND_ClipboardWindowProc,
+     .pClipCursor = WAYLAND_ClipCursor,
+     .pDesktopWindowProc = WAYLAND_DesktopWindowProc,
+@@ -50,6 +51,7 @@ static const struct user_driver_funcs waylanddrv_funcs =
+     .pSetWindowIcons = WAYLAND_SetWindowIcons,
+     .pSetWindowStyle = WAYLAND_SetWindowStyle,
+     .pSetWindowText = WAYLAND_SetWindowText,
++    .pShowWindow = WAYLAND_ShowWindow,
+     .pSysCommand = WAYLAND_SysCommand,
+     .pUpdateLayeredWindow = WAYLAND_UpdateLayeredWindow,
+     .pUpdateDisplayDevices = WAYLAND_UpdateDisplayDevices,
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 7d9350ae27a6d5fb8b7dd0a69fdf23af298a27b8..a474f49d245804326bdeccb08a3e7e414f42462f 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -400,6 +400,41 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
+     return FALSE;
+ }
+ 
++/***********************************************************************
++ *           WAYLAND_ActivateWindow
++ */
++void WAYLAND_ActivateWindow(HWND hwnd, HWND previous)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++
++    TRACE("hwnd=%p previous=%p\n", hwnd, previous);
++
++    if (!process_wayland.activation) return;
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
++        wayland_surface_activate_with_token(surface, FALSE);
++    wayland_win_data_release(data);
++}
++
++/***********************************************************************
++ *           WAYLAND_ShowWindow
++ */
++UINT WAYLAND_ShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp)
++{
++    switch (cmd)
++    {
++    case SW_SHOW:
++    case SW_SHOWNORMAL:
++    case SW_RESTORE:
++    case SW_SHOWMAXIMIZED:
++    case SW_SHOWDEFAULT:
++        WAYLAND_ActivateWindow(hwnd, NULL);
++        break;
++    }
++    return ~0;
++}
++
+ /***********************************************************************
+  *           WAYLAND_DestroyWindow
+  */
