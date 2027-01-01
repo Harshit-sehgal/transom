@@ -1,5 +1,6 @@
 """Runtime choice requires matching local evidence and explicit consent."""
 import json
+import os
 
 import test_transom as base
 from test_transom import T
@@ -97,3 +98,25 @@ class RuntimeChoice(base.Base):
         self.assertEqual(self.app.conf['runtime'], self.local)
         self.assertEqual(self.w.cli('runtime', 'rollback', 'demo').returncode, 0)
         self.assertEqual(self.app.conf['runtime_selection'], 'default')
+
+    @base.needs_bwrap
+    def test_prepare_refreshes_before_recommended_switch_and_preserves_rollback(self):
+        os.utime(T.RUNTIME / 'share/wine/wine.inf', (1111111111, 1111111111))
+        os.utime(T.BASE / 'runtimes/other/share/wine/wine.inf', (1234567890, 1234567890))
+        self.record(self.local, 100)
+        self.app.save(dict(self.app.conf, runtime='stale-default'))
+        pending = self.w.app('pending')
+        pending.save(dict(pending.conf, runtime='stale-default', runtime_pending={'staged': True, 'original': 1, 'target': 'other', 'new_build': self.local, 'old_build': self.current}))
+        self.assertNotEqual(self.w.cli('runtime', 'use', 'demo', '--recommended', env={'WAYLAND_DISPLAY': ''}).returncode, 0)
+        prep = self.w.cli('_prepare')
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(self.app.conf['runtime'], runtimes.identity(T.RUNTIME))
+        self.assertEqual(pending.conf['runtime'], 'stale-default')
+        self.assertIn('runtime_pending', pending.conf)
+        res = self.w.cli('runtime', 'use', 'demo', '--recommended', env={'WAYLAND_DISPLAY': ''})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.app.prefix / '.update-timestamp').read_text(), '1234567890\n')
+        self.assertEqual((self.app.dir / 'prefix.previous/.update-timestamp').read_text(), '1111111111\n')
+        self.assertEqual(self.w.cli('runtime', 'rollback', 'demo').returncode, 0)
+        self.assertEqual(self.app.conf['runtime_selection'], 'default')
+        self.assertEqual((self.app.prefix / '.update-timestamp').read_text(), '1111111111\n')

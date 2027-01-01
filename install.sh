@@ -118,23 +118,30 @@ roots = {os.path.abspath(base), os.path.realpath(base)}
 runtimes = tuple(os.path.join(root, d) for root in roots for d in (b'runtime/', b'runtimes/'))
 launchers = {os.path.join(root, name) for root in roots for name in (b'lib/transom', b'lib/tools/transom-manager')}
 launchers.update(os.path.join(bindir, name) for name in (b'transom', b'transom-manager'))
+other = None
 for pid in os.listdir(b'/proc'):
     if not pid.isdigit() or pid == installer or int(pid) == os.getpid():
         continue
     prefix = b'/proc/' + pid
     try:
         if os.readlink(prefix + b'/exe').startswith(runtimes):
-            print(int(pid))
-            break
+            other = other or int(pid)
+            continue
     except OSError:
         pass
     try:
         with open(prefix + b'/cmdline', 'rb') as f:
-            if not launchers.isdisjoint(f.read().split(b'\0')):
-                print(int(pid))
-                break
+            args = f.read().split(b'\0')
+            if not launchers.isdisjoint(args):
+                if b'_prepare' in args:
+                    print(int(pid))
+                    break
+                other = other or int(pid)
     except OSError:
         pass
+else:
+    if other is not None:
+        print(other)
 PYTHON
 }
 refuse_if_running() {

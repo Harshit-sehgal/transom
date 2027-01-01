@@ -415,7 +415,10 @@ class App:
     @property
     def conf(self):
         try:
-            return json.loads(self.conf_file.read_text())
+            data = json.loads(self.conf_file.read_text())
+            if not isinstance(data, dict):
+                raise ValueError('expected a JSON object')
+            return data
         except ValueError as e:
             die(f'{self.conf_file} is not valid JSON ({e}). Correct it: a comma after the last entry is a usual cause')
 
@@ -3290,7 +3293,7 @@ def cmd_prepare_apps(args):
                 lock.seek(0)
                 with contextlib.suppress(OSError, ValueError):
                     pid = int(lock.read())
-                    if args == ['stop'] and b'_prepare' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                    if args == ['stop'] and b'_prepare' in Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0'):
                         os.kill(pid, signal.SIGTERM)
                 time.sleep(0.25)
         else:
@@ -3304,6 +3307,8 @@ def cmd_prepare_apps(args):
         lock.flush()
         os.nice(10)
 
+        if stop.is_set():
+            return
         with contextlib.suppress(SystemExit, OSError):
             cmd_prepare([])
 

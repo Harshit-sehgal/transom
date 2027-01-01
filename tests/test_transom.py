@@ -2380,12 +2380,14 @@ class Updates(Base):
         self.assertEqual((app.data / 'calls.log').read_text().count('wineboot'), 1)
 
     def test_prepare_brings_all_apps_up_to_date(self):
-        names, inf = ('a', 'b', 'c', 'half', 'odd'), self.w.base / 'runtime/share/wine/wine.inf'
+        names, inf = ('a', 'b', 'c', 'half', 'odd', 'nullish', 'listish'), self.w.base / 'runtime/share/wine/wine.inf'
         apps = {n: self.w.app(n) for n in names}
         apps['half'].save({**apps['half'].conf, 'installing': True})
         (apps['a'].data / 'fail-boot').write_text('')
         inf.write_text('a newer wine.inf')
         apps['odd'].conf_file.write_text('no JSON')
+        apps['nullish'].conf_file.write_text('null')
+        apps['listish'].conf_file.write_text('[]')
         r = self.w.cli('_prepare')
         self.assertEqual(r.returncode, 0, r.stderr)
         for n in 'bc':
@@ -2393,6 +2395,30 @@ class Updates(Base):
         for n in ('a', 'half'):     # at the next start
             self.assertNotEqual(apps[n].conf['runtime'], T.runtime_id())
         self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+
+    def test_prepare_recovers_after_mid_prepare_kill_and_stale_lock(self):
+        app = self.w.app('a')
+        (self.w.base / 'runtime/share/wine/wine.inf').write_text('a newer wine.inf')
+        wine = self.w.base / 'runtime/bin/wine'
+        original = wine.read_text()
+        wine.write_text(original.replace('\n', '\ntouch "$HOME/started"; sleep 5\n', 1))
+        p = subprocess.Popen([str(LAUNCHER), '_prepare'], env=self.w.env)
+        try:
+            end = time.time() + 10
+            while not list((self.w.base / 'cache').glob('prepare-*/home/started')) and time.time() < end:
+                time.sleep(0.05)
+            self.assertTrue(list((self.w.base / 'cache').glob('prepare-*')))
+            self.assertEqual((self.w.base / 'cache/prepare.lock').read_text().strip(), str(p.pid))
+            p.kill()
+            p.wait(5)
+        finally:
+            wine.write_text(original)
+        self.assertEqual(self.w.cli('_prepare', 'stop').returncode, 0)
+        r = self.w.cli('_prepare')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(list((self.w.base / 'cache').glob('prepare-*')))
+        self.assertTrue((self.w.base / 'cache/prefix.zip').exists())
+        self.assertEqual(app.conf['runtime'], T.runtime_id())
 
     def test_prepare_stops_after_the_app_it_is_at(self):
         apps = [self.w.app(n) for n in 'ab']
