@@ -842,7 +842,6 @@ def media_button(method, status):
 
 def cmd_media(args):
     """Runs beside an open app: show what it plays to the desktop, send it the media keys, and change its colours with the desktop's"""
-    import gi
     from gi.repository import Gio, GLib
     app, _ = get(args)
     entries = app.conf['entries']
@@ -1211,13 +1210,14 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
                             stdout=log, stderr=log, stdin=subprocess.DEVNULL, pass_fds=pass_fds).returncode
         if getattr(app, 'selected_display', None) and not work:
             tail = ''
+            stop_stage = read_stop_stage(app)
             if rc:
                 with contextlib.suppress(OSError):
                     tail = read_log(app, 65536)
                 # Stop can end a running app with a nonzero status. Check the
                 # marker under the session lock, keeping specific failure reports.
-                app.expected_exit = (inside / 'stopped').exists() and diagnostics.classify(tail) == 'APPLICATION_EXITED'
-            diagnostics.record(app, rc, conf['_backend'], tail, getattr(app, 'timings', {}))
+                app.expected_exit = bool(stop_stage) and diagnostics.classify(tail) == 'APPLICATION_EXITED'
+            diagnostics.record(app, rc, conf['_backend'], tail, getattr(app, 'timings', {}), stop=stop_stage)
             # A guest may crash or return a normal nonzero status. Only host evidence
             # of a lost compositor may suppress native mode on the next start.
             if not rc or (conf['_backend'] == 'wayland' and not desktop.wayland_socket(RUN)):
@@ -1284,23 +1284,62 @@ def delete_app(app):
     app.dir.rmdir()
 
 
+def read_stop_stage(app):
+    """Return the allowlisted stop stage recorded in app.inside/stopped (empty file -> 'close')."""
+    raw = read_under(app.inside, app.inside / 'stopped', 32)
+    if raw is None:
+        return ''
+    stage = raw.decode('utf-8', 'replace').strip()
+    if not stage:
+        return 'close'
+    return stage if stage in diagnostics.STOP_STAGES else ''
+
+
+def mark_stop_stage(app, stage):
+    """Record a stop stage in app.inside/stopped without clobbering a higher escalation stage."""
+    if not stage or stage not in diagnostics.STOP_STAGES:
+        return
+    with contextlib.suppress(OSError):
+        app.inside.mkdir(parents=True, exist_ok=True, mode=0o700)
+        current = read_stop_stage(app)
+        if diagnostics.STOP_STAGES.index(stage) >= diagnostics.STOP_STAGES.index(current):
+            write_under(app.inside, app.inside / 'stopped', stage.encode())
+
+
 def lock_app(app):
     """Close the app (wine is told to quit; a launcher that does not let go is ended) and return its lock, held. While
     it is held no sandbox starts."""
     app.inside.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = open(app.inside / 'lock', 'w')
+    sent_sigterm = False
     for i in range(80):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if sent_sigterm:
+                tail = ''
+                with contextlib.suppress(OSError):
+                    tail = read_log(app, 65536)
+                with contextlib.suppress(OSError):
+                    with open(app.dir / 'last-run.log', 'ab') as log:
+                        log.write(b'[transom] stop: sent SIGTERM to launcher\n')
+                raw_backend = read_under(app.inside, app.inside / 'backend', 8)
+                backend = raw_backend.decode() if raw_backend in (b'x11', b'wayland') else ''
+                diagnostics.record(app, -signal.SIGTERM, backend, tail, {}, stop='sigterm')
+                for f in SESSION_FILES:
+                    (app.inside / f).unlink(missing_ok=True)
             return lock
         except BlockingIOError:
             if i % 10 == 0:
+                if i == 0:
+                    mark_stop_stage(app, 'wineserver_kill')
                 send_line(app, 'wineserver -k')
             if i == 40:     # wine is stuck: the launcher that holds the sandbox ends it with its own end (bwrap --die-with-parent)
                 try:
                     pid = int((app.inside / 'pid').read_text())
                     if b'transom' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                        mark_stop_stage(app, 'sigterm')
                         os.kill(pid, signal.SIGTERM)
+                        sent_sigterm = True
                 except (OSError, ValueError):
                     pass
             time.sleep(0.25)
@@ -3221,9 +3260,8 @@ def cmd_list(args):
 
 def close_app(app):
     """Close the app as Windows does when it shuts down, so that it can save its settings. False if it is still open after that"""
-    with contextlib.suppress(OSError):      # for new_prefix: Wine ends without an error
-        (app.inside / 'stopped').touch()
-    if send_line(app, 'wineboot -e -f; wineserver -k'):
+    mark_stop_stage(app, 'close')
+    if send_line(app, 'timeout 10 wineboot -e -f; wineserver -k'):
         for _ in range(60):
             time.sleep(0.25)
             if not send_line(app, ''):

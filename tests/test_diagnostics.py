@@ -2,7 +2,10 @@
 import io
 import json
 from unittest.mock import patch
+from open_with import NotepadDiagnostics
 from test_transom import Base, T
+
+__all__ = ['Diagnostics', 'NotepadDiagnostics']
 
 
 class Diagnostics(Base):
@@ -63,10 +66,50 @@ class Diagnostics(Base):
         T.diagnostics.record(self.app, 1, 'wayland', log, {'configuration': 13})
         data = T.diagnostics.result(self.app, self.app.conf, [])
         self.assertEqual(data['failure'], 'APPLICATION_CRASHED')
+        self.assertEqual(data['exit_code'], 1)
+        self.assertEqual(data['stop'], '')
         self.assertEqual(data['timings_ms'], {'configuration': 13})
         self.assertNotIn('PRIVATE', (self.app.dir / 'session-result.json').read_text())
         T.diagnostics.record(self.app, 0, 'wayland', log, {})
-        self.assertEqual(T.diagnostics.result(self.app, {}, [])['failure'], '')
+        zero = T.diagnostics.result(self.app, {}, [])
+        self.assertEqual(zero['failure'], '')
+        self.assertEqual(zero['exit_code'], 0)
+        self.assertEqual(zero['stop'], '')
+
+    def test_stop_observability_and_sanitization(self):
+        log = 'PRIVATE /home/alice/secret.doc closing'
+        T.diagnostics.record(self.app, 137, 'wayland', log, {}, stop='close')
+        raw_text = (self.app.dir / 'session-result.json').read_text()
+        self.assertNotIn('PRIVATE', raw_text)
+        self.assertNotIn('/home/alice', raw_text)
+        raw = json.loads(raw_text)
+        self.assertEqual(raw['failure'], 'APPLICATION_EXITED')
+        self.assertEqual(raw['exit_code'], 137)
+        self.assertEqual(raw['stop'], 'close')
+        res = T.diagnostics.result(self.app, self.app.conf, [])
+        self.assertEqual((res['failure'], res['exit_code'], res['stop']), ('APPLICATION_EXITED', 137, 'close'))
+
+        # Stop stage never downgrades a crash classification and persists negative signal exit codes.
+        T.diagnostics.record(self.app, -15, 'x11', 'PRIVATE Unhandled page fault', {}, stop='sigterm')
+        crash = T.diagnostics.result(self.app, self.app.conf, [])
+        self.assertEqual((crash['failure'], crash['exit_code'], crash['stop']), ('APPLICATION_CRASHED', -15, 'sigterm'))
+        self.assertNotIn('PRIVATE', (self.app.dir / 'session-result.json').read_text())
+
+        # Untrusted stop values are rejected on write and read; non-int exit codes (including bool) become None.
+        T.diagnostics.record(self.app, 137, 'wayland', '', {}, stop='../secret')
+        raw_text = (self.app.dir / 'session-result.json').read_text()
+        self.assertNotIn('secret', raw_text)
+        self.assertEqual(json.loads(raw_text)['stop'], '')
+        self.assertEqual(T.diagnostics.result(self.app, {}, [])['stop'], '')
+
+        for payload, want_rc, want_stop in (
+            ({'failure': 'APPLICATION_EXITED', 'exit_code': True, 'stop': '../secret'}, None, ''),
+            ({'failure': 'APPLICATION_EXITED', 'exit_code': '137', 'stop': 123}, None, ''),
+            ({'failure': 'APPLICATION_EXITED', 'exit_code': 0, 'stop': 'wineserver_kill'}, 0, 'wineserver_kill'),
+        ):
+            (self.app.dir / 'session-result.json').write_text(json.dumps(payload))
+            got = T.diagnostics.result(self.app, {}, [])
+            self.assertEqual((got['exit_code'], got['stop']), (want_rc, want_stop))
 
     def test_unreadable_history(self):
         for s in ('[', '[]', '{"failure":"bogus"}', '{"failure":{}}', 'x' * 5000):
