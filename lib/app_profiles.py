@@ -105,19 +105,28 @@ def _report(conf):
     }
 
 
-def _busy(path, directory=False):
+def _busy(path, directory=False, *, probe=fcntl.LOCK_EX):
     # Unlike lock_app this never signals the sandbox or creates a lock file.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0))
     except FileNotFoundError:
         return directory
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, probe | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
     finally:
         os.close(fd)
     return False
+
+
+def theme_watched(app):
+    # The settings listener holds an exclusive lock. Two simultaneous
+    # document launches must not mistake each other's probes for it.
+    try:
+        return _busy(app.inside / 'appearance', probe=fcntl.LOCK_SH)
+    except OSError:
+        return False
 
 
 def session_busy(app):

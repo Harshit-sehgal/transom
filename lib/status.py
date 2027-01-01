@@ -32,6 +32,7 @@ class Status:
         self.app, self.bus, self.read, self.send = app, bus, read, send
         self.desktop_id, self.icon = desktop_id, icon
         self.registration = self.watcher = self.notice = None
+        self.notice_waiting = False
         self.enabled = app.conf.get('notifications') is not False
         self.next_notice = self.next_action = 0
         self.title, self.state = app.name, 'Passive'
@@ -101,7 +102,14 @@ class Status:
             return
         raw = self.read(self.app.dir, self.app.data / 'notice', 640)
         if not raw or len(raw) != 640 or raw == self.notice:
+            self.notice_waiting = False
             return
+        # Wine can publish the balloon while rewriting the tray snapshot.
+        # Give the icon one poll to appear before sending a passive notice.
+        if self.state != 'Active' and not self.notice_waiting:
+            self.notice_waiting = True
+            return
+        self.notice_waiting = False
         self.notice = raw
         self.next_notice = time.monotonic() + 2
         title, body = label(raw[:128]), label(raw[128:])

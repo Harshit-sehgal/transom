@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
+import sys
 import time
 
 from virtual_display import display
@@ -25,11 +26,23 @@ def start(stack, root, libexec, bus, running, wait_service):
 
 
 def drive(screen, flags, targets):
-    def x(*args):
+    def x(*args, timeout=8, stderr=None):
         return subprocess.check_output(['xdotool', *args], env=dict(os.environ, DISPLAY=screen),
-                                       timeout=8, text=True).strip()
+                                       timeout=timeout, stderr=stderr, text=True).strip()
     pattern = '^Save ' if flags & 1 else '^Open '
-    window = x('search', '--sync', '--onlyvisible', '--name', pattern).splitlines()[-1]
+    # A transient X window can disappear during enumeration. Retry only the
+    # lookup, before focusing or typing, within the original search timeout.
+    search = ('search', '--sync', '--onlyvisible', '--name', pattern)
+    deadline = time.monotonic() + 8
+    try:
+        matches = x(*search, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        print(error.stderr, file=sys.stderr, end='')
+        remaining = deadline - time.monotonic()
+        if error.returncode != 1 or 'BadWindow' not in error.stderr or remaining <= 0:
+            raise
+        matches = x(*search, timeout=remaining)
+    window = matches.splitlines()[-1]
     x('windowfocus', '--sync', window)
     time.sleep(.35)
     if not targets:

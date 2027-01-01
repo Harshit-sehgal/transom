@@ -15,7 +15,7 @@ Real recordings of Transom 0.2.1, with animation around them. The parts that are
 
 It is an alternative to plain Wine, Bottles and similar tools. What is different:
 
-- **Apps that Wine cannot run.** The Wine in it carries 151 patches on top of [wine-uwp](https://github.com/designgears/wine-uwp).
+- **Apps that Wine cannot run.** The Wine in it carries 191 patches on top of [wine-uwp](https://github.com/designgears/wine-uwp).
   Together they make the [Aside](https://aside.com) browser run, and other apps that are built with WinUI 3 or packed as MSIX. They
   also repair things in new versions of Firefox, Krita, ShareX, Git for Windows and others.
 - **Apps by name.** You do not look for installers. Transom reads the catalogue of Microsoft's `winget`, which has thousands of
@@ -28,7 +28,7 @@ It is an alternative to plain Wine, Bottles and similar tools. What is different
 What is in it:
 
 - **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds
-  151 patches. Most were made for Transom. One is a later fix from Wine itself. Four of them bring in work from wine-ultimate, qwilight-linux and wine-pogue, among it the
+  191 patches. Most were made for Transom. One is a later fix from Wine itself. Four of them bring in work from wine-ultimate, qwilight-linux and wine-pogue, among it the
   graphics code that WinUI 3 windows need: [NOTICE.md](NOTICE.md) names the authors. [docs/ASIDE.md](docs/ASIDE.md) describes the
   patches that Aside needed.
 - **A launcher** in Python with no dependencies outside the standard library. It gives every app its own Wine folder and
@@ -198,13 +198,13 @@ change the launcher or Wine, and the [issues](https://github.com/Harshit-sehgal/
 
 ## How it was made
 
-Transom is written with heavy use of an AI tool, Claude Code. Commits and patches made with it say so in a `Co-Authored-By` line; some
-of the early Wine patches have no such line. The Wine project does not accept code written by AI, so do not send these patches to it.
+Transom is written with heavy use of AI tools. Many earlier commits and patches note this in a `Co-Authored-By` line; other commits
+and later Wine patches do not. The Wine project does not accept code written by AI, so do not send these patches to it.
 
 ## Build it yourself
 
     scripts/build-wine                    # the runtime, in Docker; under half an hour on a fast laptop
-    scripts/make-release 0.2.1            # the release files, in ./dist
+    scripts/make-release 0.5.0            # the release files, in ./dist
     ./install.sh --local dist
 
     python3 -m unittest discover -s tests   # offline tests, about four minutes

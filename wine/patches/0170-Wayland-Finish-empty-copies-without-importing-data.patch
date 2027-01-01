@@ -1,0 +1,86 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Finish empty copies without importing data
+
+A zero-byte GTK copy left the next KWin drop waiting for its source.
+A clean end of stream completes the copy even if there is nothing to
+deliver to OLE. Keep empty clipboard imports out and continue to reject
+timeouts, oversized payloads and read errors without confirming them.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -156,23 +156,18 @@
+     if (!(buffer = malloc(buffer_size)))
+     {
+         ERR("failed to allocate read buffer\n");
+-        goto out;
++        goto failed;
+     }
+ 
+     do
+     {
+-        if (!transfer_ready(fd, POLLIN, deadline) || total > TRANSFER_LIMIT)
+-        {
+-            total = 0;
+-            goto out;
+-        }
++        if (!transfer_ready(fd, POLLIN, deadline) || total > TRANSFER_LIMIT) goto failed;
+         nread = read(fd, buffer + total, buffer_size - total);
+         if (nread == -1 && errno == EINTR) continue;
+         if (nread == -1)
+         {
+             TRACE("failed to read from fd (errno: %d)\n", errno);
+-            total = 0;
+-            goto out;
++            goto failed;
+         }
+         else if (nread > 0)
+         {
+@@ -180,14 +175,13 @@
+             if (total == buffer_size)
+             {
+                 unsigned char *new_buffer;
+-                if (total > TRANSFER_LIMIT) { total = 0; goto out; }
++                if (total > TRANSFER_LIMIT) goto failed;
+                 buffer_size = min(buffer_size * 2, TRANSFER_LIMIT + 1);
+                 new_buffer = realloc(buffer, buffer_size);
+                 if (!new_buffer)
+                 {
+                     ERR("failed to reallocate read buffer\n");
+-                    total = 0;
+-                    goto out;
++                    goto failed;
+                 }
+                 buffer = new_buffer;
+             }
+@@ -195,15 +189,14 @@
+     } while (nread != 0);
+ 
+     TRACE("read %d bytes\n", total);
+-
+-out:
+-    if (total == 0 && buffer != NULL)
+-    {
+-        free(buffer);
+-        buffer = NULL;
+-    }
++    /* A clean EOF, including an empty transfer, completes a Wayland COPY. */
+     *size_out = total;
+     return buffer;
++
++failed:
++    free(buffer);
++    *size_out = 0;
++    return NULL;
+ }
+ 
+ static void *export_unicode_text(void *data, size_t size, size_t *ret_size)
+@@ -776,7 +769,7 @@
+      * conversion or the Windows target subsequently rejects the payload. */
+     if (drop && wl_data_offer_get_version(drop) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
+         wl_data_offer_finish(drop);
+-    ret = format->import(data, size, ret_size);
++    ret = size ? format->import(data, size, ret_size) : NULL;
+     if (ret != data) free(data);
+     return ret;
+ }

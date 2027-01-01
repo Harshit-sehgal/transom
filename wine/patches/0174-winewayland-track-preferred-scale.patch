@@ -1,0 +1,148 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Notify per-monitor windows about unambiguous preferred scale changes
+
+For normal managed toplevels using automatic monitor DPI, synchronize
+the Win32 monitor only when one active output matches the new scale.
+Wayland does not provide absolute toplevel coordinates. Estimate the
+Win32 position from the last offset within the previous output.
+
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -75,6 +75,7 @@
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_DROP,
+     WM_WAYLAND_SET_FOREGROUND,
++    WM_WAYLAND_DPI_CHANGED,
+ };
+ 
+ enum wayland_surface_config_state
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -300,6 +300,8 @@
+     struct wayland_win_data *data;
+     struct wayland_surface *surface;
+     double scale = scale_fixed / 120.0;
++    const char *monitor_dpi = getenv("TRANSOM_MONITOR_DPI");
++    BOOL notify;
+     HWND hwnd = user_data;
+ 
+     TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
+@@ -312,6 +314,7 @@
+     }
+ 
+     surface->window.scale = scale;
++    notify = wayland_surface_is_toplevel(surface) && monitor_dpi && !strcmp(monitor_dpi, "1");
+ 
+     /* reattach client surfaces as their rects have changed */
+     update_client_surfaces(hwnd);
+@@ -325,6 +328,7 @@
+ 
+     wayland_win_data_release(data);
+ 
++    if (notify) NtUserPostMessage(hwnd, WM_WAYLAND_DPI_CHANGED, 0, 0);
+     NtUserExposeWindowSurface(hwnd, 0, NULL);
+ }
+ 
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -610,6 +610,87 @@
+     NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
+ }
+ 
++/* A Wayland toplevel has no global position. Only assign a new Win32
++ * monitor when the compositor's preferred scale identifies exactly one
++ * attached display. Keep the last known offset within that display. */
++static BOOL monitor_for_dpi(UINT dpi, RECT *bounds)
++{
++    DISPLAY_DEVICEW device = {.cb = sizeof(device)};
++    DEVMODEW mode = {.dmSize = sizeof(mode)};
++    UNICODE_STRING name;
++    BOOL found = FALSE;
++    HMONITOR monitor;
++    UINT i, x, y;
++    RECT rect;
++
++    for (i = 0; !NtUserEnumDisplayDevices(NULL, i, &device, 0); ++i)
++    {
++        if (!(device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
++        RtlInitUnicodeString(&name, device.DeviceName);
++        if (!NtUserEnumDisplaySettings(&name, ENUM_CURRENT_SETTINGS, &mode, 0)) continue;
++        SetRect(&rect, mode.dmPosition.x, mode.dmPosition.y, mode.dmPosition.x + mode.dmPelsWidth,
++                mode.dmPosition.y + mode.dmPelsHeight);
++        if (!(monitor = NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) ||
++            !NtUserGetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y) || x != dpi || y != dpi) continue;
++        if (found) return FALSE;
++        *bounds = rect;
++        found = TRUE;
++    }
++    return found;
++}
++
++/* Run on the window thread. Do not call into app code while holding a
++ * Wayland lock, or pass a 64-bit Unix stack address to a WoW64 callback. */
++static void wayland_update_dpi(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    MONITORINFO mi = {.cbSize = sizeof(mi)};
++    UINT dpi, old_dpi, context;
++    HMONITOR monitor;
++    RECT rect, target;
++    LONG width, height, x, y;
++    RECT *suggested = NULL;
++    SIZE_T size = sizeof(*suggested);
++    ULONG_PTR zero_bits = 0;
++
++    if (!NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE(NtUserGetWindowDpiAwarenessContext(hwnd))) return;
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (!(surface = data->wayland_surface) || !wayland_surface_is_toplevel(surface) ||
++        !surface->window.visible || surface->window.minimized || surface->window.state)
++    {
++        wayland_win_data_release(data);
++        return;
++    }
++    dpi = (UINT)(surface->window.scale * 96.0 + 0.5);
++    wayland_win_data_release(data);
++    if (dpi < 96 || dpi > 384 || !(old_dpi = NtUserGetDpiForWindow(hwnd)) || dpi == old_dpi) return;
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    if (!NtUserGetWindowRect(hwnd, &rect, 0) || !(monitor = NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) ||
++        !NtUserGetMonitorInfo(monitor, &mi) || !monitor_for_dpi(dpi, &target)) goto done;
++
++    width = ((LONGLONG)(rect.right - rect.left) * dpi + old_dpi / 2) / old_dpi;
++    height = ((LONGLONG)(rect.bottom - rect.top) * dpi + old_dpi / 2) / old_dpi;
++    if (width <= 0 || height <= 0) goto done;
++    x = target.left + (LONGLONG)(rect.left - mi.rcMonitor.left) * dpi / old_dpi;
++    y = target.top + (LONGLONG)(rect.top - mi.rcMonitor.top) * dpi / old_dpi;
++    x = max(target.left, min(x, target.right - width));
++    y = max(target.top, min(y, target.bottom - height));
++#ifdef _WIN64
++    if (NtCurrentTeb()->WowTebOffset) zero_bits = 0x7fffffff;
++#endif
++    if (NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&suggested, zero_bits, &size,
++                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) goto done;
++    SetRect(suggested, x, y, x + width, y + height);
++    if (NtUserSetWindowPos(hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER |
++                           SWP_NOOWNERZORDER | SWP_NOSENDCHANGING) && NtUserGetDpiForWindow(hwnd) == dpi)
++        send_message(hwnd, WM_DPICHANGED, MAKELONG(dpi, dpi), (LPARAM)suggested);
++    size = 0;
++    NtFreeVirtualMemory(GetCurrentProcess(), (void **)&suggested, &size, MEM_RELEASE);
++done:
++    NtUserSetThreadDpiAwarenessContext(context);
++}
++
+ /**********************************************************************
+  *           WAYLAND_WindowMessage
+  */
+@@ -626,6 +707,9 @@
+     case WM_WAYLAND_CONFIGURE:
+         wayland_configure_window(hwnd);
+         return 0;
++    case WM_WAYLAND_DPI_CHANGED:
++        wayland_update_dpi(hwnd);
++        return 0;
+     case WM_WAYLAND_SET_FOREGROUND:
+         /* An asynchronous activation may arrive after the compositor moved
+          * focus to another toplevel or another application. */

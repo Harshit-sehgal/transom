@@ -93,6 +93,33 @@ class Native(unittest.TestCase):
         self.assertFalse(lab_native.focused_dialog(trace + '{app} xdg_toplevel#60.destroy()', 'Create'))
         self.assertFalse(lab_native.focused_dialog(trace + '{app} wl_keyboard#29.leave(20, wl_surface#53)', 'Create'))
 
+    def test_autohotkey_waits_for_the_dialog_to_own_the_keyboard(self):
+        def verify(predicate, failure):
+            if not predicate():
+                raise RuntimeError(failure)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            folder = home / 'Downloads'
+            folder.mkdir()
+            lab.lab_matrix.inputs('autohotkey', home, 2)
+            lab_native.prepare('autohotkey', home, 2)
+            log = home / 'last-run.log'
+            log.write_text('get_xdg_surface(new id xdg_surface#35, wl_surface#30)\n'
+                           'xdg_surface#35.get_toplevel(new id xdg_toplevel#36)\n'
+                           'xdg_toplevel#36.set_title("Transom dialog 2")\n'
+                           'wl_keyboard#22.enter(3, wl_surface#33, array[0])\n')
+            args = ('autohotkey', home, 2, 0, {}, lambda title: True, None)
+            with patch.object(lab_native, 'wait_for', verify), patch.object(lab_native, 'send') as send:
+                with self.assertRaisesRegex(RuntimeError, 'keyboard focus'):
+                    lab_native.exercise(*args, app=home)
+                send.assert_not_called()
+                log.write_text(log.read_text() + 'wl_keyboard#22.enter(4, wl_surface#30, array[0])\n')
+                with self.assertRaisesRegex(RuntimeError, 'acknowledgement missing'):
+                    lab_native.exercise(*args, app=home)
+                send.assert_called_once_with({}, '', 'key', 'Return')
+            self.assertTrue((folder / 'example 2.ahk').read_text().startswith('#NoTrayIcon\n'))
+
     def test_calculator_first_run_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp)

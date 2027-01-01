@@ -33,6 +33,12 @@ LEFT_SHIFT = 50
 END = 115
 A_POSITION = 38
 ESCAPE = 9
+RIGHT_WIN = 134
+RIGHT_ALT = 108
+APOSTROPHE = 48
+DEAD_ACUTE_DE = 21
+Q_POSITION = 24
+E_POSITION = 26
 
 
 @contextmanager
@@ -67,7 +73,7 @@ def nested_desktop(world, env, layout):
     # Use the private X server's keymap, with the same layout in Weston's config.
     world.run.chmod(0o700)
     config = world.root / 'weston.ini'
-    config.write_text('[keyboard]\nkeymap_model=pc105\nkeymap_layout=' + layout +
+    config.write_text('[keyboard]\nrepeat-rate=0\nkeymap_model=pc105\nkeymap_options=compose:rwin\nkeymap_layout=' + layout +
                       '\n[shell]\nbinding-modifier=alt\nanimation=none\nclose-animation=none\nstartup-animation=none\n')
     socket = 'transom-input'
     proc = subprocess.Popen(['weston', '--backend=x11-backend.so', '--shell=desktop-shell.so',
@@ -109,7 +115,9 @@ def exercise(world, app, send, env, backend, layout, row):
     log = app.dir / 'last-run.log'
     with (stage as socket, patch.dict(os.environ, {'WAYLAND_DISPLAY': socket} if native else {}),
           ThreadPoolExecutor(1) as pool):
-        task = pool.submit(T.sandbox, app, 'timeout 125 wine "$HOME/input_probe.exe"', work=False)
+        queue_altgr = backend == 'x11' and layout == 'de'
+        command = 'timeout 125 wine "$HOME/input_probe.exe"' + (' --queue-altgr' if queue_altgr else '')
+        task = pool.submit(T.sandbox, app, command, work=False)
 
         def trace():
             return T.read_log(app) if log.is_file() else ''
@@ -185,10 +193,33 @@ def exercise(world, app, send, env, backend, layout, row):
             expect('focus_return', 'A', first, second)
             send((END,), (A_POSITION,))
             expect('resumed_text', 'A', first + 'a', second)
+            if layout == 'us':
+                send((RIGHT_WIN,), (APOSTROPHE,), (E_POSITION,))
+                expect('composed_text', 'A', first + 'aé', second)
+            else:
+                send((RIGHT_ALT, Q_POSITION), (RIGHT_ALT, E_POSITION), (DEAD_ACUTE_DE,), (E_POSITION,))
+                expect('composed_text', 'A', first + 'a@€é', second)
+                if queue_altgr:
+                    # The last chord must not apply AltGr to an earlier plain E.
+                    send((RIGHT_ALT, Q_POSITION), (E_POSITION,), (RIGHT_ALT, E_POSITION))
+                    expect('queued_text', 'A', first + 'a@€é@e€', second)
             send((ESCAPE,))
             status = task.result(timeout=25)
             if status:
                 raise RuntimeError(f'unclean exit ({status})')
+            if queue_altgr and trace().splitlines().count('input-queued-altgr') != 4:
+                raise RuntimeError('queued AltGr sequence was not exercised')
+            if native:
+                # The German AltGr+E also sends E. Check just the final sequence.
+                keys = ('15c', '028', '012') if layout == 'us' else ('00d', '012')
+                expected = [code + sign for code in keys for sign in '+-']
+                lines = trace().splitlines()
+                row['compose_scans'] = {}
+                for route in ('key', 'raw'):
+                    events = [line.split('\t')[1] for line in lines if line.startswith(f'input-{route}\t')]
+                    row['compose_scans'][route] = events[-len(expected):]
+                    if row['compose_scans'][route] != expected:
+                        raise RuntimeError(f'Compose lost {route} events: {events}')
             row['passed'].append('close')
         finally:
             if not task.done():
@@ -211,7 +242,7 @@ def probe(runtime, backends, layouts):
                                 '-mwindows', '-Wall', '-Wextra', '-lgdi32'], check=True, timeout=60)
                 row['passed'].append('compile')
                 subprocess.run(['setxkbmap', '-rules', 'evdev', '-model', 'pc105',
-                                '-layout', layout, '-variant', '', '-option', ''],
+                                '-layout', layout, '-variant', '', '-option', '', '-option', 'compose:rwin'],
                                env=env, check=True, timeout=10)
                 with patch.object(T, 'RUNTIME', runtime), keyboard(env['DISPLAY']) as send:
                     exercise(world, app, send, env, backend, layout, row)

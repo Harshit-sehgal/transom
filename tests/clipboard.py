@@ -44,7 +44,7 @@ class Clipboard(unittest.TestCase):
         samples.append(('text/rtf', br'{\rtf1\ansi Transom \b bold\b0}'))
         with (compositor(world.run, 'kwin') as socket,
               patch.dict(os.environ, WAYLAND_DISPLAY=socket), patch.object(T, 'RUNTIME', runtime),
-              ThreadPoolExecutor(1) as executor):
+              ThreadPoolExecutor(2) as executor):
             env = dict(os.environ, WAYLAND_DISPLAY=socket, XDG_RUNTIME_DIR=str(world.run))
             task = executor.submit(T.sandbox, app, 'timeout 100 wine "$HOME/clipboard.exe"', work=False)
 
@@ -58,7 +58,16 @@ class Clipboard(unittest.TestCase):
             ready(0)
             for i, (mime, data) in enumerate(samples):
                 with self.subTest(mime=mime):
+                    if mime == 'text/html':
+                        (downloads / 'read-text').touch()
+                        ready('locked')
                     subprocess.run(['wl-copy', '--type', mime], input=data, env=env, check=True, timeout=5)
+                    if mime == 'text/html':
+                        # Confirm KWin received the new offer while Win32 still
+                        # has the clipboard open, then let the reader release it.
+                        types = subprocess.check_output(['wl-paste', '--list-types'], env=env, timeout=5)
+                        self.assertIn(b'text/html', types.splitlines())
+                        (downloads / 'copied-html').touch()
                     ready(i + 1)
                     for _ in range(30):
                         types = subprocess.check_output(['wl-paste', '--list-types'], env=env, timeout=5)
@@ -66,7 +75,20 @@ class Clipboard(unittest.TestCase):
                             break
                         time.sleep(.1)
                     self.assertIn(b'wine', types.lower())
-                    actual = subprocess.check_output(['wl-paste', '--type', mime, '--no-newline'], env=env, timeout=5)
+                    paste = ['wl-paste', '--type', mime, '--no-newline']
+                    if mime.startswith('text/plain'):
+                        ready('paste')
+                        request = executor.submit(subprocess.check_output, paste, env=env, timeout=5)
+                        # Give KWin time to request the data under the reader lock.
+                        time.sleep(.15)
+                        (downloads / 'requested-text').touch()
+                        actual = request.result(timeout=6)
+                    else:
+                        actual = subprocess.check_output(paste, env=env, timeout=5)
+                    if mime == 'text/rtf':
+                        self.assertIn(b'application/rtf', types.splitlines())
+                        alias = subprocess.check_output(['wl-paste', '--type', 'application/rtf', '--no-newline'], env=env, timeout=5)
+                        self.assertEqual(alias, data)
                     if mime == 'text/uri-list':
                         self.assertEqual([T.documents.local_path(uri) for uri in actual.decode().splitlines()], [shared, second])
                     elif mime.startswith('text/plain'):

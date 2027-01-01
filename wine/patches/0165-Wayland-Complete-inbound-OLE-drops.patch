@@ -1,0 +1,127 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Complete inbound OLE drops
+
+GTK can retire a drag before writing its payload when Wine destroys
+the offer in the drop callback. Keep it until the target reads the pipe,
+and discard abandoned offers on window destruction. Send DragOver after
+DragEnter so user32 records the effect for an OLE-only drop target.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -971,9 +971,28 @@
+ 
+ static pthread_mutex_t drop_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int drop_fd = -1;
++static struct wayland_data_offer *drop_offer;
+ static HWND drop_target;
+ static POINT drop_pt;
+ static struct data_device_format *drop_format;
++
++/* Caller holds drop_lock. The target can disappear before WM_WAYLAND_DROP. */
++static void discard_pending_drop(void)
++{
++    if (drop_fd < 0) return;
++    close(drop_fd);
++    drop_fd = -1;
++    wayland_data_offer_destroy(drop_offer);
++    drop_offer = NULL;
++    wl_display_flush(process_wayland.wl_display);
++}
++
++void wayland_cancel_drop(HWND hwnd)
++{
++    pthread_mutex_lock(&drop_lock);
++    if (hwnd == drop_target) discard_pending_drop();
++    pthread_mutex_unlock(&drop_lock);
++}
+ 
+ static void data_device_leave(void *data, struct wl_data_device *device)
+ {
+@@ -1016,15 +1035,19 @@
+     if (drag.format)
+     {
+         pthread_mutex_lock(&drop_lock);
+-        if (drop_fd >= 0) close(drop_fd);
++        discard_pending_drop();
+         drop_fd = wayland_data_offer_get_import_fd(drag.offer, drag.format->mime_type);
+         drop_target = drag.hwnd;
+         drop_pt = drag.pt;
+         drop_format = drag.format;
+-        if (drop_fd >= 0 && !NtUserPostMessage(drop_target, WM_WAYLAND_DROP, 0, 0))
+-        {
+-            close(drop_fd);
+-            drop_fd = -1;
++        if (drop_fd >= 0)
++        {
++            /* Ending the offer here can cancel the source before it writes
++             * the data. Transfer ownership to the window message instead. */
++            drop_offer = drag.offer;
++            drag.offer = NULL;
++            if (!NtUserPostMessage(drop_target, WM_WAYLAND_DROP, 0, 0))
++                discard_pending_drop();
+         }
+         pthread_mutex_unlock(&drop_lock);
+     }
+@@ -1033,6 +1056,7 @@
+ 
+ void wayland_receive_drop(HWND hwnd)
+ {
++    struct wayland_data_offer *offer;
+     struct wayland_win_data *data;
+     struct data_device_format *format;
+     struct format_entry *entry;
+@@ -1043,13 +1067,20 @@
+ 
+     pthread_mutex_lock(&drop_lock);
+     fd = drop_target == hwnd ? drop_fd : -1;
+-    if (fd >= 0) drop_fd = -1;
++    if (fd >= 0)
++    {
++        drop_fd = -1;
++        offer = drop_offer;
++        drop_offer = NULL;
++    }
+     pt = drop_pt;
+     format = drop_format;
+     pthread_mutex_unlock(&drop_lock);
+     if (fd < 0) return;
+     payload = import_format(fd, format, &size);
+     close(fd);
++    wayland_data_offer_destroy(offer);
++    wl_display_flush(process_wayland.wl_display);
+     if (!payload) return;
+     if (!(data = wayland_win_data_get(hwnd))) goto done;
+     if (!data->wayland_surface)
+@@ -1068,6 +1099,9 @@
+     entry->size = size;
+     memcpy(entry->data, payload, size);
+     NtUserMessageCall(0, WINE_DRAG_DROP_ENTER, total, (LPARAM)entry, NULL, NtUserDragDropCall, FALSE);
++    /* The first motion delivers DragEnter. A subsequent DragOver records
++     * the effect used by user32 to decide whether to call IDropTarget::Drop. */
++    NtUserMessageCall(hwnd, WINE_DRAG_DROP_DRAG, MAKELONG(pt.x,pt.y), DROPEFFECT_COPY, NULL, NtUserDragDropCall, FALSE);
+     if (NtUserMessageCall(hwnd, WINE_DRAG_DROP_DRAG, MAKELONG(pt.x,pt.y), DROPEFFECT_COPY, NULL, NtUserDragDropCall, FALSE))
+         NtUserMessageCall(hwnd, WINE_DRAG_DROP_DROP, 0, 0, NULL, NtUserDragDropCall, FALSE);
+     else
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -62,6 +62,7 @@
+  */
+ 
+ void wayland_receive_drop(HWND hwnd);
++void wayland_cancel_drop(HWND hwnd);
+ extern char *process_name;
+ extern struct wayland process_wayland;
+ 
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -99,6 +99,7 @@
+ 
+     pthread_mutex_unlock(&win_data_mutex);
+ 
++    wayland_cancel_drop(data->hwnd);
+     if (data->wayland_surface) wayland_surface_destroy(data->wayland_surface);
+     if (data->window_contents) wayland_shm_buffer_unref(data->window_contents);
+     free(data);

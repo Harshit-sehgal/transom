@@ -55,15 +55,26 @@ class Evidence(unittest.TestCase):
                                 focus_second=dict(focus='B', first=a, second=''),
                                 shifted_text=dict(focus='B', first=a, second=b),
                                 focus_return=dict(focus='A', first=a, second=b),
-                                resumed_text=dict(focus='A', first=a + 'a', second=b))
+                                resumed_text=dict(focus='A', first=a + 'a', second=b),
+                                composed_text=dict(focus='A', first='y[aé' if layout == 'us' else 'züa@€é', second=b))
+                if (backend, layout) == ('x11', 'de'):
+                    observed['queued_text'] = dict(focus='A', first='züa@€é@e€', second=b)
                 self.data['input']['results'].append(dict(backend=backend, layout=layout, status='passed',
                     observed=observed, passed=['compile', 'windows', *observed, 'close']))
+                if backend == 'wayland':
+                    codes = (['15c+', '15c-', '028+', '028-'] if layout == 'us' else ['00d+', '00d-']) + ['012+', '012-']
+                    self.data['input']['results'][-1]['compose_scans'] = dict(key=codes, raw=codes)
 
     def test_input_requires_layout_and_resumed_typing(self):
         cases = self.data['input']['results']
+        with patch.dict(cases[-1]['compose_scans'], raw=[]), self.assertRaisesRegex(ValueError, 'Compose'):
+            self.check()
         with patch.dict(cases[-1], layout='us'), self.assertRaisesRegex(ValueError, 'repeated input'):
             self.check()
-        for stage, field, value in [('layout_text', 'first', 'yß'), ('resumed_text', 'focus', 'B')]:
+        with patch.dict(cases[1]['observed']['queued_text'], first='züa@€é@€€'), self.assertRaisesRegex(ValueError, 'keyboard'):
+            self.check()
+        for stage, field, value in [('layout_text', 'first', 'yß'), ('resumed_text', 'focus', 'B'),
+                                    ('composed_text', 'first', 'züa@€e')]:
             with patch.dict(cases[-1]['observed'][stage], {field: value}), self.assertRaisesRegex(ValueError, 'keyboard'):
                 self.check()
 

@@ -130,6 +130,7 @@ glibc=$(run bash -c 'for f in /w/stage/opt/transom/bin/* /w/stage/opt/transom/li
   echo "graphics=1"
   echo "wayland=1"
   echo "wayland_drag=1"
+  echo "x11_drag=1"
   echo "monitor_dpi=1"
   echo "picker_parent=1"
   echo "picker_multi=1"

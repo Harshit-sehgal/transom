@@ -94,10 +94,17 @@ def check(folder, runtime):
             'shifted_text': ('B', first, second),
             'focus_return': ('A', first, second),
             'resumed_text': ('A', first + 'a', second),
+            'composed_text': ('A', first + ('aé' if key[1] == 'us' else 'a@€é'), second),
         }
+        if key == ('x11', 'de'):
+            expected['queued_text'] = ('A', first + 'a@€é@e€', second)
         require(case['passed'] == ['compile', 'windows', *expected, 'close'] and
                 case.get('observed') == {step: dict(focus=w, first=a, second=b)
                                          for step, (w, a, b) in expected.items()}, 'incorrect keyboard or focus evidence')
+        if key[0] == 'wayland':
+            codes = ['15c+', '15c-', '028+', '028-'] if key[1] == 'us' else ['00d+', '00d-']
+            codes.extend(['012+', '012-'])
+            require(case.get('compose_scans') == dict(key=codes, raw=codes), 'incorrect Compose scancodes')
 
     frameworks = read('framework')
     required = {(app, display) for app in ('win32', 'winforms', 'wpf') for display in ('x11', 'wayland')}

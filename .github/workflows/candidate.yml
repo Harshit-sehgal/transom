@@ -12,15 +12,28 @@ on:
       - 'scripts/unpack-candidate'
       - 'tests/clipboard.*'
       - 'tests/drop.*'
+      - 'tests/e2e.sh'
+      - 'tests/editor_picker.py'
       - 'tests/frame.*'
       - 'tests/framework.*'
+      - 'tests/gtk_chooser.py'
+      - 'tests/lab.py'
       - 'tests/lab_native.py'
       - 'tests/lab_desktop.py'
+      - 'tests/lab_documents.py'
+      - 'tests/lab_expanded.py'
+      - 'tests/lab_matrix.py'
+      - 'tests/notepad.c'
+      - 'tests/open_with.py'
+      - 'tests/stage.c'
+      - 'tests/tray.*'
+      - 'tests/virtual_display.py'
       - 'tests/warm.py'
       - 'tests/release_evidence.py'
       - 'lib/app_profiles.json'
       - 'tests/picker.*'
       - 'tests/graphics.*'
+      - 'tests/registration.*'
       - 'tests/input_probe.*'
       - 'tests/hotplug.py'
       - 'tests/recovery.py'
@@ -91,6 +104,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/installed/base/lib"
           python3 -I tests/open_with.py ../runtime 2>&1 | tee "$RUNNER_TEMP/evidence/open-with.log"
+          python3 -I tests/registration.py ../runtime 2>&1 | tee "$RUNNER_TEMP/evidence/registration.log"
           if grep -qx 'native_picker=1' ../runtime/BUILD-INFO; then
             python3 -I tests/picker.py ../runtime x86_64 i686 2>&1 | tee "$RUNNER_TEMP/evidence/picker.log"
           elif [ -f tests/picker.py ]; then
@@ -98,7 +112,7 @@ jobs:
             exit 1
           fi
         shell: bash
-      - name: Check recovery, tray actions and outbound Wayland drops
+      - name: Check recovery, tray actions and Wayland/X11 inbound/outbound drops
         shell: bash
         run: |
           cd "$RUNNER_TEMP/installed/base/lib"
@@ -196,7 +210,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: evidence-${{ github.run_id }}
+          # Keep a failed attempt's logs when a retry replaces the successful bundle.
+          name: evidence-${{ github.run_id }}${{ job.status != 'success' && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/evidence
             ${{ runner.temp }}/build/logs/build.log

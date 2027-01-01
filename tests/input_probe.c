@@ -5,6 +5,13 @@
 
 static HWND windows[2], edits[2];
 
+/* Record only the keys used by the two synthetic Compose sequences. */
+static void report_scan(const char *route, UINT scan, BOOL released)
+{
+    if (scan == 0x15c || scan == 0x28 || scan == 0x0d || scan == 0x12)
+        printf("input-%s\t%03x%c\n", route, scan, released ? '-' : '+');
+}
+
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
 {
     if (message == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE)
@@ -56,14 +63,16 @@ static void report_state(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    BOOL queue_altgr = argc == 2 && !strcmp(argv[1], "--queue-altgr");
     HINSTANCE instance = GetModuleHandleW(NULL);
     WNDCLASSW cls = {.lpfnWndProc = window_proc, .hInstance = instance,
                      .hbrBackground = (HBRUSH)(COLOR_WINDOW + 1), .lpszClassName = L"InputProbe"};
     const WCHAR *titles[] = {L"Transom Input A", L"Transom Input B"};
     MSG message;
     int status;
+    RAWINPUTDEVICE keyboard = {1, 6, 0, NULL}; /* foreground only */
 
     if (!RegisterClassW(&cls)) return 1;
     /* Neither window can cover the other's entire client area. */
@@ -80,12 +89,32 @@ int main(void)
         ShowWindow(windows[i], SW_SHOW);
     }
     /* A sent focus message can be handled within GetMessageW itself. */
+    if (!RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard))) return 7;
     if (!SetTimer(NULL, 0, 50, NULL)) return 6;
     report_state();
     while ((status = GetMessageW(&message, NULL, 0, 0)) > 0)
     {
+        if (message.message == WM_INPUT)
+        {
+            RAWINPUT raw;
+            UINT size = sizeof(raw);
+            if (GetRawInputData((HRAWINPUT)message.lParam, RID_INPUT, &raw, &size, sizeof(raw.header)) != (UINT)-1 &&
+                raw.header.dwType == RIM_TYPEKEYBOARD)
+                report_scan("raw", raw.data.keyboard.MakeCode | ((raw.data.keyboard.Flags & RI_KEY_E0) ? 0x100 : 0),
+                            raw.data.keyboard.Flags & RI_KEY_BREAK);
+        }
+        if (message.message == WM_KEYDOWN || message.message == WM_KEYUP)
+            report_scan("key", (message.lParam >> 16) & 0x1ff, message.message == WM_KEYUP);
+        if (queue_altgr && message.message == WM_KEYDOWN && ((message.lParam >> 16) & 0x1ff) == 0x138)
+        {
+            /* Let each burst (at most 12 events at 35 ms) queue up before translation. */
+            puts("input-queued-altgr");
+            fflush(stdout);
+            Sleep(600);
+        }
         if (message.message == WM_KEYUP && message.wParam == VK_ESCAPE)
         {
+            fflush(stdout);
             DestroyWindow(windows[0]);
             DestroyWindow(windows[1]);
             return 0;

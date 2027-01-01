@@ -22,8 +22,15 @@ XML = f'''<node><interface name="{WATCHER}">
 
 class Tray(unittest.TestCase):
     def test_actions(self):
+        self.tray_actions(notifications=True)
+
+    def test_actions_without_notifications(self):
+        self.tray_actions(notifications=False)
+
+    def tray_actions(self, notifications):
         world = World(self)
-        app = world.app(desktop={'tray': 'on'}, notifications=True)
+        world.run.chmod(0o700)
+        app = world.app(desktop={'tray': 'on'}, notifications=notifications)
         (app.prefix / 'system.reg').unlink()
         subprocess.run(['x86_64-w64-mingw32-gcc', Path(__file__).with_suffix('.c'), '-o',
                         app.home / 'tray.exe', '-lshell32'], check=True)
@@ -79,24 +86,30 @@ class Tray(unittest.TestCase):
                                   GLib.Variant('(s)', (ITEM,)), None, 0, 3000, None).unpack()[0]
             self.assertEqual(props['Title'], 'Transom ★')
             self.assertEqual(props['Status'], 'Active')
-            wait_for(lambda: notices, 'notification')
-            self.assertEqual(notices[0][4], '&lt;document&gt; saved')
-            self.assertEqual(notices[0][5], ['default', 'Open'])
-            for ident in (99, 91):
-                bus.emit_signal(None, notification_path, notify, 'ActionInvoked', GLib.Variant('(us)', (ident, 'default')))
-                bus.flush_sync(None)
-                if ident == 99:
-                    time.sleep(.4)
-                    self.assertFalse((app.home / 'activated').exists())
-            wait_for((app.home / 'activated').exists, 'notification activation')
-            (app.home / 'activated').unlink()
-            time.sleep(.4)
+            if notifications:
+                wait_for(lambda: notices, 'notification')
+                self.assertEqual(notices[0][4], '&lt;document&gt; saved')
+                self.assertEqual(notices[0][5], ['default', 'Open'])
+                for ident in (99, 91):
+                    bus.emit_signal(None, notification_path, notify, 'ActionInvoked', GLib.Variant('(us)', (ident, 'default')))
+                    bus.flush_sync(None)
+                    if ident == 99:
+                        time.sleep(.4)
+                        self.assertFalse((app.home / 'activated').exists())
+                wait_for((app.home / 'activated').exists, 'notification activation')
+                (app.home / 'activated').unlink()
+                time.sleep(.4)
             for method, marker in [('Activate', 'activated'), ('ContextMenu', 'context')]:
                 if method == 'ContextMenu':
                     time.sleep(.4)  # The bridge rate-limits clicks.
                 bus.call_sync(sender, path, ITEM, method, GLib.Variant('(ii)', (0, 0)), None, 0, 3000, None)
                 wait_for((app.home / marker).exists, method)
             self.assertEqual(task.result(timeout=30), 0)
+            if not notifications:
+                while GLib.MainContext.default().iteration(False):
+                    pass
+                self.assertEqual(notices, [])
+                self.assertFalse((app.data / 'notice').exists())
 
 
 if __name__ == '__main__':

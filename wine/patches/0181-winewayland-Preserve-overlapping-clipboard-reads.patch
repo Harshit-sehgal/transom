@@ -1,0 +1,257 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Preserve overlapping clipboard reads and exports
+
+A delayed read may arrive before the clipboard window learns the sequence
+of its own import. Keep that sequence while still the owner. A native
+reader can also ask for data while another Windows reader holds the lock.
+Retry those requests on the event queue. Bind each source to its sequence
+so that a later Windows copy can never satisfy an older request.
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -475,7 +475,22 @@
+  *          zwlr_data_control_source_v1 handling
+  */
+ 
+-static void wayland_data_source_export(struct data_device_format *format, int fd)
++#define CLIPBOARD_RETRY_MS 17
++#define CLIPBOARD_TIMEOUT_MS 1000
++
++/* The event thread owns the pending file descriptors. A slow reader or
++ * a locked clipboard must not allow an unbounded queue of paste requests. */
++static struct clipboard_export
++{
++    struct data_device_format *format;
++    int fd;
++    DWORD sequence;
++    LONGLONG deadline;
++} pending_exports[16];
++static unsigned int export_count;
++static LONGLONG export_retry_at;
++
++static BOOL wayland_data_source_export(struct data_device_format *format, int fd, DWORD sequence)
+ {
+     struct get_clipboard_params params = { .data_only = TRUE, .size = 1024 };
+     void *exported = NULL;
+@@ -483,10 +498,15 @@
+ 
+     TRACE("format=%u => mime=%s\n", format->clipboard_format, format->mime_type);
+ 
+-    if (!NtUserOpenClipboard(clipboard_hwnd, 0))
+-    {
+-        TRACE("failed to open clipboard for export\n");
+-        return;
++    if (!NtUserOpenClipboard(clipboard_hwnd, 0)) return FALSE;
++
++    /* The request belongs to the copy that advertised this source. Never
++     * deliver a newer Windows value to a reader of an older selection. */
++    if (NtUserGetClipboardSequenceNumber() != sequence)
++    {
++        TRACE("discarding export after a Windows clipboard change\n");
++        NtUserCloseClipboard();
++        return TRUE;
+     }
+ 
+     for (;;)
+@@ -508,28 +528,39 @@
+ 
+     if (exported != params.data) free(exported);
+     free(params.data);
++    return TRUE;
++}
++
++static void send_clipboard_data(DWORD sequence, const char *mime_type, int fd)
++{
++    struct data_device_format *format;
++    char *normalized = normalize_mime_type(mime_type);
++
++    format = normalized ? data_device_format_for_mime_type(normalized) : NULL;
++    free(normalized);
++    if (format && !wayland_data_source_export(format, fd, sequence) &&
++        export_count < ARRAY_SIZE(pending_exports))
++    {
++        LONGLONG now = monotonic_ms();
++        TRACE("clipboard busy, deferring export\n");
++        if (!export_count) export_retry_at = now + CLIPBOARD_RETRY_MS;
++        pending_exports[export_count++] = (struct clipboard_export){format, fd, sequence, now + CLIPBOARD_TIMEOUT_MS};
++        return;
++    }
++    close(fd);
+ }
+ 
+ static void data_control_source_send(void *data,
+                                      struct zwlr_data_control_source_v1 *source,
+                                      const char *mime_type, int32_t fd)
+ {
+-    struct data_device_format *format;
+-    char *normalized;
+-
+-    if ((normalized = normalize_mime_type(mime_type)) &&
+-        (format = data_device_format_for_mime_type(normalized)))
+-    {
+-        wayland_data_source_export(format, fd);
+-    }
+-    free(normalized);
+-    close(fd);
++    send_clipboard_data((UINT_PTR)data, mime_type, fd);
+ }
+ 
+ static void data_control_source_cancelled(void *data,
+                                           struct zwlr_data_control_source_v1 *source)
+ {
+-    struct wayland_data_device *data_device = data;
++    struct wayland_data_device *data_device = &process_wayland.data_device;
+ 
+     pthread_mutex_lock(&data_device->mutex);
+     zwlr_data_control_source_v1_destroy(source);
+@@ -726,11 +757,17 @@
+     LONGLONG retry_at, deadline;
+ } pending_selection;
+ 
+-void wayland_clipboard_cancel(void)
++static void cancel_selection(void)
+ {
+     if (pending_selection.offer) wayland_data_offer_destroy(pending_selection.offer);
+     pending_selection.offer = NULL;
+     pending_selection.deadline = 0;
++}
++
++void wayland_clipboard_cancel(void)
++{
++    cancel_selection();
++    while (export_count) close(pending_exports[--export_count].fd);
+ }
+ 
+ static void set_clipboard_offer(struct wayland_data_device *data_device,
+@@ -782,12 +819,11 @@
+         pending_selection.offer = NULL;
+     }
+     NtUserCloseClipboard();
+-    wayland_clipboard_cancel();
++    cancel_selection();
+     return TRUE;
+ }
+ 
+-/* Return a poll timeout, or -1 for normal blocking dispatch. */
+-int wayland_clipboard_retry(void)
++static int retry_selection(void)
+ {
+     LONGLONG now;
+ 
+@@ -796,13 +832,45 @@
+     if (now >= pending_selection.deadline)
+     {
+         WARN("clipboard remained busy, dropping selection\n");
+-        wayland_clipboard_cancel();
++        cancel_selection();
+         return -1;
+     }
+     if (now < pending_selection.retry_at) return pending_selection.retry_at - now;
+     if (import_selection()) return -1;
+-    pending_selection.retry_at = min(pending_selection.deadline, now + 17);
++    pending_selection.retry_at = min(pending_selection.deadline, now + CLIPBOARD_RETRY_MS);
+     return pending_selection.retry_at - now;
++}
++
++/* Return a poll timeout, or -1 for normal blocking dispatch. */
++int wayland_clipboard_retry(void)
++{
++    int timeout = retry_selection();
++    unsigned int i = 0;
++    LONGLONG now;
++
++    if (!export_count) return timeout;
++    now = monotonic_ms();
++    if (now >= export_retry_at)
++    {
++        while (i < export_count)
++        {
++            struct clipboard_export *request = pending_exports + i;
++            if (now >= request->deadline)
++                WARN("clipboard remained busy, dropping export\n");
++            else if (!wayland_data_source_export(request->format, request->fd, request->sequence))
++            {
++                i++;
++                continue;
++            }
++            close(request->fd);
++            *request = pending_exports[--export_count];
++            now = monotonic_ms();
++        }
++        if (!export_count) return timeout;
++        export_retry_at = now + CLIPBOARD_RETRY_MS;
++    }
++    if (timeout < 0 || export_retry_at - now < timeout) return export_retry_at - now;
++    return timeout;
+ }
+ 
+ static void handle_selection(struct wayland_data_device *data_device,
+@@ -811,7 +879,7 @@
+     DWORD committed;
+     char **p;
+ 
+-    wayland_clipboard_cancel();
++    cancel_selection();
+     if (data_offer)
+     {
+         wl_array_for_each(p, &data_offer->types)
+@@ -832,12 +900,13 @@
+     {
+         LONGLONG now = monotonic_ms();
+         TRACE("clipboard busy, deferring selection\n");
+-        /* A writer may already have called SetClipboardData, advancing
+-         * the sequence before CloseClipboard publishes the change. Retry
+-         * only against the last sequence observed after a close. */
+-        pending_selection.sequence = committed;
+-        pending_selection.retry_at = now + 17;
+-        pending_selection.deadline = now + 1000;
++        /* SetClipboardData can advance a writer's sequence before close.
++         * Use the last notification unless we still own the data. Our own
++         * delayed formats may be read before WM_CLIPBOARDUPDATE arrives. */
++        if (NtUserGetClipboardOwner() != clipboard_hwnd)
++            pending_selection.sequence = committed;
++        pending_selection.retry_at = now + CLIPBOARD_RETRY_MS;
++        pending_selection.deadline = now + CLIPBOARD_TIMEOUT_MS;
+     }
+ }
+ 
+@@ -877,21 +946,12 @@
+ static void data_source_send(void *data, struct wl_data_source *source,
+                              const char *mime_type, int32_t fd)
+ {
+-    struct data_device_format *format;
+-    char *normalized;
+-
+-    if ((normalized = normalize_mime_type(mime_type)) &&
+-        (format = data_device_format_for_mime_type(normalized)))
+-    {
+-        wayland_data_source_export(format, fd);
+-    }
+-    free(normalized);
+-    close(fd);
++    send_clipboard_data((UINT_PTR)data, mime_type, fd);
+ }
+ 
+ static void data_source_cancelled(void *data, struct wl_data_source *source)
+ {
+-    struct wayland_data_device *data_device = data;
++    struct wayland_data_device *data_device = &process_wayland.data_device;
+ 
+     pthread_mutex_lock(&data_device->mutex);
+     wl_data_source_destroy(source);
+@@ -1238,12 +1298,12 @@
+     if (wl_source)
+     {
+         wl_data_source_offer(wl_source, WINEWAYLAND_TAG_MIME_TYPE);
+-        wl_data_source_add_listener(wl_source, &data_source_listener, data_device);
++        wl_data_source_add_listener(wl_source, &data_source_listener, (void *)(UINT_PTR)sequence);
+     }
+     else
+     {
+         zwlr_data_control_source_v1_offer(zwlr_source, WINEWAYLAND_TAG_MIME_TYPE);
+-        zwlr_data_control_source_v1_add_listener(zwlr_source, &data_control_source_listener, data_device);
++        zwlr_data_control_source_v1_add_listener(zwlr_source, &data_control_source_listener, (void *)(UINT_PTR)sequence);
+     }
+ 
+     pthread_mutex_lock(&data_device->mutex);

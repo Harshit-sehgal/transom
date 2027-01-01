@@ -117,8 +117,10 @@ def prepare(name, home, attempt):
 
     if name == 'autohotkey':
         script = home / 'Downloads' / f'example {attempt}.ahk'
-        with script.open('a') as f:
-            f.write('FileAppend "dismissed", A_ScriptDir "\\ack.txt"\n')
+        # Wine's standalone tray can take focus after the dialog maps on Mutter.
+        # Only this generated dialog test opts out. tests/tray.py exercises the tray.
+        script.write_text('#NoTrayIcon\n' + script.read_text() +
+                          'FileAppend "dismissed", A_ScriptDir "\\ack.txt"\n')
 
 
 def exercise(name, home, attempt, start, env, window, launch, *, app=None):
@@ -207,7 +209,7 @@ def exercise(name, home, attempt, start, env, window, launch, *, app=None):
             send(env, '', 'key', 'alt+F4' if name == 'grepwin' else 'Escape')
             wait_for(lambda: focused(parent), 'dialog did not return to the owner')
     elif name == 'autohotkey':
-        wait_for(lambda: window(f'Transom dialog {attempt}'), 'dialog did not open')
+        wait_for(lambda: focused(f'Transom dialog {attempt}'), 'dialog did not receive keyboard focus')
         send(env, '', 'key', 'Return')
         ack = folder / 'ack.txt'
         wait_for(lambda: ack.exists() and ack.read_bytes() == b'dismissed', 'dialog acknowledgement missing')

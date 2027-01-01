@@ -21,6 +21,7 @@ static BOOL echo(HWND window, UINT format)
     SIZE_T len;
     BOOL result = FALSE;
 
+    if (GetClipboardOwner() == window || !IsClipboardFormatAvailable(format)) return FALSE;
     if (!OpenClipboard(window)) return FALSE;
     if (GetClipboardOwner() == window || !(data = GetClipboardData(format))) goto done;
     if (format == CF_HDROP && DragQueryFileW(data, 0xffffffff, NULL, 0) != 2) goto done;
@@ -54,6 +55,24 @@ done:
     return result;
 }
 
+static BOOL hold_reader(HWND window, const char *marker, const char *release)
+{
+    DWORD start = GetTickCount();
+    FILE *file;
+
+    if (!OpenClipboard(window)) return FALSE;
+    if ((file = fopen(marker, "w")))
+    {
+        fclose(file);
+        while (GetFileAttributesA(release) == INVALID_FILE_ATTRIBUTES)
+        {
+            if (GetTickCount() - start > 10000) break;
+            pump();
+        }
+    }
+    return CloseClipboard() && GetFileAttributesA(release) != INVALID_FILE_ATTRIBUTES;
+}
+
 int main(void)
 {
     UINT formats[] = {CF_UNICODETEXT, RegisterClipboardFormatW(L"HTML Format"),
@@ -70,6 +89,17 @@ int main(void)
         FILE *file = fopen(path, "w");
         if (!file) return 2;
         fclose(file);
+        if (i == 1)
+        {
+            /* Contend with a Linux paste, then with the next Linux copy. */
+            if (!hold_reader(window, "Downloads/ready-paste", "Downloads/requested-text")) return 10;
+            while (GetFileAttributesA("Downloads/read-text") == INVALID_FILE_ATTRIBUTES)
+            {
+                if (GetTickCount() - start > 10000) return 11;
+                pump();
+            }
+            if (!hold_reader(window, "Downloads/ready-locked", "Downloads/copied-html")) return 12;
+        }
         for (;;)
         {
             pump();

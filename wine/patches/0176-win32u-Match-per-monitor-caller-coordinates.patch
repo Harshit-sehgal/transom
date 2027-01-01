@@ -1,0 +1,21 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] win32u: Match per-monitor caller coordinates in monitor_from_rect
+
+A per-monitor-aware caller has no DPI transform. Do not scale just the
+output bounds to system DPI during the search. On two 1280-pixel outputs
+at 100% and 200%, that moved the entire second monitor into the first
+and MonitorFromRect returned NULL for the second display.
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -4800,6 +4800,9 @@
+     HMONITOR ret = 0;
+     RECT r;
+ 
++    /* Per-monitor callers supply physical coordinates. Scaling only the
++     * monitor bounds can move an entire neighbouring output off the rect. */
++    if (!dpi_from.num) dpi = no_dpi;
+     r = map_dpi_rect( *rect, dpi_from, dpi );
+ 
+     if (!lock_display_devices( FALSE )) return 0;

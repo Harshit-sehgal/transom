@@ -39,7 +39,8 @@ Run `python3 -I -m unittest discover -s tests -p test_release.py -v` to exercise
 
 Pull requests that change the runtime build a test candidate named
 `0.5.0-preview.RUN_ID`. Inspect the extracted-package logs for the frame pixel
-check, 32-bit and 64-bit dialogs, graphics, recovery and Linux file operations.
+check, 32-bit and 64-bit dialogs and COM registration (`tests/registration.py`),
+graphics, recovery and Linux file operations.
 Check the stable comparison, native startup and interactive reports separately.
 The default interactive checks exercise Notepad++ and SumatraPDF.
 
@@ -56,7 +57,9 @@ automatic menu launches through GIO and portal file selection in real applicatio
 `tests/release_evidence.py` checks the expected workflows, stable migration and rollback,
 the original and restored prefix digests, suite and build identities, all six framework
 results and four [keyboard layout and focus cases](INPUT.md) before archiving checks.json.
-The keyboard checks record the text typed after switching back to the first window.
+The keyboard checks verify the text typed after switching back to the first window,
+US Compose and German AltGr/dead-key output, queued X11 German AltGr input and Wayland
+Compose scan codes in both key messages and Raw Input.
 Inspect timing warnings in compatibility.json separately. Hardware remains untested in CI.
 Before promoting a preview, review the [guided desktop results](DESKTOP.md) for each supported
 GPU and desktop combination and record unresolved failures in the release notes.

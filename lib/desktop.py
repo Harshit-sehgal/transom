@@ -29,7 +29,7 @@ MIME = {'text/plain', 'text/markdown', 'text/x-python', 'application/json', 'app
 
 def features(metadata):
     return {key: metadata.get('desktop_api') == '2' and metadata.get(key) == '1'
-            for key in ('graphics', 'wayland', 'wayland_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'picker_parent', 'picker_multi', 'custom_frame', 'appearance', 'activation', 'bitmap_clipboard', 'clipboard', 'desktop_tray')}
+            for key in ('graphics', 'wayland', 'wayland_drag', 'x11_drag', 'monitor_dpi', 'window_identity', 'native_picker', 'picker_parent', 'picker_multi', 'custom_frame', 'appearance', 'activation', 'bitmap_clipboard', 'clipboard', 'desktop_tray')}
 
 
 def wayland_socket(run):
