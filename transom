@@ -604,9 +604,7 @@ def bwrap(app, conf, inside, extra_ro=(), net=True, extra_rw=(), xdisplay=None, 
     features = conf.get('_features', {})
     if '_backend' in conf:
         env.update(conf.get('_status_files', {}))
-        scheme = conf['_theme_scheme'] if '_theme_scheme' in conf else (
-            desktop_scheme() if theme_word(conf, None) is None and theme_word(conf, 1) == 'dark' else None)
-        if theme_word(conf, scheme) == 'dark':
+        if theme_word(conf, None) == 'dark':
             env['TRANSOM_DARK_FRAME'] = '1'
         if features.get('graphics'):
             env['TRANSOM_GRAPHICS'] = conf['_backend']
@@ -826,9 +824,7 @@ def theme_line(conf, scheme, accent=None):
 def initial_theme(app, conf):
     preferences = appearance.read() if runtimes.metadata(runtime_root(conf)).get('appearance') == '1' else None
     if not preferences:
-        app.theme_scheme = desktop_scheme()
-        return theme_line(conf, app.theme_scheme)
-    app.theme_scheme = preferences[0]
+        return theme_line(conf, desktop_scheme())
     theme = theme_line(conf, *preferences)
     if theme:
         app.watch_theme = json.dumps(preferences)
@@ -1112,8 +1108,6 @@ def sandbox(app, line, extra_ro=(), net=True, wait=True, extra_rw=(), gui=True, 
         die('install the missing Wayland libraries or choose X11: ' + ', '.join(missing) + '\n' + desktop.wayland_hint(missing))
     # The previous sandbox may have closed before it could accept the line.
     theme = initial_theme(app, conf) if gui and not work and getattr(app, 'deferred_theme', False) else ''
-    if hasattr(app, 'theme_scheme'):
-        conf['_theme_scheme'] = app.theme_scheme
     app.updates.mkdir(exist_ok=True)      # bound read only: it has to exist for a sandbox that stays open to see files put there later
     for f in SESSION_FILES:
         (inside / f).unlink(missing_ok=True)

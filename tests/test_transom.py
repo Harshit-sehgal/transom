@@ -1714,40 +1714,24 @@ class Run(Base):
             self.assertRegex(self.run_app(self.w.app('b', theme='light'))[0], r'theme\.exe light; ')
             self.assertNotIn('theme.exe', self.run_app(self.w.app('c', theme=False))[0])
 
-    def test_dark_frame_follows_effective_theme(self):
+    def test_dark_frame_only_on_explicit_dark_theme(self):
+        """TRANSOM_DARK_FRAME=1 is a launch-time static override that cannot clear on live dark->light switches."""
         app = self.w.app()
 
         def has_dark_frame(conf):
             cmd = T.bwrap(app, dict(app.conf, _backend='x11', **conf), app.inside)
             return any(cmd[i:i + 3] == ['--setenv', 'TRANSOM_DARK_FRAME', '1'] for i in range(len(cmd) - 2))
 
-        with mock.patch.object(T, 'desktop_scheme', return_value=2) as scheme:
+        with mock.patch.object(T, 'desktop_scheme', return_value=1) as scheme:
             self.assertTrue(has_dark_frame({'theme': 'dark'}))
             self.assertTrue(has_dark_frame({'desktop': {'theme': 'dark'}}))
             self.assertFalse(has_dark_frame({'theme': 'light'}))
             self.assertFalse(has_dark_frame({'theme': False}))
             self.assertFalse(has_dark_frame({'desktop': {'theme': 'off'}}))
-            scheme.assert_not_called()
             self.assertFalse(has_dark_frame({}))
+            self.assertFalse(has_dark_frame({'theme': 'system'}))
             self.assertFalse(has_dark_frame({'desktop': {'theme': 'system'}}))
-            self.assertEqual(scheme.call_count, 2)
-        with mock.patch.object(T, 'desktop_scheme', return_value=1) as scheme:
-            self.assertTrue(has_dark_frame({}))
-            self.assertTrue(has_dark_frame({'desktop': {'theme': 'system'}}))
-            self.assertFalse(has_dark_frame({'theme': False}))
-            self.assertFalse(has_dark_frame({'desktop': {'theme': 'off'}}))
-            self.assertEqual(scheme.call_count, 2)
-        with mock.patch.object(T, 'desktop_scheme', return_value=0):
-            self.assertFalse(has_dark_frame({}))
-        with mock.patch.object(T, 'desktop_scheme', return_value=None):
-            self.assertFalse(has_dark_frame({}))
-        with mock.patch.object(T, 'desktop_scheme', side_effect=AssertionError('should reuse _theme_scheme')):
-            self.assertTrue(has_dark_frame({'_theme_scheme': 1}))
-            self.assertFalse(has_dark_frame({'_theme_scheme': 2}))
-            self.assertFalse(has_dark_frame({'_theme_scheme': None}))
-        with mock.patch.object(T, 'desktop_scheme', return_value=1):
-            T.initial_theme(app, app.conf)
-            self.assertEqual(app.theme_scheme, 1)
+            scheme.assert_not_called()
 
     def test_hangwatch_line(self):
         app = self.w.app(hangwatch=True)
