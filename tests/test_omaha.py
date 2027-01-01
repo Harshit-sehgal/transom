@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+from unittest import mock
 import struct
 import subprocess
 import sys
@@ -206,6 +207,7 @@ class Check(unittest.TestCase):
         with self.assertRaises(UpdateError):
             omaha.check(RECIPE, "1.0", opener=boom)
 
+    @mock.patch.dict(os.environ, USER="unique-test-username")
     def test_request_has_no_identity(self):
         net = Net({OMAHA: lambda r: Resp(reply(), 200, OMAHA)})
         omaha.check(RECIPE, "1.0.0.0", opener=net)

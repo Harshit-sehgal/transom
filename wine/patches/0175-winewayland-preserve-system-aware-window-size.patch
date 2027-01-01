@@ -1,0 +1,28 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Preserve decorated system-aware window dimensions
+
+Use the DPI of the Win32 monitor that determines the surface pixel
+grid. The compositor can move a toplevel to a differently scaled
+output without reporting its new position in Win32 coordinates.
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -306,6 +306,17 @@
+ 
+     TRACE("hwnd=%p scale=%lf\n", hwnd, scale);
+ 
++    /* Wine maps a system-aware window into its Win32 monitor's pixel grid.
++     * Size the viewport for that buffer, even if the compositor moved the
++     * window to an output with a different preferred scale. */
++    if (monitor_dpi && !strcmp(monitor_dpi, "1") &&
++        NTUSER_DPI_CONTEXT_GET_AWARENESS(NtUserGetWindowDpiAwarenessContext(hwnd)) == DPI_AWARENESS_SYSTEM_AWARE &&
++        (NtUserGetWindowLongW(hwnd, GWL_STYLE) & (WS_CAPTION | WS_CHILD)) == WS_CAPTION)
++    {
++        UINT dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
++        if (dpi >= 96 && dpi <= 384) scale = dpi / 96.0;
++    }
++
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     if (!(surface = data->wayland_surface) || scale == surface->window.scale)
+     {

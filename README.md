@@ -15,7 +15,7 @@ Real recordings of Transom 0.2.1, with animation around them. The parts that are
 
 It is an alternative to plain Wine, Bottles and similar tools. What is different:
 
-- **Apps that Wine cannot run.** The Wine in it carries 151 patches on top of [wine-uwp](https://github.com/designgears/wine-uwp).
+- **Apps that Wine cannot run.** The Wine in it carries 191 patches on top of [wine-uwp](https://github.com/designgears/wine-uwp).
   Together they make the [Aside](https://aside.com) browser run, and other apps that are built with WinUI 3 or packed as MSIX. They
   also repair things in new versions of Firefox, Krita, ShareX, Git for Windows and others.
 - **Apps by name.** You do not look for installers. Transom reads the catalogue of Microsoft's `winget`, which has thousands of
@@ -28,7 +28,7 @@ It is an alternative to plain Wine, Bottles and similar tools. What is different
 What is in it:
 
 - **A patched Wine 11.22** (the "runtime"). It builds on [wine-uwp](https://github.com/designgears/wine-uwp) and adds
-  151 patches. Most were made for Transom. One is a later fix from Wine itself. Four of them bring in work from wine-ultimate, qwilight-linux and wine-pogue, among it the
+  191 patches. Most were made for Transom. One is a later fix from Wine itself. Four of them bring in work from wine-ultimate, qwilight-linux and wine-pogue, among it the
   graphics code that WinUI 3 windows need: [NOTICE.md](NOTICE.md) names the authors. [docs/ASIDE.md](docs/ASIDE.md) describes the
   patches that Aside needed.
 - **A launcher** in Python with no dependencies outside the standard library. It gives every app its own Wine folder and
@@ -41,7 +41,7 @@ is downloaded from its publisher when you install it, and the publisher's terms 
 
 - A PC with an Intel or AMD processor (x86-64).
 - glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39, or anything later. Arch works too.
-- A desktop with X11, or Wayland with XWayland (the default on GNOME and KDE).
+- X11 or XWayland. Native Wayland is also available on compatible runtimes. See [Desktop integration](docs/DESKTOP.md).
 - `bubblewrap`, `xdg-dbus-proxy`, `python3`, `openssl`, `cabextract`, `zstd`, `curl` and `fontconfig`. The installer names
   the ones that are missing, with the command that adds them.
 - About 1 GB for the runtime, and 1 to 3 GB for each app.
@@ -76,14 +76,45 @@ by themselves. If yours has it but did not load it, `doctor` gives the command.
     transom update [NAME | --all]
     transom auto-update on|off|status
     transom stop NAME
+    transom backup NAME PATH
+    transom restore NAME PATH
+    transom prepare
     transom logs NAME
     transom remove NAME
 
 `transom --help` lists all of them.
 
-**Your files.** An app sees your Downloads folder. A file that you open with `transom run NAME FILE` is visible too, but only that
-one file: some programs cannot save to it, because they write a new file beside it. To work on files elsewhere, add their
-folder to `"share"` (below).
+**Backup and recovery.** Close the app and run `transom backup APP PATH` to save its private data and settings.
+Use `transom restore APP PATH` for a missing installation. Only restore trusted archives.
+See [recovery](docs/RECOVERY.md) for the scope of a backup and how to prepare a fresh Wine environment ahead of time.
+
+**Optional GTK manager.** With a release that includes the manager, use
+`./install.sh --manager` and open Transom Manager from the app menu or run `transom-manager`. It requires GTK 4 and PyGObject
+(`gir1.2-gtk-4.0` and `python3-gi` on Ubuntu). From a source checkout, run
+`tools/transom-manager` against your installed apps. Install local apps, search, back up, restore, switch runtimes, adjust desktop
+settings, grant folder access or repair missing launchers. The [manager guide](docs/MANAGER.md)
+explains confirmation and recovery. The launcher works independently of GTK.
+
+**Verified releases.** For a tagged build with GitHub attestations, follow the
+[verification guide](docs/RELEASE.md) to verify the installer before running it
+and require provenance for the release manifest.
+
+**Testing a different Wine build.** `transom runtime list` shows installed builds and the apps that depend on them.
+You can pin one app to a local build and keep a rollback copy. See [Runtime management and real-app tests](docs/RUNTIMES.md)
+for switching, recovery and importing local results with `transom compatibility`.
+
+**Desktop integration.** Run `transom doctor --desktop` to inspect your session. Try
+`transom run putty --display wayland` for one launch. [Desktop integration](docs/DESKTOP.md)
+covers automatic Wayland selection, native file dialogs, Open With, scaling and autostart.
+[Remembered documents](docs/DOCUMENTS.md) covers one-time access, remembered files and recovering staged edits.
+Use `transom test desktop NAME --guided` to record local observations on your desktop.
+See [framework checks](docs/FRAMEWORKS.md) for Win32, WinForms and WPF coverage.
+
+**Your files.** An app normally sees Downloads. Use `transom permissions deny NAME downloads` to hide it.
+Open a file with `transom run NAME -- FILE` or register an editor with `transom desktop associate NAME text/plain`.
+The Documents portal can pass individual files to a running app. A shared working folder supports
+editors that save by replacing a file, even without that portal.
+Use `transom permissions grant NAME DIRECTORY` only for folders you trust the app to change.
 
 **Updates.** Transom looks for new versions every five hours. It starts to do that with the first app that has a source for
 updates; `transom auto-update off` stops it.
@@ -157,8 +188,8 @@ For games, use Steam for Linux with Proton. It is made for them and Transom is n
 
 ## Is it safe?
 
-An app cannot see your home folder, your SSH keys, your other apps or the desktop's services. It can use the network, your
-Downloads folder and, unless you isolate it, the X11 screen, where any program can watch the others.
+By default, an app can use the network, Downloads, the display and any documents you open with it.
+Shared X11 allows programs to watch other X11 windows. Native Wayland exposes your compositor's protocols.
 [SECURITY.md](SECURITY.md) says what the sandbox stops and what it does not. Please read it before you use a browser
 for important accounts or run a program that you do not trust.
 
@@ -171,13 +202,13 @@ change the launcher or Wine, and the [issues](https://github.com/Harshit-sehgal/
 
 ## How it was made
 
-Transom is written with heavy use of an AI tool, Claude Code. Commits and patches made with it say so in a `Co-Authored-By` line; some
-of the early Wine patches have no such line. The Wine project does not accept code written by AI, so do not send these patches to it.
+Transom is written with heavy use of AI tools. Many earlier commits and patches note this in a `Co-Authored-By` line; other commits
+and later Wine patches do not. The Wine project does not accept code written by AI, so do not send these patches to it.
 
 ## Build it yourself
 
     scripts/build-wine                    # the runtime, in Docker; under half an hour on a fast laptop
-    scripts/make-release 0.2.1            # the release files, in ./dist
+    scripts/make-release 0.5.0            # the release files, in ./dist
     ./install.sh --local dist
 
     python3 -m unittest discover -s tests   # offline tests, about four minutes

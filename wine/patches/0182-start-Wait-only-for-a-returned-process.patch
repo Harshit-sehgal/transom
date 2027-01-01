@@ -1,0 +1,40 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] start: Wait only for a returned process
+
+ShellExecuteExW may launch a shortcut through a context menu without
+returning a process handle. Zero then indicates dispatch only. Log that
+the child status is unknown instead of using an uninitialized exit code.
+For a waitable child, propagate its exit code or report a failed wait.
+
+diff --git a/programs/start/start.c b/programs/start/start.c
+--- a/programs/start/start.c
++++ b/programs/start/start.c
+@@ -670,6 +670,13 @@
+ 		HANDLE hJob;
+ 		JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+ 
++		/* A successful context menu invocation may not return a process handle. */
++		if (!opts.sei.hProcess)
++		{
++			WINE_WARN("Shell dispatch succeeded without a process handle, child exit status unknown.\n");
++			ExitProcess(0);
++		}
++
+ 		SetConsoleCtrlHandler(NULL, TRUE);
+ 		hJob = CreateJobObjectA(NULL, NULL);
+ 		/* Create a job where the child is associated... if the start.exe terminates
+@@ -685,8 +692,12 @@
+ 		SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &info, sizeof(info));
+ 		AssignProcessToJobObject(hJob, opts.sei.hProcess);
+ 
+-		WaitForSingleObject(opts.sei.hProcess, INFINITE);
+-		GetExitCodeProcess(opts.sei.hProcess, &exitcode);
++		if (WaitForSingleObject(opts.sei.hProcess, INFINITE) == WAIT_FAILED ||
++		    !GetExitCodeProcess(opts.sei.hProcess, &exitcode))
++		{
++			WINE_ERR("Failed to obtain child exit status, error %lu.\n", GetLastError());
++			ExitProcess(1);
++		}
+ 		ExitProcess(exitcode);
+ 	}
+ 

@@ -1,0 +1,57 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] server: Stop sibling walks at unlinked windows
+
+An HWND can be valid before its initial insertion and between unlinking
+and WM_NCDESTROY. A caller can also retrieve GW_CHILD just before another
+thread destroys that window. Following this entry with get_next_window()
+then walks the unlinked list using the children list's end marker.
+
+Keep the starting handle for inclusive enumeration. As in get_window_tree,
+an unlinked window has no next sibling. Reordering must also avoid using
+a detached entry as a Z-order anchor or promoting it on an expose event.
+
+diff --git a/server/window.c b/server/window.c
+--- a/server/window.c
++++ b/server/window.c
+@@ -979,7 +979,11 @@
+     }
+     else if (!is_desktop_window( win ))  /* siblings starting from specified window */
+     {
+-        for (child = win; child; child = get_next_window( child ))
++        /* An HWND can outlive its Z-order link during destruction. Its entry
++         * then belongs to parent->unlinked, which has a different list head. */
++        append_window_to_list( win, thread, 0, handles, count, max_count );
++        if (!win->is_linked) return;
++        for (child = get_next_window( win ); child; child = get_next_window( child ))
+             append_window_to_list( child, thread, 0, handles, count, max_count );
+     }
+     else  /* desktop window siblings */
+@@ -2602,7 +2606,7 @@
+     {
+         if (!parent) parent = get_desktop_window( current );
+         if (!(win = get_window( req->child ))) return;
+-        if (win->parent != parent) return;
++        if (win->parent != parent || !win->is_linked) return;
+         if (!(win = get_next_window( win ))) return;
+     }
+     else if (parent && !(win = get_first_child( parent ))) return;
+@@ -2724,8 +2728,8 @@
+             break;
+         default:
+             if (!(previous = get_window( req->previous ))) return;
+-            /* previous must be a sibling */
+-            if (previous->parent != win->parent)
++            /* Never insert a sibling into the parent's unlinked list. */
++            if (previous->parent != win->parent || (previous != win && !previous->is_linked))
+             {
+                 set_error( STATUS_INVALID_PARAMETER );
+                 return;
+@@ -3081,7 +3085,7 @@
+     struct window *ptr, *win;
+     struct rectangle tmp;
+ 
+-    if (!(win = get_window( window )) || !win->parent || !is_visible( win )) return;  /* nothing to do */
++    if (!(win = get_window( window )) || !win->is_linked || !is_visible( win )) return;  /* nothing to do */
+ 
+     map_point_raw_to_virt( win->desktop, &rect.left, &rect.top );
+     map_point_raw_to_virt( win->desktop, &rect.right, &rect.bottom );

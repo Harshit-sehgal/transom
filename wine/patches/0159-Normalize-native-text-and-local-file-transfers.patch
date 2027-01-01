@@ -1,0 +1,132 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] winewayland: Normalize pasted text, local file URIs and plain-text drag offers
+
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+index 877213a..617786e 100644
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -179,18 +179,21 @@ out:
+ static void *export_unicode_text(void *data, size_t size, size_t *ret_size)
+ {
+     DWORD byte_count;
++    size_t len = 0, i, j;
+     char *bytes;
+ 
+-    /* Wayland apps expect strings to not be zero-terminated, so avoid
+-     * zero-terminating the resulting converted string. */
+-    if (size >= sizeof(WCHAR) && ((WCHAR *)data)[size / sizeof(WCHAR) - 1] == 0)
+-        size -= sizeof(WCHAR);
+-
+-    RtlUnicodeToUTF8N(NULL, 0, &byte_count, data, size);
++    /* Clipboard allocations may include padding after the terminating NUL.
++     * Export just the string, and use LF for Linux text consumers. */
++    while (len < size / sizeof(WCHAR) && ((WCHAR *)data)[len]) ++len;
++    RtlUnicodeToUTF8N(NULL, 0, &byte_count, data, len * sizeof(WCHAR));
+     if (!(bytes = malloc(byte_count))) return NULL;
+-    RtlUnicodeToUTF8N(bytes, byte_count, &byte_count, data, size);
+-
+-    *ret_size = byte_count;
++    RtlUnicodeToUTF8N(bytes, byte_count, &byte_count, data, len * sizeof(WCHAR));
++    for (i = j = 0; i < byte_count; ++i)
++    {
++        if (bytes[i] == '\r' && i + 1 < byte_count && bytes[i + 1] == '\n') continue;
++        bytes[j++] = bytes[i];
++    }
++    *ret_size = j;
+     return bytes;
+ }
+ 
+@@ -203,15 +206,35 @@ static void *export_data(void *data, size_t size, size_t *ret_size)
+ static void *import_unicode_text(void *data, size_t size, size_t *ret_size)
+ {
+     DWORD wsize;
+-    WCHAR *ret;
++    size_t i, j, extra = 0;
++    WCHAR *ret, *tmp;
+ 
++    /* Normalize lone LFs to the CRLF pairs expected by Windows editors,
++     * preserving line endings already provided by a Windows source. */
++    size = strnlen(data, size);
+     RtlUTF8ToUnicodeN(NULL, 0, &wsize, data, size);
+     if (!(ret = malloc(wsize + sizeof(WCHAR)))) return NULL;
+     RtlUTF8ToUnicodeN(ret, wsize, &wsize, data, size);
+-    ret[wsize / sizeof(WCHAR)] = 0;
+-
+-    *ret_size = wsize + sizeof(WCHAR);
+-
++    for (i = 0; i < wsize / sizeof(WCHAR); ++i)
++        if (ret[i] == '\n' && (!i || ret[i-1] != '\r')) ++extra;
++    j = i + extra;
++    if (extra)
++    {
++        if (!(tmp = realloc(ret, (j + 1) * sizeof(WCHAR))))
++        {
++            free(ret);
++            return NULL;
++        }
++        ret = tmp;
++    }
++    *ret_size = (j + 1) * sizeof(WCHAR);
++    ret[j] = 0;
++    while (i && j != i)
++    {
++        WCHAR ch = ret[--i];
++        ret[--j] = ch;
++        if (ch == '\n' && (!i || ret[i-1] != '\r')) ret[--j] = '\r';
++    }
+     return ret;
+ }
+ 
+@@ -307,17 +330,21 @@ static void *import_files(void *data, size_t size, size_t *ret_size)
+     next = copy;
+     while ((line = strsep(&next, "\r\n")))
+     {
+-        char *src, *dst, *local;
++        char *src, *dst, *local, *path;
+         WCHAR *dos = NULL;
+         DROPFILES *tmp;
+         size_t bytes;
+-        if (strncmp(line, "file:///", 8)) continue;
+-        for (src = dst = line + 7; *src; src++)
++        if (!strncasecmp(line, "file://localhost/", 17)) path = line + 16;
++        else if (!strncasecmp(line, "file:///", 8)) path = line + 7;
++        else if (!strncasecmp(line, "file:/", 6) && line[6] != '/') path = line + 5;
++        else continue;
++        if (path[1] == '/' || strpbrk(path, "?#")) continue;
++        for (src = dst = path; *src; src++)
+         {
+             if (*src == '%')
+             {
+                 char hex[3];
+-                if (!isxdigit(src[1]) || !isxdigit(src[2])) break;
++                if (!isxdigit((unsigned char)src[1]) || !isxdigit((unsigned char)src[2])) break;
+                 memcpy(hex, src+1, 2);
+                 hex[2] = 0;
+                 if (!(*dst++ = strtol(hex, NULL, 16))) break;
+@@ -327,7 +354,7 @@ static void *import_files(void *data, size_t size, size_t *ret_size)
+         }
+         if (*src) continue;
+         *dst = 0;
+-        if (!(local = translate_file(line + 7, FALSE))) continue;
++        if (!(local = translate_file(path, FALSE))) continue;
+         if (!ntdll_get_dos_file_name(local, &dos, FILE_OPEN))
+         {
+             bytes = (wcslen(dos) + 1) * sizeof(WCHAR);
+@@ -1245,7 +1272,8 @@ static void outgoing_target(void *data, struct wl_data_source *source, const cha
+ 
+ static void outgoing_send(void *data, struct wl_data_source *source, const char *mime, int32_t fd)
+ {
+-    if (strcmp(mime, outgoing.mime) || outgoing.fd >= 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
++    BOOL plain = !strcmp(outgoing.mime, "text/plain;charset=utf-8") && !strcmp(mime, "text/plain");
++    if ((!plain && strcmp(mime, outgoing.mime)) || outgoing.fd >= 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+     {
+         close(fd);
+         return;
+@@ -1316,6 +1344,7 @@ static BOOL outgoing_start(const struct drag_params *params, HWND hwnd, uint32_t
+     if (!outgoing.source) return FALSE;
+     wl_data_source_add_listener(outgoing.source, &outgoing_listener, NULL);
+     wl_data_source_offer(outgoing.source, outgoing.mime);
++    if (params->format == CF_UNICODETEXT) wl_data_source_offer(outgoing.source, "text/plain");
+     wl_data_source_set_actions(outgoing.source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+ 
+     if (!(win = wayland_win_data_get(hwnd))) return FALSE;

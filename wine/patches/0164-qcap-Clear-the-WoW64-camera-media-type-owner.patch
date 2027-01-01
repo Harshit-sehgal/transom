@@ -1,0 +1,20 @@
+From: Transom contributors <transom@example.invalid>
+Subject: [PATCH] qcap: Clear pUnk in WoW64 camera media types
+
+The i686 DirectShow camera probe crashes in FreeMediaType during
+IPin::EnumMediaTypes, even before a frame is requested. The V4L2 formats
+carry no COM owner. Return NULL in pUnk just as the native path does, so
+the caller never releases a stale pointer on WoW64.
+
+diff --git a/dlls/qcap/v4l.c b/dlls/qcap/v4l.c
+index b94f491e55..4e18224418 100644
+--- a/dlls/qcap/v4l.c
++++ b/dlls/qcap/v4l.c
+@@ -703,6 +703,7 @@
+     mt32->bTemporalCompression = mt->bTemporalCompression;
+     mt32->lSampleSize          = mt->lSampleSize;
+     mt32->formattype           = mt->formattype;
++    mt32->pUnk                 = 0;
+ }
+ 
+ static NTSTATUS wow64_v4l_device_create( void *args )
